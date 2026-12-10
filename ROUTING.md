@@ -36,7 +36,7 @@ Try it: `python3 claude-library/tools/routing.py questions`, then `python3 claud
 | **Change** `user-action`<br>Adds or changes something users interact with | Does it add or change a screen, route, button, or setting users interact with? |  | `[data-analyst]` |
 | **Change** `copy`<br>User-facing copy change | Does it add or change text that users read in the product? |  | `[product-marketing]` |
 | **Change** `docs`<br>Changes something a document describes | Does it change something that any document describes (a step, command, file, name, or number)? |  | `[technical-writer]` |
-| **Change** `scripts`<br>Scripts, setup tools, or automation that change files or machines | Does it change a script, setup tool, or automation that changes files or machines? | `[code-reviewer]` | `[test-engineer]` |
+| **Change** `scripts`<br>Scripts, setup tools, or automation that change files or machines | Does it change a script, setup tool, or automation that changes files or machines? | `[code-reviewer]` | `[tooling-engineer]`, `[test-engineer]` |
 | **Risk** `destructive`<br>Deletes, moves, or overwrites files or data | Can it delete, move, or overwrite files or data that already exist? | `[code-reviewer]` | `[test-engineer]` |
 | **Risk** `sensitive`<br>Auth, access control, tenant isolation, secrets, or personal data | Does it touch authentication, access control, tenant isolation, or secrets? |  | `[security]` |
 | **Risk** `personal-data`<br>Starts collecting, storing, or sending personal data | Does it start collecting, storing, or sending personal data? |  | `[security]`, `[compliance]` |
@@ -77,6 +77,7 @@ Try it: `python3 claude-library/tools/routing.py questions`, then `python3 claud
 | `[core-platform]` |  | `shared` |
 | `[backend-engineer]` |  | `backend` |
 | `[frontend-engineer]` |  | `frontend` |
+| `[tooling-engineer]` |  | `scripts` |
 | `[technical-writer]` |  | `docs`, `contract`, `new-product`, `public` |
 | `[code-reviewer]` | `contract`, `schema`, `shared`, `backend`, `frontend`, `scripts`, `destructive` |  |
 | `[quality-assurance]` |  | `ship` |

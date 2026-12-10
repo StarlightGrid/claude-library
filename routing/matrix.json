@@ -349,6 +349,11 @@
         "frontend"
       ]
     },
+    "tooling-engineer": {
+      "yes": [
+        "scripts"
+      ]
+    },
     "technical-writer": {
       "yes": [
         "docs",

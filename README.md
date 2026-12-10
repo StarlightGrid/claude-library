@@ -34,6 +34,7 @@ CEO (human)
     │   ├── [core-platform]
     │   ├── [backend-engineer]
     │   ├── [frontend-engineer]
+    │   ├── [tooling-engineer]
     │   ├── [technical-writer]
     │   └── [code-reviewer]
     ├── [quality-assurance]
@@ -77,6 +78,7 @@ If your plan lacks one of these models, override that tier with `modelTiers` in 
 | `[core-platform]` | Core Platform Engineer | `[architect]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 | Maintains the `Starlight.Core.*` packages and `@starlight-grid/ui-kit`. |
 | `[backend-engineer]` | Backend Engineer (.NET) | `[architect]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 | Domain records, use-case handlers, Dapper repositories, Minimal APIs (GREEN phase). |
 | `[frontend-engineer]` | Frontend Engineer (Angular) | `[architect]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 | PWA views, ui-kit admin panels, embedded views, integrates marketing copy (GREEN phase). |
+| `[tooling-engineer]` | Tooling Engineer (Python and sh) | `[architect]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 | Workshop gates, validators, the bootstrap runner, the setup wizard and bootstrapper, and `claude-library/tools` in Python 3 standard library and POSIX sh (GREEN phase). |
 | `[technical-writer]` | Technical Writer (API and Docs) | `[architect]` | Fast | `claude-haiku-5-5` | Relay stage | Phase 0 | All documentation including user guides, OpenAPI annotations, tool schemas, `README.md`, `TELEMETRY.md`. |
 | `[code-reviewer]` | Code Review Engineer | `[architect]` | Balanced | `claude-sonnet-5-5` | Checkpoint after each code-committing stage | Phase 0 | Read-only review of each stage's diff. Returns `Approve` or `Request Changes`. Never edits code. |
 | `[quality-assurance]` | QA and Integration Engineer | `[chief-of-staff]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 | Merges PRs, builds the single-file binary, runs Playwright suites, verifies offline boot and PWA caching. |
@@ -89,14 +91,14 @@ If your plan lacks one of these models, override that tier with `modelTiers` in 
 | `[release-operations]` | Release and Environment Ops | `[system-administrator]` | Fast | `claude-haiku-5-5` | Relay stage | Phase 0 (dev and home only before Phase 6) | Workspace tools, pre-releases, deploys through dev, QA and prod, `HUMAN_ACTION_REQUIRED.md`. |
 | `[recruiter]` | Recruiter Agent | `[chief-of-staff]` | Fast | `claude-haiku-5-5` | Event-driven | Phase 0 | Interviews the CEO for custom specialists, writes their profiles, onboards them. |
 
-The relay order is in Charter 3.2.1: `[architect]` → `[ux-designer]` → `[data-analyst]` (plan) → `[database-administrator]` → `[core-platform]` → `[test-engineer]` → `[backend-engineer]` → `[frontend-engineer]` → `[data-analyst]` (audit) → `[product-marketing]` → `[technical-writer]` → `[security]` → `[quality-assurance]` → `[system-administrator]` → `[release-operations]`, with `[code-reviewer]` checking after each stage that commits code.
+The relay order is in Charter 3.2.1: `[architect]` → `[ux-designer]` → `[data-analyst]` (plan) → `[database-administrator]` → `[core-platform]` → `[test-engineer]` → `[backend-engineer]` → `[frontend-engineer]` → `[tooling-engineer]` → `[data-analyst]` (audit) → `[product-marketing]` → `[technical-writer]` → `[security]` → `[quality-assurance]` → `[system-administrator]` → `[release-operations]`, with `[code-reviewer]` checking after each stage that commits code.
 
 ## Status
 
 Each profile in `agents/` has a `status`:
 
 - `approved`: the CEO went through it in an interview. (`[chief-of-staff]`)
-- `defaults-applied`: written from the Charter, with recommended answers applied to its open questions, but not yet interviewed in detail. The other 25 are here.
+- `defaults-applied`: written from the Charter, with recommended answers applied to its open questions, but not yet interviewed in detail. The other 26 are here.
 
 Every profile has "When to use" and "When to skip" sections and a **Routing** section generated from the routing matrix (`tools/routing.py profiles`). The matrix decides when an agent runs (Charter 3.2.7).
 
