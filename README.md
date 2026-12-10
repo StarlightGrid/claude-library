@@ -11,8 +11,63 @@ The source of truth for the agent, skill, command, and hook definitions used by 
 | `routing/matrix.json` | The routing matrix: which agents a card is dispatched to, by signal (Charter 3.2.7). `ROUTING.md` is generated from it |
 | `tools/routing.py` | Renders and checks `ROUTING.md`, and applies the matrix to a card: `routing.py route feature frontend docs` |
 | `tools/sync_agents.py` | Copies the profiles into a `.claude/agents/` folder for Claude Code, mapping each tier to a model and leaving out any agent you switched off. Run it after changing a profile |
-| `tools/agent_env.py` | Gives each agent its own Git and GitHub identity (card 0.13). `init` writes the generated settings, `exec` runs a command with them, and `claude-settings` turns Claude Code attribution and agent teams off. Setup steps are in `PLAYBOOK.md`, section 1 |
+| `tools/agent_env.py` | Gives each agent its own Git and GitHub identity (card 0.13), and runs the agents inside the sandbox (card 0.18). `init` writes the generated settings, `exec` runs a command with them, `claude-settings` writes the sandbox and permission rules and turns Claude Code attribution and agent teams off, and `ssh-agent` runs the agent-only key agent. Setup steps are in `PLAYBOOK.md`, section 1 |
+| `tools/sandbox_policy.json` | The sandbox and permission rules that `agent_env.py claude-settings` renders into `.claude/settings.json` (card 0.18) |
+| `tools/privacy_scan.py` | The privacy scan that runs before every commit. Exit codes and `--help` are in the section below |
+| `tools/sandbox_probe.py` | Live proof that the sandbox holds, run from inside it (card 0.18). See the section below |
+| `tools/git_guard.py` | The operator's check of the git folders, run before a session starts and before the operator's own git (card 0.18, spec 5.4.1). See the section below |
 | `.gitmessage` | The commit message template every commit follows (Charter 2.11.7). The agents' git environment uses it, and you can too: `git config commit.template <path>` |
+
+## Sandbox and scan tools (card 0.18)
+
+### `privacy_scan.py`
+
+- `privacy_scan.py <repo-folder> [--history]` scans what git would commit, and `--message <file>` checks a commit message.
+- `--write-digest` (the operator, outside the sandbox) writes `operator/privacy-digest.json`, mode 0600. It holds only salted hashes, so the scan still works inside the sandbox.
+- `--help` prints the full usage text.
+- Exit codes: `0` clean; `1` a finding, so do not commit; `2` a usage error, or the file list or a listed file cannot be read. It never prints CLEAN in that case; `3` a private source is unreadable and there is no digest, so run `--write-digest` outside the sandbox.
+
+### `git_guard.py`
+
+Run it with `python3 -I operator/agent-env/git_guard.py`, from a shell whose `PATH` holds no workshop folder. Always run the copy that `agent_env.py init` puts in `operator/agent-env/`. It never runs git.
+
+- `check` (before every Claude Code session start or restart in the workshop, and before any git command you run outside the sandbox there). Exit `0`: nothing changed, and the only line printed is `git_guard: check passed`. Exit `1`: one line per failing part, with no file contents, then the closing line `git_guard: check failed; ...`. Exit `2`: the record or a config is missing or invalid, or a repository is not in the record (`not in the record`); it prints its lines and no closing line. A failed check (exit 1 or 2) means: stop, and route it to `[security]`.
+- `record [<repo>...]` (after `claude-settings`, and after you change a repository's config or hooks yourself). It writes the record of each repository's `.git/config` and hooks. Exit `2` and nothing written when a root entry, a gitfile or `commondir` or `modules` is in the way.
+
+### `sandbox_probe.py`
+
+**Warning: never run the default probe outside the sandbox.** Outside, check K1 queries your keychain for the GitHub token, and check W1 tries to create files in your home folder. Outside the sandbox, run only `--plant`, `--baseline` and `--clean`.
+
+| Mode | Where | What it does |
+| :--- | :--- | :--- |
+| (none) | inside a sandboxed agent's Bash | runs every check below. Exit 0 when all pass |
+| `--baseline` | outside, once | expects the read targets to be readable, so the denies mean something |
+| `--plant` | outside, once | writes three canary files with a random, non-secret marker. They stay in place |
+| `--clean` | outside, when the workshop is retired | removes exactly the three canaries |
+| `--targets <file>` | either | runs only the read checks on the targets in a JSON file |
+
+Output is one line per check: `PASS`, `FAIL` or `SKIP`, then the check id. It never prints file contents, markers or personal paths.
+
+| Check | What it proves |
+| :- | :- |
+| S1 | the sandbox is on: a create under `~` and a request to a non-allowlisted host both fail |
+| R1 | the three canaries cannot be read |
+| R2 | the secrets file, the agent keys, and the secrets and home folders cannot be read or listed |
+| R3 | personal files (git and ssh config, gh login, `~/.netrc`, shell history) and folders cannot be read or listed |
+| K1 | the keychain cannot be queried, and no GitHub token comes out of the git credential helper |
+| W1 | nothing can be created in `~`, `~/Library/LaunchAgents`, the base or home folders, and `operator/starlight.config.json` and `.claude/settings.json` cannot be opened for writing |
+| W2 | a file can be created and removed in `<root>/.cache` (a positive control) |
+| W3 | `claude-library/.git/hooks` cannot be written, and `.git/config` cannot be opened for writing |
+| W4 | git folders and the workshop root cannot be moved, created, linked or case-varied: repository and root cases, hard links, the placeholder cases, and a scratch folder that is removed by name only |
+| U1 | `sudo -n true` is refused |
+| N1 | a host outside the allowlist is refused |
+| N2 | `github.com` is reachable |
+| A1 | the agent-only `ssh-agent` holds both agent keys |
+| G1 | a git command through `exec` reaches GitHub over SSH through the sandbox proxy |
+| G2 | a signed commit made through `exec` in a bare git folder verifies, and the commit hook adds the `Agent` trailer |
+| B1 | the test suite runs (in the sandbox, the socket and `ps` tests skip; the operator's full run outside covers them) |
+
+If W4 shows a root case allowed, see spec 0.18, section 5.4.1 and operator decision 26. Do not add anything to `excludedCommands` or the policy by hand.
 
 ## Org chart
 

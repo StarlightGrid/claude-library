@@ -9,10 +9,16 @@
 3. **Read your profile** and the handoff notes of the stages before you. Do only your stage's work.
 4. **Read the index, then only what you need.** Read `governance/charter/README.md` and `governance/roadmap/README.md`. Then open only the Charter and roadmap files that your card and profile cite. `python3 claude-library/tools/charter_check.py --where <id>` prints the file and line of a clause (for example `--where 2.11.7`) so you need not open the file yourself.
 5. **Know where things are.** The workspace root holds one folder per repository plus `operator/` (per-operator state, never committed). Your settings come from `operator/starlight.config.json`. Never hard-code a path, name, or address that is in that file (Charter 2.13.1).
-6. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). `agent_env.py` passes the key paths to git and ssh (section 5). You never open them yourself.
-7. **Operator setup** (the operator or the orchestrator only; agents never run these). Git 2.32 or newer is required: `init` and `exec` refuse older git.
-   - Run `python3 claude-library/tools/agent_env.py init` once after setup, and again after any change to `starlight.config.json` or after rotating the signing key. `init --check` reports what would change and writes nothing; exit 1 means something would change.
-   - Run `python3 claude-library/tools/agent_env.py claude-settings` on the same occasions. It sets Claude Code's commit and PR attribution off and agent teams off in `<paths.root>/.claude/settings.json`, keeps every other setting, and also applies to your own sessions started in that folder. `claude-settings --check` reports without writing.
+6. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). Since card 0.18 the operating system blocks both folders inside the sandbox. The agent keys are used only through the agent's own `ssh-agent` socket, by `agent_env.py exec` (section 5). You never open them yourself.
+7. **Operator setup** (the operator only, never the orchestrator and never an agent; inside the sandbox these commands fail). Git 2.32 or newer is required: `init` and `exec` refuse older git.
+   - `python3 claude-library/tools/agent_env.py init`: once after setup, and again after any change to `starlight.config.json` or after rotating the signing key. `init --check` reports what would change and writes nothing; exit 1 means something would change.
+   - `python3 claude-library/tools/agent_env.py claude-settings`: on the same occasions and after any change to `sandbox_policy.json`. Then restart the Claude session in the workspace root. It sets the sandbox, the permission rules and the bypass lock in `<paths.root>/.claude/settings.json`, keeps every other setting, and also applies to your own sessions started in that folder. `claude-settings --check` reports without writing.
+   - `python3 claude-library/tools/agent_env.py ssh-agent install`: once, then after a key rotation or a change to the socket path. `install --check` reports without writing. `ssh-agent stop` revokes the agent's keys until the next login; `uninstall` revokes them for good.
+   - `python3 claude-library/tools/privacy_scan.py --write-digest`: once, and after changing the scan denylist or your git identity. It lets the privacy scan work inside the sandbox.
+   - `python3 claude-library/tools/sandbox_probe.py --plant`: once. Then `--baseline` once, outside the sandbox. `--clean` only when the workshop is retired.
+   - `git_guard.py record`: item 8 below.
+8. **Git guard** (the operator only). Before every Claude Code session start or restart in the workshop, and before any git command you run outside the sandbox in the workshop (including `privacy_scan.py` and other tools that call git), run `python3 -I operator/agent-env/git_guard.py check`, from a shell whose `PATH` holds no workshop folder, or with an absolute interpreter path. Run git only from a repository's top folder, or with `git -C <repo>`. After you change a repository's `.git/config` or hooks yourself (for example `push -u` or `remote set-url`), run `git_guard.py record <repo>`. After you create or clone a repository, run `check` on the existing repositories by name, run `claude-settings`, run `record <new repo>`, then restart the session. A failed `check` means: stop, do not start the session or run git there, and route it to `[security]`.
+9. **Interim until card 0.18 is merged.** Run the operator steps above from the card branch at its reviewed head: `git -C claude-library switch card/0.18-agent-sandbox`, then check that `git -C claude-library status --porcelain` prints nothing. After the merge, run them from a clean checkout of `main` (Risk R6, spec 0.18).
 
 ## 2. How a card moves
 
@@ -27,12 +33,14 @@
    - Gives the exact prompt for the operator to paste after `/clear`, in a code block.
 
    The operator should never need to ask whether it is safe to clear.
+6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push, recursive delete, and git commands that discard work) and a host outside the allowlist.
 
 ## 3. Your stage
 
 1. **Tests come first.** `[test-engineer]` writes tests that fail for the right reason (RED). Implementers make them pass (GREEN) without editing the tests. If a test is wrong, send it back to `[test-engineer]` in your handoff note; never weaken a test to make it pass.
 2. **Stay small.** Change only what your stage needs. No drive-by refactors, no new dependencies unless the plan names them (`approved-packages.json` decides what is allowed).
-3. **Run the checks** before you finish: the repository's tests, and any `--check` its tools offer (for example `tools/generate_checklist.py --check` in `setup-wizard`). Then run `python3 claude-library/tools/charter_check.py` from the workspace root. It checks every "Charter" clause reference in every repository and uses no tokens.
+3. **Run the checks** before you finish: the repository's tests, and any `--check` its tools offer (for example `tools/generate_checklist.py --check` in `setup-wizard`). Then run `python3 claude-library/tools/charter_check.py` from the workspace root. It checks every "Charter" clause reference in every repository and uses no tokens. Inside the sandbox, run it through `exec` (section 4, item 4).
+   - Inside the sandbox the test suite skips the Unix-socket and `ps` tests. Say so in your handoff note. A card that changes `ssh-agent` code also needs the operator's full run outside the sandbox (criterion 18).
 4. **Write a handoff note** at the end, in this shape, and nothing longer:
 
 ```
@@ -48,23 +56,27 @@ Next: [<role>]
 1. **One branch per card:** `card/<id>-<short-name>`, for example `card/0.4-board-schema`. Every stage of the card commits on it. Never commit to `main` directly; `main` changes only by merging a finished, approved card.
 2. Until each agent gets its own git worktree (`ROADMAP_AGENT_ISOLATION.md`, I.3), stages run one at a time in the repository's own checkout, so two agents never edit at once.
 3. Check `git status` before you start and before you finish. Leave the checkout clean: everything committed, nothing stray.
+4. **Inside the sandbox, every git command goes through `agent_env.py exec`**, read-only ones included (`git status`, `log`, `diff`, `remote get-url`), and so does any tool that calls git (`charter_check.py`). Plain `git` exits 128 there, because the operator's git configuration is blocked. The one exception is `privacy_scan.py`, which runs outside `exec` (section 5).
+5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry, `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, or anything named `HEAD` or `.git` at the workspace root, and never make a folder shaped like a bare repository. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
+6. **Do not run `ps`.** Setuid programs cannot run in the sandbox.
+7. **Use literal relative paths in every file-reading command** (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments). Do not use `$(...)`, variables, loops or globs in them. A computed path makes the operator's Claude session stop and ask about a read.
 
 ## 5. Committing
 
 Every commit, every time:
 
-1. **Scan the repository, outside `exec`:** `python3 claude-library/tools/privacy_scan.py <repo> --history`. Do not commit if it fails. Run it outside `exec`: the scan needs the operator's own git name and email to find leaks, and inside the agent environment it would see the agent's instead.
+1. **Scan the repository, outside `exec`:** `python3 claude-library/tools/privacy_scan.py <repo> --history`. Do not commit if it fails. Exit 3 means the operator must write the digest (section 1, item 7). Run it outside `exec`: the scan needs the operator's own git name and email to find leaks, and inside the agent environment it would see the agent's instead. Inside the sandbox it runs once the digest exists, and still outside `exec`.
 2. **Write the message** from `claude-library/.gitmessage`: `<type>(<scope>): <summary>`, lowercase imperative, at most 72 characters, a body that says why, and the trailers `Card: <id>` and `Agent: [<role>]`. Never add AI attribution (`Co-Authored-By` for an AI, session links, "Generated with"), emojis, or personal names and addresses (Charter 2.11.7).
 3. **Scan the message, outside `exec`:** write it to a file in `operator/` and run `privacy_scan.py --message <file>`. Delete the file after committing. Run every command in this section from the workspace root.
 4. **Commit through the agent environment:**
 
 ```sh
-python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> commit -F "$PWD/operator/<message-file>"
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> commit -F ../operator/<message-file>
 ```
 
-   The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed (unsigned in local mode). Use the absolute message path (`$PWD/...`), because `git -C` changes folder. `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
+   The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed (unsigned in local mode). The message path is relative to the repository, because `git -C` changes folder (every repository is a direct subfolder of the workspace root). `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
 
-   If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator or the orchestrator can run `init` (section 1, item 7).
+   If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator can run `init` (section 1, item 7).
 
 **If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, with your role as `--agent`, so the `Agent` trailer is yours, and records the commit on the card.
 
@@ -74,7 +86,7 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin <branch>
 ```
 
-This uses the agent's own SSH key, not the operator's login or ssh-agent, and `gh` gets a dummy token so it cannot fall back to the operator's keychain. This stops accidental leaks only: an agent that deliberately unsets the environment, or a repository's own hook, can still reach what the operator's user can reach, until the sandbox (roadmap 0.18) is in place.
+This uses the agent's own SSH key through the agent socket and the sandbox's proxy, not the operator's login or ssh-agent. `gh` gets a dummy token, so it cannot fall back to the operator's keychain. The push asks the operator for approval (the ask rule); a headless run refuses it. Push without `-u` (section 4, item 5).
 
 Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
 
@@ -106,7 +118,7 @@ Keep any branch that is not merged, and say so on the card. Never delete `main`.
 2. Delete or move tracked files with `git rm` or `git mv`, so git can bring them back.
 3. Delete only what you created in this card. Never `rm -rf` anything outside a scratch folder you made yourself.
 4. Before overwriting or deleting an untracked file you did not create, stop and ask in your handoff note. There is no undo for it yet (`ROADMAP_AGENT_ISOLATION.md`, I.5).
-5. Never touch `operator/`, the secrets folder, or the `home` folder, except to read `starlight.config.json` and to write message files in `operator/`.
+5. Never touch the protected `operator/` files (`starlight.config.json`, `progress.json`, `agent-env/`, `agent-ssh/`, `privacy-digest.json`), `.claude/`, the secrets folder, or the `home` folder. You may read `starlight.config.json`, and you may write message files and `followups.md` in `operator/`.
 
 ## 8. Privacy
 
@@ -114,11 +126,14 @@ Everything you commit is public forever. No real names, email addresses, persona
 
 **Never print a credential.** When you check whether a token, key or login is reachable, run the command with its output discarded and look only at the exit code or the environment. Never run `gh auth token`, `cat` a key, or echo a secret variable, even in a scratch folder: whatever you print goes into the transcript.
 
+**Test a deny with the canaries only.** The only files you may use to check that the sandbox blocks a read or a write are the sandbox canaries (`sandbox-canary.txt` in the secrets folder, the home folder and your home folder). Never try a real personal file.
+
 ## 9. When you are stuck
 
 1. **Stop after two failed attempts** at the same thing. Do not try a third variation, and do not work around a check.
 2. Write what you tried and what happened in your handoff note, with `Result: blocked`.
 3. Route the question: design to `[architect]`, product to `[product-manager]`, a missing role to `[recruiter]`, and anything only the operator can decide to the operator. Ask the operator one question at a time, **each with a recommended answer**.
+4. **`Operation not permitted` is the sandbox working.** Do not ask for an unsandboxed retry or an `excludedCommands` entry, and do not hide the command in a script to avoid its prompt. Route it to `[architect]`.
 
 ## 10. Keeping this true
 
