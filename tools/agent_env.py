@@ -874,11 +874,11 @@ def local_overrides(path):
     return found
 
 
-FILE_RULE = re.compile(r"(Edit|Write|NotebookEdit)(?:\((.*)\))?", re.S)
+FILE_RULE = re.compile(r"(Edit|Write|NotebookEdit|Read)(?:\((.*)\))?", re.S)
 
 
 def file_rule_inside(spec, root):
-    """True when an Edit, Write or NotebookEdit rule's path stays inside root: a settings-relative
+    """True when an Edit, Write, NotebookEdit or Read rule's path stays inside root: a settings-relative
     /path or ./path, or a //absolute path under root. ~/ paths, .. and a bare rule are outside."""
     if spec is None or spec.strip() == "" or ".." in spec or spec.startswith("~"):
         return False
@@ -910,7 +910,8 @@ def widening(data, name, root, policy, local):
                 continue
             r = rule.strip()
             m = FILE_RULE.fullmatch(r)
-            if r.startswith(("Bash", "WebFetch(domain:")) or (m and not file_rule_inside(m.group(2), root)):
+            if r.startswith(("Bash", "WebFetch(domain:")) or r == "WebFetch" \
+                    or (m and not file_rule_inside(m.group(2), root)):
                 found.append("permissions.allow %s" % r)
         if local:
             found += ["permissions.%s false" % k for k in ("blockReadsOutsideWorkingDirectories",
@@ -1076,19 +1077,37 @@ def loaded(args):
     return launchctl(args, "print", "%s/%s" % (domain(), LABEL))
 
 
-def agent_pid(c):
-    """The pid in agent-ssh/agent.pid when that process is an ssh-agent serving our socket, else None."""
+def pid_file(c):
+    return os.path.join(os.path.dirname(c["socket"]), "agent.pid")
+
+
+def recorded_pid(c):
+    """(pid, command line) for the pid in agent-ssh/agent.pid; (None, None) when there is no live one.
+    ps comes from PATH with -ww and no COLUMNS, so the command line is never cut."""
     try:
-        with open(os.path.join(os.path.dirname(c["socket"]), "agent.pid"), encoding="utf-8") as f:
+        with open(pid_file(c), encoding="utf-8") as f:
             pid = int(f.read().strip())
-        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], stdin=subprocess.DEVNULL,
+    except (OSError, ValueError):
+        return None, None
+    if pid <= 1:
+        return None, None
+    env = plain_git_environ()
+    env.pop("COLUMNS", None)
+    try:
+        r = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=30)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+    except (OSError, subprocess.TimeoutExpired):
+        raise ToolError("cannot run ps to check the agent's pid; nothing stopped")
     command = r.stdout.strip()
-    if r.returncode != 0 or c["socket"] not in command or "ssh-agent" not in command.split(" ", 1)[0]:
-        return None
-    return pid
+    if r.returncode != 0 or not command:
+        return None, None                             # no such process: a stale pid file
+    return pid, command
+
+
+def is_our_agent(c, command):
+    argv = command.split()
+    return bool(argv) and os.path.basename(argv[0]) == "ssh-agent" and "-a" in argv \
+        and c["socket"] in argv[argv.index("-a") + 1:argv.index("-a") + 2]
 
 
 def wait_until(condition, seconds):
@@ -1106,9 +1125,12 @@ def remove_quietly(path):
 
 
 def kill_agent(c):
-    folder = os.path.dirname(c["socket"])
-    pid = agent_pid(c)
+    """Stops the agent named in agent.pid and removes the pid file and socket. Returns None when done,
+    or the reason it stopped nothing (the pid file and socket are then kept)."""
+    pid, command = recorded_pid(c)
     if pid is not None:
+        if not is_our_agent(c, command):
+            return "the pid in agent-ssh/agent.pid is a running process that is not this agent's ssh-agent"
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -1119,14 +1141,18 @@ def kill_agent(c):
                 os.kill(pid, 0)
             except OSError:
                 return True
-            return False
-        wait_until(gone, 5)
-    remove_quietly(os.path.join(folder, "agent.pid"))
+            return recorded_pid(c)[0] is None         # a zombie is gone from ps
+        if not wait_until(gone, 5):
+            return "the agent's ssh-agent is still running after SIGTERM"
+    remove_quietly(pid_file(c))
     remove_quietly(c["socket"])
+    return None
 
 
 def agent_start(args):
     c = agent_config(args)
+    if not all(os.path.isfile(public_copy(c, n)) for n in ("id_auth.pub", "id_signing.pub")):
+        raise ToolError("the .pub copies are missing; %s first" % INIT_HINT)
     check_no_passphrase(c)
     plist = plist_path(args)
     if os.path.islink(plist):
@@ -1141,8 +1167,6 @@ def agent_start(args):
              "check again with agent_env.py ssh-agent status")
         return 1
 
-    if not all(os.path.isfile(public_copy(c, n)) for n in ("id_auth.pub", "id_signing.pub")):
-        raise ToolError("the .pub copies are missing; %s first" % INIT_HINT)
     if agent_alive(c):
         print("agent_env ssh-agent: already running with both keys")
         return 0
@@ -1151,7 +1175,9 @@ def agent_start(args):
         raise ToolError("paths.operator/agent-ssh is a symlink; nothing done")
     os.makedirs(folder, exist_ok=True)
     os.chmod(folder, 0o700)
-    kill_agent(c)                                     # a stale agent or socket from an earlier start
+    reason = kill_agent(c)                            # a stale agent or socket from an earlier start
+    if reason:
+        raise ToolError("%s; nothing started" % reason)
     env = plain_git_environ()
     old = os.umask(0o077)
     try:
@@ -1186,8 +1212,11 @@ def agent_stop(args):
     plist = plist_path(args)
     if os.path.isfile(plist) or os.path.islink(plist):
         launchctl(args, "bootout", "%s/%s" % (domain(), LABEL))     # not loaded: nothing to stop
-    kill_agent(c)
-    print("agent_env ssh-agent: stopped; the agent keys are unusable until the next login or start")
+    reason = kill_agent(c)
+    if reason:
+        info("%s; the pid file and socket are kept, and the agent may still hold the keys" % reason)
+        return 1
+    print("agent_env ssh-agent: stopped; the agent keys cannot be used until the next login or start")
     return 0
 
 

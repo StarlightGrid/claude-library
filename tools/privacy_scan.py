@@ -4,6 +4,8 @@
     python3 claude-library/tools/privacy_scan.py <repo-folder>            # scan what would be committed
     python3 claude-library/tools/privacy_scan.py <repo-folder> --history  # also scan every commit already made
     python3 claude-library/tools/privacy_scan.py --message <file>         # check a commit message
+    python3 claude-library/tools/privacy_scan.py --write-digest           # operator, outside the sandbox
+    (each form but --message also takes --config <file>; default operator/starlight.config.json)
 
 It scans every file git would commit (tracked and untracked, minus anything ignored) for email addresses,
 personal paths, private IPs, token and private-key patterns, and your private values:
@@ -11,15 +13,26 @@ the scan denylist in the secrets file, your global git name and email, your macO
 and this Mac's name. Commit messages are checked separately for format and AI attribution lines. Private values are read at run time and are never printed or stored. gitleaks runs too,
 when it is installed. Exit code 0 means clean; anything else means do not commit.
 
+Inside the agent sandbox the secrets file and the global git configuration cannot be read. For each
+private source it cannot read, the scan uses <paths.operator>/privacy-digest.json instead: salted
+SHA-256 hashes of the normalised private values, written by --write-digest (mode 0600). A digest match
+is reported by file and line, never the value. With a source unreadable and no digest, it exits 3:
+"run privacy_scan.py --write-digest outside the sandbox". Rerun --write-digest after changing the
+denylist or the git identity. The digest hides values from casual reading only; short values can be
+guessed by brute force.
+
 This is the stopgap until the full scan (roadmap 0.20) exists. Standard library only, Python 3.9 or newer.
 """
 import getpass
+import hashlib
+import json
 import os
 import pathlib
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE = os.path.dirname(os.path.dirname(HERE))
@@ -39,27 +52,179 @@ def run(cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
 
 
-def secret(key):
-    cfg = os.path.join(WORKSPACE, "operator", "starlight.config.json")
+DEFAULT_CONFIG = os.path.join(WORKSPACE, "operator", "starlight.config.json")
+DIGEST_HINT = "run privacy_scan.py --write-digest outside the sandbox"
+
+
+class Unreadable(Exception):
+    """A private source exists but cannot be read (for example inside the sandbox)."""
+
+
+def load_config(path):
+    """The config as a dict; {} when it does not exist. Unreadable or invalid: Unreadable."""
     try:
-        import json
-        base = json.load(open(cfg, encoding="utf-8"))["paths"]["secretsFile"]
-        for line in open(base, encoding="utf-8"):
-            if line.startswith(key + "="):
-                return line.split("=", 1)[1].split("#")[0].strip()
-    except (OSError, ValueError, KeyError):
-        pass
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise Unreadable("the config")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def config_path(cfg, key):
+    paths = cfg.get("paths")
+    v = paths.get(key) if isinstance(paths, dict) else None
+    return os.path.abspath(v) if isinstance(v, str) and v.strip() else ""
+
+
+def secret(cfg, key):
+    """A value from the secrets file. No file: "". A file that cannot be read: Unreadable."""
+    path = config_path(cfg, "secretsFile")
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].split("#")[0].strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError):
+        raise Unreadable("the secrets file")
     return ""
 
 
-def private_values():
+def global_git_files():
+    if os.environ.get("GIT_CONFIG_GLOBAL"):
+        return [os.environ["GIT_CONFIG_GLOBAL"]]
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return [os.path.expanduser("~/.gitconfig"), os.path.join(xdg, "git", "config")]
+
+
+def git_identity():
+    """The global git name and email. git config exits 1 both for "not set" and for "cannot read", so
+    each global file is opened first: one that exists but cannot be read is Unreadable."""
+    for path in global_git_files():
+        try:
+            with open(path, "rb"):
+                pass
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise Unreadable("the global git configuration")
     g = lambda k: run(["git", "config", "--global", k]).stdout.strip()
-    return {
-        "a value from your private scan denylist": [x for x in secret("SCAN_DENYLIST").split(",") if x],
-        "your global git name or email": [x for x in (g("user.name"), g("user.email")) if x],
-        "your macOS username or home folder": [getpass.getuser(), str(pathlib.Path.home())],
-        "this Mac's name": [socket.gethostname().split(".")[0]],
-    }
+    return [x for x in (g("user.name"), g("user.email")) if x]
+
+
+SOURCES = (
+    ("a value from your private scan denylist",
+     lambda cfg: [x for x in secret(cfg, "SCAN_DENYLIST").split(",") if x.strip()]),
+    ("your global git name or email", lambda cfg: git_identity()),
+    ("your macOS username or home folder", lambda cfg: [getpass.getuser(), str(pathlib.Path.home())]),
+    ("this Mac's name", lambda cfg: [socket.gethostname().split(".")[0]]),
+)
+
+
+def private_values(cfg):
+    """(label -> values that could be read, labels of the sources that could not)."""
+    values, unreadable = {}, []
+    for label, read in SOURCES:
+        try:
+            values[label] = read(cfg)
+        except Unreadable:
+            unreadable.append(label)
+    return values, unreadable
+
+
+# ----- the digest (spec 0.18 section 7) -------------------------------------------
+
+def tokens(text):
+    """Lowercase; runs outside [a-z0-9@._+-] become one space; a token's leading and trailing "._+-"
+    are dropped, so "Name." at the end of a sentence still matches."""
+    out = []
+    for t in re.sub(r"[^a-z0-9@._+-]+", " ", text.lower()).split():
+        t = t.strip("._+-")
+        if t:
+            out.append(t)
+    return out
+
+
+def hashed(salt, words):
+    return hashlib.sha256((salt + " ".join(words)).encode("utf-8")).hexdigest()
+
+
+def digest_path(cfg):
+    operator = config_path(cfg, "operator")
+    return os.path.join(operator, "privacy-digest.json") if operator else ""
+
+
+def write_digest(cfg):
+    path = digest_path(cfg)
+    if not path:
+        print("error: no paths.operator in the config; nothing written", file=sys.stderr)
+        return 2
+    values, unreadable = private_values(cfg)
+    if unreadable:
+        print("error: cannot read %s; run --write-digest outside the sandbox; nothing written"
+              % ", ".join(unreadable), file=sys.stderr)
+        return 2
+    salt = os.urandom(16).hex()
+    entries = {}
+    for vals in values.values():
+        for v in vals:
+            words = tokens(v)
+            if words:
+                entries[hashed(salt, words)] = len(words)
+    data = {"schema": 1, "salt": salt,
+            "values": [{"words": n, "sha256": h} for h, n in sorted(entries.items())]}
+    fd, tmp = tempfile.mkstemp(prefix=".privacy-digest.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    print("wrote the privacy digest: %d salted hashes, no plain value" % len(entries))
+    return 0
+
+
+def load_digest(cfg):
+    """(salt, {words: set of hashes}) or None when there is no usable digest."""
+    path = digest_path(cfg)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        salt = data["salt"]
+        by_words = {}
+        for v in data["values"]:
+            by_words.setdefault(int(v["words"]), set()).add(v["sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(salt, str) or not by_words:
+        return None
+    return salt, by_words
+
+
+def digest_hits(digest, text):
+    """[(file, line)] where a run of tokens hashes to a digest entry."""
+    salt, by_words = digest
+    hits = set()
+    for f, t in text.items():
+        toks, lines = [], []
+        for n, line in enumerate(t.splitlines(), 1):
+            for tok in tokens(line):
+                toks.append(tok)
+                lines.append(n)
+        for size, wanted in by_words.items():
+            for i in range(len(toks) - size + 1):
+                if hashed(salt, toks[i:i + size]) in wanted:
+                    hits.add((f, lines[i]))
+    return sorted(hits)
 
 
 def check_message(path):
@@ -82,6 +247,19 @@ def check_message(path):
     return bad
 
 
+def option(args, name):
+    """Removes `name <value>` from args and returns the value (None when absent)."""
+    if name not in args:
+        return None
+    i = args.index(name)
+    if i + 1 >= len(args):
+        print("error: %s needs a value" % name, file=sys.stderr)
+        sys.exit(2)
+    value = args[i + 1]
+    del args[i:i + 2]
+    return value
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--message"]:
@@ -90,10 +268,25 @@ def main():
             print("FAIL  " + b)
         print("commit message is clean" if not bad else "")
         return 1 if bad else 0
+    config = option(args, "--config") or DEFAULT_CONFIG
+    try:
+        cfg = load_config(config)
+    except Unreadable:
+        print("error: cannot read the config %s" % config, file=sys.stderr)
+        return 2
+    if "--write-digest" in args:
+        return write_digest(cfg)
     if not args:
         print(__doc__)
         return 2
     repo = os.path.abspath(args[0])
+    values, unreadable = private_values(cfg)
+    digest = None
+    if unreadable:
+        digest = load_digest(cfg)
+        if digest is None:
+            print("cannot read %s, and there is no privacy digest; %s" % (", ".join(unreadable), DIGEST_HINT))
+            return 3
     files = [f for f in run(["git", "ls-files", "-c", "-o", "--exclude-standard"], repo).stdout.split("\n") if f]
     text = {}
     for f in files:
@@ -111,9 +304,14 @@ def main():
             hits = [h for h in hits if not ALLOWED_EMAIL.search(h[1])]
         print(("PASS  " if not hits else "FAIL  ") + name + ("" if not hits else ": " + "; ".join("%s (%s)" % h for h in hits[:8])))
         failed += bool(hits)
-    for name, vals in private_values().items():
+    for name, vals in values.items():
         hits = sorted({f for f, t in text.items() for v in vals if v and v.lower() in t.lower()})
         print(("PASS  " if not hits else "FAIL  ") + name + ("" if not hits else " found in: " + ", ".join(hits)))
+        failed += bool(hits)
+    if digest is not None:
+        hits = digest_hits(digest, text)
+        print(("PASS  " if not hits else "FAIL  ") + "a private value from the digest (%s unreadable)"
+              % ", ".join(unreadable) + ("" if not hits else " found in: " + ", ".join("%s:%d" % h for h in hits)))
         failed += bool(hits)
     gl = run(["gitleaks", "dir", repo, "--no-banner", "--redact"])
     if gl.returncode == 127 or "not found" in gl.stderr:
