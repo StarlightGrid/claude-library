@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""Give every agent process its own Git and GitHub identity (card 0.13, specs/0.13-agent-git-env.md).
+"""Give every agent process its own Git and GitHub identity (cards 0.13 and 0.18;
+specs/0.13-agent-git-env.md, specs/0.18-agent-sandbox.md).
 
 Agents commit and push as the identity in operator/starlight.config.json, without changing or reading
 the operator's own Git configuration, SSH configuration, or gh login.
 
     python3 claude-library/tools/agent_env.py init [--check]            # operator only: write operator/agent-env/
-    python3 claude-library/tools/agent_env.py claude-settings [--check] # operator only: attribution and teams off
+    python3 claude-library/tools/agent_env.py claude-settings [--check] # operator only: sandbox and permissions
     python3 claude-library/tools/agent_env.py exec --agent '[role]' --card <id|none> -- <command> [args...]
 
 init writes the generated files (gitconfig, allowed_signers, hooks/, gh/, manifest.json) to
-<paths.operator>/agent-env. It opens one file under paths.secrets, agent/id_signing.pub (none in local
-mode). --check writes nothing and exits 1 when something would change.
+<paths.operator>/agent-env, and copies the public files id_auth.pub, id_signing.pub and known_hosts
+there from <paths.secrets>/agent (none in local mode). It never opens a private key. --check writes
+nothing and exits 1 when something would change.
 
-claude-settings merges {"attribution": {"commit": "", "pr": "", "sessionUrl": false}} and
-env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "0" into <paths.root>/.claude/settings.json, keeping
-everything else. --check also exits 1 when .claude/settings.local.json turns either back on.
+claude-settings renders sandbox_policy.json (next to this file) with the paths from the config and
+merges it into <paths.root>/.claude/settings.json: the sandbox object is replaced, permission rules
+are added to the existing ones, the managed env keys are set, and attribution and agent teams stay
+off (0.13). Everything else is kept. It refuses (exit 2, nothing written) a policy that auto-allows
+Bash without a closed sandbox, a secrets, home or base folder inside the root, and Claude Code older
+than 2.1.341. --check also exits 1 when .claude/settings.local.json widens any of it.
 
 exec runs the command (never through a shell) with the agent environment and returns its exit code.
-It never writes and never opens anything under paths.secrets. It exits 125 if init was never run, the
-generated files are stale ("run agent_env.py init"), or the role, card, or config is invalid; like
-env(1), 126 when the command is found but cannot be run and 127 when it is not found.
+It never writes and never opens anything under paths.secrets: ssh and git signing use the .pub copies
+through the agent-only ssh-agent at <paths.operator>/agent-ssh/agent.sock. When ALL_PROXY is a local
+SOCKS5 URL (inside the sandbox), ssh goes through that proxy. It exits 125 if init was never run, the
+generated files are stale ("run agent_env.py init"), the agent socket lacks a key ("run agent_env.py
+ssh-agent start"), or the role, card, or config is invalid; like env(1), 126 when the command is
+found but cannot be run and 127 when it is not found.
 
 Needs git 2.32 or newer: older git silently ignores GIT_CONFIG_GLOBAL and GIT_CONFIG_COUNT, which
 would leak the operator's identity and credential helper, so init and exec refuse it.
@@ -47,6 +55,12 @@ DEFAULT_CONFIG = os.path.join(WORKSPACE, "operator", "starlight.config.json")
 MODES = ("agent", "own", "local")
 NOREPLY = "@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
+AGENT_HINT = "run agent_env.py ssh-agent start"
+POLICY = os.path.join(HERE, "sandbox_policy.json")
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket")
+MIN_CLAUDE = (2, 1, 341)
+PUBLIC_FILES = ("id_auth.pub", "id_signing.pub", "known_hosts")     # copied from <secrets>/agent by init
+LOCAL_PROXY = re.compile(r"socks5h?://(localhost|127\.0\.0\.1):([0-9]{1,5})")
 TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 # Not a credential. With a token variable set, gh never falls back to the operator's keychain login;
 # GitHub rejects this value, so gh calls under exec fail instead of acting as the operator.
@@ -232,6 +246,8 @@ def load_config(path, out):
     if mode == "agent" and not c["authorEmail"].endswith(NOREPLY):
         raise ToolError("in githubMode agent, git.authorEmail must end in %s (Charter 6.4.3 a)" % NOREPLY)
     c["out"] = os.path.abspath(out or os.path.join(c["operator"], "agent-env"))
+    c["socket"] = os.path.join(c["operator"], "agent-ssh", "agent.sock")
+    c["raw"] = cfg
     return c
 
 
@@ -245,7 +261,12 @@ def signing(c):
 
 
 def agent_key(c, name):
+    """A path under paths.secrets. Only init reads it, and only for the public files."""
     return os.path.join(c["secrets"], "agent", name)
+
+
+def public_copy(c, name):
+    return os.path.join(c["out"], name)
 
 
 # ----- generated files ---------------------------------------------------------
@@ -263,7 +284,7 @@ def gitconfig(c):
     sign = signing(c)
     rows = ["# " + GENERATED, "[user]", ("name", c["authorName"]), ("email", c["authorEmail"])]
     if sign:
-        rows += [("signingKey", agent_key(c, "id_signing")),
+        rows += [("signingKey", public_copy(c, "id_signing.pub")),
                  "[gpg]", ("format", "ssh"),
                  '[gpg "ssh"]', ("program", "ssh-keygen"), ("allowedSignersFile", os.path.join(out, "allowed_signers"))]
     rows += ["[commit]"]
@@ -285,18 +306,35 @@ def gitconfig(c):
     return "\n".join(lines) + "\n"
 
 
-def allowed_signers(c):
-    """The one place init opens anything under paths.secrets: the public signing key (CEO decision 1)."""
-    path = agent_key(c, "id_signing.pub")
-    try:
-        with open(path, encoding="utf-8") as f:
-            parts = f.readline().split()
-    except OSError as e:
-        raise ToolError("cannot read the public signing key %s (%s)" % (path, e.strerror))
-    except ValueError:
-        raise ToolError("the public signing key %s is not text" % path)
-    if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9@.+-]+", parts[0]) or not re.fullmatch(r"[A-Za-z0-9+/=]+", parts[1]):
-        raise ToolError("the public signing key %s is not an OpenSSH public key" % path)
+def public_files(c):
+    """The only place init opens anything under paths.secrets: the three public files (spec 0.18
+    section 5.1). Never a private key. Returns name -> bytes."""
+    files = {}
+    for name in PUBLIC_FILES:
+        path = agent_key(c, name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise ToolError("cannot read the public file %s (%s)" % (path, e.strerror))
+        try:
+            text = data.decode("utf-8")
+        except ValueError:
+            raise ToolError("%s is not text" % path)
+        if "PRIVATE KEY" in text:
+            raise ToolError("%s holds a private key; nothing copied" % path)
+        if name.endswith(".pub"):
+            parts = text.split("\n", 1)[0].split()
+            if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9@.+-]+", parts[0]) \
+                    or not re.fullmatch(r"[A-Za-z0-9+/=]+", parts[1]):
+                raise ToolError("%s is not an OpenSSH public key" % path)
+        files[name] = data
+    return files
+
+
+def allowed_signers(c, signing_pub):
+    """From the public signing key (CEO decision 1)."""
+    parts = signing_pub.decode("utf-8").split("\n", 1)[0].split()
     return '%s namespaces="git" %s %s\n' % (c["authorEmail"], parts[0], parts[1])
 
 
@@ -315,6 +353,7 @@ def expected_names(c):
     names = set(static_files(c))
     if signing(c):
         names.add("allowed_signers")
+        names.update(PUBLIC_FILES)
     return names
 
 
@@ -322,9 +361,13 @@ def mode_of(rel):
     return 0o755 if rel.startswith("hooks/") else 0o644
 
 
+def as_bytes(content):
+    return content if isinstance(content, bytes) else content.encode("utf-8")
+
+
 def manifest_text(c, files):
     data = {"schema": 1, "inputs": inputs_digest(c),
-            "files": {rel: sha256(content.encode("utf-8")) for rel, content in sorted(files.items())},
+            "files": {rel: sha256(as_bytes(content)) for rel, content in sorted(files.items())},
             "modes": {rel: "%04o" % mode_of(rel) for rel in sorted(files)}}
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
@@ -338,19 +381,32 @@ def pins(c):
          ("core.hooksPath", os.path.join(out, "hooks"))]
     if signing(c):
         p += [("gpg.format", "ssh"), ("gpg.ssh.program", "ssh-keygen"),
-              ("user.signingKey", agent_key(c, "id_signing")),
+              ("user.signingKey", public_copy(c, "id_signing.pub")),
               ("gpg.ssh.allowedSignersFile", os.path.join(out, "allowed_signers")),
               ("commit.gpgSign", "true"), ("tag.gpgSign", "true")]
     return p
 
 
-def ssh_command(c):
+def local_proxy(base):
+    """host:port of the sandbox's SOCKS5 proxy, when ALL_PROXY (or all_proxy) is a local socks5 URL.
+    Any other value is ignored and never reaches a command line (spec 0.18 section 5.4)."""
+    value = base.get("ALL_PROXY") or base.get("all_proxy") or ""
+    m = LOCAL_PROXY.fullmatch(value)
+    if not m or not 0 < int(m.group(2)) < 65536:
+        return None
+    return "%s:%s" % (m.group(1), m.group(2))
+
+
+def ssh_command(c, base):
     if not signing(c):
         return "false"
-    argv = ["ssh", "-F", "/dev/null", "-i", agent_key(c, "id_auth"),
-            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-            "-o", "UserKnownHostsFile=" + agent_key(c, "known_hosts"),
+    argv = ["ssh", "-F", "/dev/null", "-i", public_copy(c, "id_auth.pub"),
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=" + c["socket"],
+            "-o", "UserKnownHostsFile=" + public_copy(c, "known_hosts"),
             "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
+    proxy = local_proxy(base)
+    if proxy:
+        argv += ["-o", "ProxyCommand=/usr/bin/nc -X 5 -x %s %%h %%p" % proxy]
     return " ".join(shlex.quote(a) for a in argv)
 
 
@@ -365,7 +421,7 @@ def agent_environ(c, base, agent, card):
     env.update({
         "GIT_CONFIG_GLOBAL": os.path.join(c["out"], "gitconfig"),
         "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_SSH_COMMAND": ssh_command(c),
+        "GIT_SSH_COMMAND": ssh_command(c, base),
         "GIT_TERMINAL_PROMPT": "0",
         "GH_CONFIG_DIR": os.path.join(c["out"], "gh"),
         "GH_PROMPT_DISABLED": "1",
@@ -375,6 +431,8 @@ def agent_environ(c, base, agent, card):
         "STARLIGHT_AGENT": agent,
         "STARLIGHT_CARD": card,
     })
+    if signing(c):
+        env["SSH_AUTH_SOCK"] = c["socket"]       # the agent-only ssh-agent, never the operator's
     return env
 
 
@@ -454,7 +512,8 @@ def cmd_init(args):
 
     files = static_files(c)
     if signing(c):
-        files["allowed_signers"] = allowed_signers(c)
+        files.update(public_files(c))
+        files["allowed_signers"] = allowed_signers(c, files["id_signing.pub"])
     files["manifest.json"] = manifest_text(c, files)
 
     changes = []
@@ -467,7 +526,7 @@ def cmd_init(args):
             changes.append(("chmod", rel or ".", path, mode))
     for rel in sorted(files, key=lambda r: (r == "manifest.json", r)):
         path = os.path.join(c["out"], rel)
-        data, mode = files[rel].encode("utf-8"), mode_of(rel)
+        data, mode = as_bytes(files[rel]), mode_of(rel)
         if not file_matches(path, data, mode):
             changes.append(("write", rel, path, (data, mode)))
     gh = os.path.join(c["out"], "gh")
@@ -538,6 +597,32 @@ def check_fresh(c):
             raise Stale("%s is out of date" % rel)
 
 
+def fingerprints(argv, env):
+    """The SHA256 fingerprints that ssh-keygen -l or ssh-add -l prints; None when the call fails."""
+    try:
+        r = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return {f.split()[1] for f in r.stdout.splitlines() if len(f.split()) > 1}
+
+
+def agent_alive(c):
+    """True when the agent-only ssh-agent answers on its socket with both agent keys loaded. Reads
+    only the .pub copies in <out>; init already checked them against the manifest."""
+    env = plain_git_environ()
+    want = set()
+    for name in ("id_auth.pub", "id_signing.pub"):
+        fp = fingerprints(["ssh-keygen", "-l", "-f", public_copy(c, name)], env)
+        if not fp:
+            return False
+        want |= fp
+    env["SSH_AUTH_SOCK"] = c["socket"]
+    loaded = fingerprints(["ssh-add", "-l"], env)
+    return loaded is not None and want <= loaded
+
+
 def cmd_exec(args, command):
     if not command:
         raise ToolError("exec needs a command after --")
@@ -549,6 +634,10 @@ def cmd_exec(args, command):
         check_fresh(c)
     except Stale as e:
         info("%s; %s" % (e, INIT_HINT))
+        return 125
+    if signing(c) and not agent_alive(c):
+        info("the agent ssh-agent at <operator>/agent-ssh/agent.sock is not running or lacks a key; %s"
+             % AGENT_HINT)
         return 125
     env = agent_environ(c, os.environ, args.agent, args.card)
     sys.stdout.flush()
@@ -571,8 +660,97 @@ def read_json(path):
         raise ToolError("%s is not valid JSON (%s); left untouched" % (path, e))
 
 
-def merged(data):
-    """Returns (new data, changed). Raises ToolError on a conflict."""
+def placeholder_values(c):
+    """The values for the policy placeholders (spec 0.18 section 5.2), all absolute paths."""
+    values = {"root": c["root"], "operator": c["operator"], "agentSocket": c["socket"]}
+    for key in ("base", "home", "secrets", "secretsFile"):
+        values[key] = os.path.abspath(text_value(c["raw"], "paths", key))
+    return values
+
+
+def inside(path, root):
+    for p, r in ((os.path.abspath(path), os.path.abspath(root)), (os.path.realpath(path), os.path.realpath(root))):
+        if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def load_policy(path):
+    """sandbox_policy.json, checked. It never relaxes the sandbox while auto-allowing Bash."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            policy = json.load(f)
+    except OSError as e:
+        raise ToolError("cannot read the policy %s (%s)" % (path, e.strerror))
+    except ValueError as e:
+        raise ToolError("the policy %s is not valid JSON (%s)" % (path, e))
+    if not isinstance(policy, dict) or not all(isinstance(policy.get(k), dict)
+                                               for k in ("sandbox", "permissions", "env")):
+        raise ToolError("the policy %s needs sandbox, permissions and env objects" % path)
+    for k, v in policy["permissions"].items():
+        if k in ("allow", "deny", "ask") and not (isinstance(v, list) and all(isinstance(r, str) for r in v)):
+            raise ToolError("the policy's permissions.%s is not a list of rules" % k)
+    if not all(isinstance(v, str) for v in policy["env"].values()):
+        raise ToolError("the policy's env values must be strings")
+    sb = policy["sandbox"]
+    if sb.get("autoAllowBashIfSandboxed") is True and (
+            sb.get("allowUnsandboxedCommands") is not False or sb.get("failIfUnavailable") is not True
+            or sb.get("excludedCommands", []) != []):
+        raise ToolError("the policy auto-allows Bash but lets commands run outside the sandbox "
+                        "(needs allowUnsandboxedCommands false, failIfUnavailable true, excludedCommands empty)")
+    return policy
+
+
+PLACEHOLDER = re.compile(r"(//)?\{([^{}]*)\}")
+
+
+def render(value, values):
+    """Replaces each {name} in every string value; //{name} becomes // and the path without its
+    leading slash (a permission rule's absolute path). Unknown or malformed placeholders: exit 2."""
+    if isinstance(value, dict):
+        return {k: render(v, values) for k, v in value.items()}
+    if isinstance(value, list):
+        return [render(v, values) for v in value]
+    if not isinstance(value, str):
+        return value
+    if "{" in PLACEHOLDER.sub("", value) or "}" in PLACEHOLDER.sub("", value):
+        raise ToolError("the policy value %r has an unresolved placeholder" % value)
+
+    def sub(m):
+        if m.group(2) not in values:
+            raise ToolError("unknown placeholder {%s} in the policy" % m.group(2))
+        v = values[m.group(2)]
+        return "//" + v.lstrip("/") if m.group(1) else v
+    return PLACEHOLDER.sub(sub, value)
+
+
+def check_claude_version():
+    """Refuses Claude Code older than MIN_CLAUDE (the sandbox keys need it). Absent: warn only."""
+    need = ".".join(str(n) for n in MIN_CLAUDE)
+    claude = shutil.which("claude")
+    if not claude:
+        info("warning: claude is not on PATH, so its version is not checked (%s or newer is needed)" % need)
+        return
+    try:
+        r = subprocess.run([claude, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ToolError("cannot run claude --version; Claude Code %s or newer is needed" % need)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise ToolError("cannot read the Claude Code version; %s or newer is needed" % need)
+    if tuple(int(n) for n in m.groups()) < MIN_CLAUDE:
+        raise ToolError("Claude Code %s is too old: %s or newer is needed for the sandbox settings"
+                        % (m.group(0), need))
+
+
+def same(a, b):
+    """Equal as JSON (so 1 and true differ)."""
+    return json.dumps(a) == json.dumps(b)
+
+
+def merged(data, policy):
+    """Returns (new data, changed). Raises ToolError on a conflict. `policy` is rendered."""
     if not isinstance(data, dict):
         raise ToolError("settings.json is not a JSON object; left untouched")
     changed = False
@@ -599,6 +777,35 @@ def merged(data):
             changed = True
     else:
         raise ToolError("settings.json has an env value that is not an object; left untouched")
+
+    # Card 0.18: the sandbox object is the tool's own (replaced); rules are added; env keys are set.
+    if "sandbox" in data and not isinstance(data["sandbox"], dict):
+        raise ToolError("settings.json has a sandbox value that is not an object; left untouched")
+    perms = data.get("permissions")
+    if "permissions" in data and not isinstance(perms, dict):
+        raise ToolError("settings.json has a permissions value that is not an object; left untouched")
+    for k in ("allow", "deny", "ask"):
+        if isinstance(perms, dict) and k in perms and not isinstance(perms[k], list):
+            raise ToolError("settings.json has a permissions.%s that is not a list; left untouched" % k)
+    if not same(data.get("sandbox"), policy["sandbox"]):
+        data["sandbox"] = policy["sandbox"]
+        changed = True
+    if perms is None:
+        perms = data["permissions"] = {}
+    for k, v in policy["permissions"].items():
+        if isinstance(v, list):
+            for rule in v:
+                if rule not in perms.setdefault(k, []):
+                    perms[k].append(rule)
+                    changed = True
+        elif k not in perms or not same(perms[k], v):
+            perms[k] = v
+            changed = True
+    env = data["env"]
+    for k, v in policy["env"].items():
+        if not same(env.get(k), v):
+            env[k] = v
+            changed = True
     return data, changed
 
 
@@ -608,13 +815,29 @@ def turned_on(value, kind):
     return value is True or (isinstance(value, str) and value != "")
 
 
-def local_overrides(path):
-    """What settings.local.json (project local beats shared project) turns back on."""
+def local_overrides(path, policy):
+    """What settings.local.json (project local beats shared project; arrays merge across scopes)
+    turns back on or widens."""
     if not os.path.isfile(path):
         return []
     _, data = read_json(path)
     found = []
     if isinstance(data, dict):
+        if "sandbox" in data and data["sandbox"] != {}:
+            found.append("sandbox")
+        perms = data.get("permissions")
+        if isinstance(perms, dict):
+            if perms.get("additionalDirectories") not in (None, []):
+                found.append("permissions.additionalDirectories")
+            found += ["permissions.%s" % k for k in ("blockReadsOutsideWorkingDirectories",
+                                                     "blockWritesOutsideWorkingDirectories")
+                      if k in perms and perms[k] is not True]
+            allow = perms.get("allow")
+            if isinstance(allow, list) and any(isinstance(a, str) and a.strip().startswith("Bash") for a in allow):
+                found.append("a Bash rule in permissions.allow")
+        env = data.get("env")
+        if isinstance(env, dict):
+            found += ["env.%s" % k for k in policy["env"] if k in env]
         att = data.get("attribution")
         if att is True:
             found.append("attribution")
@@ -637,9 +860,14 @@ def tracked(path):
 
 
 def cmd_claude_settings(args):
-    target = args.target
-    if target is None:
-        target = load_config(args.config, None)["root"]
+    c = load_config(args.config, None)
+    values = placeholder_values(c)
+    for key in ("secrets", "home", "base"):
+        if inside(values[key], c["root"]):
+            raise ToolError("paths.%s is inside paths.root, where agents can write; nothing written" % key)
+    policy = render(load_policy(POLICY), values)
+    check_claude_version()
+    target = args.target or c["root"]
     folder = os.path.join(os.path.abspath(target), ".claude")
     path = os.path.join(folder, "settings.json")
     if os.path.islink(folder):
@@ -649,12 +877,12 @@ def cmd_claude_settings(args):
     exists = os.path.isfile(path)
     if exists:
         _, data = read_json(path)
-        data, changed = merged(data)
+        data, changed = merged(data, policy)
     else:
-        data, changed = merged({})
-    overrides = local_overrides(os.path.join(folder, "settings.local.json"))
+        data, changed = merged({}, policy)
+    overrides = local_overrides(os.path.join(folder, "settings.local.json"), policy)
     for o in overrides:
-        info("warning: .claude/settings.local.json sets %s, which turns it back on" % o)
+        info("warning: .claude/settings.local.json sets %s, which turns it back on or widens the sandbox" % o)
 
     if args.check:
         print("agent_env claude-settings: %s" % (("would %s %s" % ("update" if exists else "create", path))
@@ -703,7 +931,7 @@ def main(argv=None):
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--out", help="default <paths.operator>/agent-env")
     p.add_argument("--check", action="store_true", help="report what would change, write nothing")
-    p = sub.add_parser("claude-settings", help="turn Claude Code attribution and agent teams off")
+    p = sub.add_parser("claude-settings", help="sandbox, permissions, attribution and agent teams off")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--target", help="default paths.root")
     p.add_argument("--check", action="store_true", help="report what would change, write nothing")

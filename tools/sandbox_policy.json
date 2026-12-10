@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": true,
+    "excludedCommands": [],
+    "filesystem": {
+      "allowWrite": [],
+      "denyWrite": [
+        "{operator}/starlight.config.json",
+        "{operator}/progress.json",
+        "{operator}/agent-env",
+        "{operator}/agent-ssh",
+        "{operator}/privacy-digest.json",
+        "~/Library/LaunchAgents"
+      ],
+      "denyRead": [
+        "{base}",
+        "{secrets}",
+        "{home}",
+        "~/.gitconfig",
+        "~/.config/git",
+        "~/.ssh",
+        "~/.gnupg",
+        "~/.config/gh",
+        "~/.netrc",
+        "~/Library/Keychains",
+        "~/.zsh_history",
+        "~/.bash_history",
+        "~/Documents",
+        "~/Desktop",
+        "~/Downloads",
+        "~/Library/Mail",
+        "~/Library/Messages",
+        "~/Library/Cookies",
+        "~/Library/Safari"
+      ],
+      "allowRead": []
+    },
+    "network": {
+      "allowedDomains": [
+        "github.com:22",
+        "github.com:443",
+        "ssh.github.com:443",
+        "api.github.com:443"
+      ],
+      "deniedDomains": [],
+      "allowUnixSockets": [
+        "{agentSocket}"
+      ],
+      "allowAllUnixSockets": false,
+      "allowLocalBinding": false
+    },
+    "credentials": {
+      "envVars": [
+        {"name": "GITHUB_TOKEN", "mode": "deny"},
+        {"name": "GH_ENTERPRISE_TOKEN", "mode": "deny"},
+        {"name": "ANTHROPIC_API_KEY", "mode": "deny"},
+        {"name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny"},
+        {"name": "NPM_TOKEN", "mode": "deny"},
+        {"name": "NUGET_API_KEY", "mode": "deny"}
+      ]
+    }
+  },
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "allow": [
+      "Edit(/**)"
+    ],
+    "deny": [
+      "Read(//{secrets}/**)",
+      "Read(//{home}/**)",
+      "Read(//{base}/**)",
+      "Read(~/.gitconfig)",
+      "Read(~/.config/git/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/Library/Keychains/**)",
+      "Read(~/.netrc)",
+      "Edit(//{operator}/starlight.config.json)",
+      "Edit(//{operator}/progress.json)",
+      "Edit(//{operator}/agent-env/**)",
+      "Edit(//{operator}/agent-ssh/**)",
+      "Edit(//{operator}/privacy-digest.json)",
+      "Edit(~/Library/LaunchAgents/**)",
+      "Bash(sudo *)",
+      "Bash(su *)",
+      "Bash(security *)",
+      "Bash(gh auth token*)",
+      "Bash(*push --force*)",
+      "Bash(*push -f *)",
+      "Bash(*push --force-with-lease*)",
+      "Bash(*push --mirror*)",
+      "Bash(*push * +*)"
+    ],
+    "ask": [
+      "Bash(git push*)",
+      "Bash(git -C * push*)",
+      "Bash(*agent_env.py exec * push*)",
+      "Bash(rm -r*)",
+      "Bash(rm -fr*)",
+      "Bash(rm -Rf*)",
+      "Bash(git clean*)",
+      "Bash(git -C * clean*)",
+      "Bash(git reset --hard*)",
+      "Bash(git -C * reset --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore*)",
+      "Bash(git -C * restore*)",
+      "Bash(git stash drop*)",
+      "Bash(git stash clear*)",
+      "Bash(git branch -D*)",
+      "Bash(git -C * branch -D*)"
+    ]
+  },
+  "env": {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GH_TOKEN": "agent-env-no-token",
+    "NUGET_PACKAGES": "{root}/.cache/nuget",
+    "DOTNET_CLI_HOME": "{root}/.cache/dotnet",
+    "npm_config_cache": "{root}/.cache/npm",
+    "PIP_CACHE_DIR": "{root}/.cache/pip"
+  }
+}
