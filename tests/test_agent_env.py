@@ -44,6 +44,12 @@ inside the sandbox use a fake ssh-add that lists both agent keys instead of a
 real agent socket. The harness's parent environment drops the real sandbox's
 SRT_SSH_PROXY_COMMAND and SANDBOX_RUNTIME, so no other test sees them.
 
+Review carry-overs after f70e664: sb39 (L2: a repository folder named with
+braces, such as x{y} or {home}, renders literally in its {repo} entries; the
+placeholders are rendered first and the repository path substituted last)
+and sb40 (stage 4 low 4: WebFetch() and WebFetch( ) widen like a bare
+WebFetch).
+
 The ssh-agent subcommand is always run with --launch-agents-dir (a folder in
 the temporary world) and --launchctl (a fake that logs its arguments), so no
 test reads or writes the real ~/Library/LaunchAgents or calls the real
@@ -621,6 +627,7 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(m["schema"], 1)
             self.assertRegex(m["inputs"], r"^[0-9a-f]{64}$")
             want = ({"gitconfig", "allowed_signers", "id_auth.pub", "id_signing.pub", "known_hosts"}   # 0.18 c7
+                    | {"git_guard.py"}                                                                  # 0.18 c37
                     | {"hooks/" + n for n in os.listdir(hooks)})
             self.assertEqual(set(m["files"]), want)
             for rel, digest in m["files"].items():
@@ -3416,6 +3423,50 @@ class TestAgentSandbox(AgentEnvTest):
                     self.assert_refused(run({self.root: fakes} if fakes else None), before, label)
                 finally:
                     self.remove_root_entries()
+
+    # Review carry-overs after f70e664 ---------------------------------------
+    def test_sb39_repository_names_with_braces_render_literally(self):
+        parts = ("config", "hooks", "commondir", "modules")
+        for names in (("x{y}",), ("{home}",), ("{repo}",), ("a{",), ("{home}", "r1", "x{y}")):
+            with self.subTest(names=names):
+                for n in names:
+                    os.makedirs(os.path.join(self.root, n, ".git"))
+                try:
+                    self.fresh_settings()
+                    r = self.claude_settings()
+                    self.assertEqual(r.returncode, 0, "%s: %s" % (names, r.stdout + r.stderr))
+                    deny = self.deny_write()
+                    want = [os.path.join(self.root, n, ".git", part) for n in sorted(names) for part in parts]
+                    mine = [d for d in deny if "/.git/" in d]
+                    self.assertEqual(mine, want, "the {repo} entries are not the literal repository paths")
+                    self.assertFalse([d for d in mine if self.starlight_home.lstrip("/") in d],
+                                     "a folder name was expanded")
+                finally:
+                    for n in names:
+                        remove_tree(os.path.join(self.root, n))
+
+    def test_sb40_webfetch_with_empty_parentheses_is_bare(self):
+        self.fresh_settings()
+        self.assertEqual(self.claude_settings().returncode, 0)
+        up_to_date = self.read_bytes(self.settings_path()).decode("utf-8")
+        for rule in ("WebFetch()", "WebFetch( )", " WebFetch() "):
+            text = json.dumps({"permissions": {"allow": [rule]}})
+            for extra, code in (((), 2), (("--check",), 1)):
+                with self.subTest(rule=rule, check=bool(extra)):
+                    self.fresh_settings(up_to_date, local=text)
+                    r = self.claude_settings(*extra)
+                    out = r.stdout + r.stderr
+                    self.assertEqual(r.returncode, code, "%r: %s" % (rule, out))
+                    self.assertEqual(self.read_bytes(self.settings_path()), up_to_date.encode("utf-8"))
+                    self.assert_names(out, "settings.local.json", "permissions.allow")
+            with self.subTest(rule=rule, shared=True):
+                data = json.loads(up_to_date)
+                data.setdefault("permissions", {}).setdefault("allow", []).append(rule)
+                shared = json.dumps(data, indent=2) + "\n"
+                self.fresh_settings(shared)
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 2, "%r in settings.json: %s" % (rule, r.stdout + r.stderr))
+                self.assertEqual(self.read_bytes(self.settings_path()), shared.encode("utf-8"))
 
 
 if __name__ == "__main__":

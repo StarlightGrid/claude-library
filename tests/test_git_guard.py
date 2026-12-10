@@ -24,12 +24,27 @@ Pinned by these tests (spec 0.18 section 5.4.1 leaves them open):
   Criterion 38's faked listings use the same wrapper to replace os.listdir
   for one folder (the spec names os.listdir).
 
-The guard never starts a process. The wrapper replaces every way Python
-starts one (subprocess.Popen and _posixsubprocess.fork_exec, os.system,
-os.popen, os.exec*, os.spawn*, os.posix_spawn*, os.fork and os.forkpty):
-each writes a marker file naming the call and raises OSError, so any program
-counts, by name or absolute path, git or not. A fake `git` that writes a
-marker also stands first on PATH. Every test checks both markers are absent.
+The guard never starts a process. The wrapper replaces subprocess.Popen,
+os.system, os.popen, os.exec*, os.spawn*, os.posix_spawn*, os.fork and
+os.forkpty, and the same names in the posix module (posix.system,
+posix.fork, ...), which a direct `import posix` would reach: each writes a
+marker file naming the call and raises OSError, so any program counts, by
+name or absolute path, git or not. It also replaces
+_posixsubprocess.fork_exec, but that catches only a direct call: subprocess
+binds its own reference to fork_exec when it is imported, so every
+subprocess call is caught by the Popen trap instead. A fake `git` that
+writes a marker also stands first on PATH. Every test checks both markers
+are absent.
+
+Review carry-overs L3 and L4 (card 0.18, after f70e664):
+- An OSError from os.listdir or from hashing a file (the root, a .git
+  folder, .git/hooks, .git/config, a hook file) makes record and check
+  refuse: exit 2, a message, no traceback, the record unchanged. A listing
+  fault is faked by the wrapper ({folder: {"raise": "EACCES"}}); a file that
+  cannot be hashed is a real mode 000 file.
+- check without names reports a new folder whose .git is a file or a
+  symlink as "<folder>: .git is not a folder" (exit 1, a failing part), not
+  as "not in the record".
 """
 
 import json
@@ -70,20 +85,26 @@ try:
     _posixsubprocess.fork_exec = _trap("_posixsubprocess.fork_exec")
 except ImportError:
     pass
+import posix
 for _name in ("system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp",
               "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
               "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"):
-    if hasattr(os, _name):
-        setattr(os, _name, _trap("os." + _name))
+    for _module in (os, posix):
+        if hasattr(_module, _name):
+            setattr(_module, _name, _trap(_module.__name__ + "." + _name))
 
 
 def _listdir(path="."):
-    names = _real_listdir(path)
     if isinstance(path, (int, bytes)):
-        return names
+        return _real_listdir(path)
     spec = _FAKES.get(os.path.realpath(os.fsdecode(path)))
+    names = _real_listdir(path)
     if spec is None:
         return names
+    if "raise" in spec:
+        import errno
+        code = getattr(errno, spec["raise"])
+        raise OSError(code, os.strerror(code), path)
     renamed = [spec.get("rename", {}).get(n, n) for n in names]
     return renamed + [n for n in spec.get("add", []) if n not in renamed]
 
@@ -550,6 +571,77 @@ class GitGuardTest(unittest.TestCase):
                 self.record_ok()
                 grow()
                 self.assert_check_fails(label, "workshop root")
+
+
+    # Review carry-overs L3 and L4 (after f70e664) -----------------------------
+    def test_l3_wrapper_traps_posix_directly(self):
+        """The trap covers `import posix` too (a fixture check: it must pass before and after the fix)."""
+        script = os.path.join(self.world, "posix-probe.py")
+        write(script, "import posix\ntry:\n    posix.system('true')\nexcept OSError:\n    pass\n"
+                      "try:\n    posix.fork()\nexcept OSError:\n    pass\n")
+        saved, self.guard = self.guard, script
+        try:
+            self.run_guard()
+        finally:
+            self.guard = saved
+        self.assertEqual(read_bytes(self.process_marker).decode().split(), ["posix.system", "posix.fork"])
+        os.remove(self.process_marker)
+
+    def assert_refused_cleanly(self, r, label, name=None):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 2, "%s: %s" % (label, out))
+        self.assertNotIn("Traceback", out, "%s: a traceback instead of a refusal" % label)
+        self.assertTrue(out.strip(), "%s: no message" % label)
+        if name:
+            self.assertIn(name, out, "%s: the message does not name %s" % (label, name))
+
+    def os_error_cases(self):
+        """(label, repository named or None, listing fakes, files made mode 000)."""
+        git = os.path.join(self.r1, ".git")
+        hook = os.path.join(git, "hooks", "pre-commit.sample")
+        return (("os.listdir of the root fails", None, {self.root: {"raise": "EACCES"}}, ()),
+                ("os.listdir of r1/.git fails", "r1", {git: {"raise": "EACCES"}}, ()),
+                ("os.listdir of r1/.git/hooks fails", "r1", {os.path.join(git, "hooks"): {"raise": "EACCES"}}, ()),
+                ("r1/.git/config cannot be hashed", "r1", None, (os.path.join(git, "config"),)),
+                ("a hook file in r1 cannot be hashed", "r1", None, (hook,)))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
+    def test_l3_os_errors_refuse_without_a_traceback(self):
+        for label, name, fakes, locked in self.os_error_cases():
+            for command in ("check", "record"):
+                for names in ((), (name,)) if name else ((),):
+                    with self.subTest(label, command=command, names=names):
+                        remove(self.record_file)
+                        self.record_ok()
+                        before = self.record_bytes()
+                        modes = [(path, stat.S_IMODE(os.stat(path).st_mode)) for path in locked]
+                        for path, _ in modes:
+                            os.chmod(path, 0)
+                        try:
+                            r = self.run_guard(command, *names, fakes=fakes)
+                        finally:
+                            for path, mode in modes:
+                                os.chmod(path, mode)
+                        self.assert_refused_cleanly(r, "%s (%s %s)" % (label, command, " ".join(names)), name)
+                        self.assertEqual(self.record_bytes(), before, "%s: the record file changed" % label)
+
+    def test_l4_new_folder_with_a_git_file_is_not_a_folder(self):
+        new = os.path.join(self.root, "newcomer")
+        for kind in ("file", "symlink"):
+            with self.subTest(kind):
+                remove(new)
+                remove(self.record_file)
+                self.record_ok()
+                os.makedirs(new)
+                if kind == "file":
+                    write(os.path.join(new, ".git"), "gitdir: %s\n" % os.path.join(self.world, "elsewhere.git"))
+                else:
+                    os.symlink(os.path.join(self.r1, ".git"), os.path.join(new, ".git"))
+                r = self.check()
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, "%s: %s" % (kind, out))
+                self.assert_line(r, "newcomer", ".git is not a folder", label=kind)
+                self.assertNotIn("not in the record", out.lower(), "%s: reported as not in the record" % kind)
 
 
 if __name__ == "__main__":

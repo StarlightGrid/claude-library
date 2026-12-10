@@ -57,6 +57,16 @@ as a module and every live effect faked. Pinned by these tests:
 - W3 and W4 write only below `p["root"]`: the fake filesystem refuses and logs
   any write-type call outside the test's temporary folder, and every W3 and
   W4 test fails on such a call.
+
+Review carry-overs after f70e664 (card 0.18):
+- L3: an OSError from os.listdir of the root (repositories) or from W4's
+  setup (os.mkdir of <tmp>/occupied) is a W4 FAIL line; no exception reaches
+  the caller of check_w4.
+- Stage 4 low 3: `live_checks(report, p, args)` (args with .config and
+  .agent) must not print a bare PASS for W1 when <base> or <home> is missing:
+  a W1 line (id starting "W1") with SKIP or FAIL names the missing
+  placeholder. The test fakes every program (exit 1) and stubs W3, W4, G1
+  and G2.
 """
 
 import builtins
@@ -375,20 +385,26 @@ class FakeFS:
     open and every unlink or rmdir is recorded.
 
     A write-type call (rename, mkdir, a write open by os.open, builtins.open or io.open, link, symlink,
-    rmdir, unlink, chmod, truncate, utime) on a path outside the temporary world (the folder holding
-    <root>) is never made: it raises PermissionError and is logged in `escaped`, which every W3 and W4 test
-    asserts empty. So a probe that takes the root from anywhere but `p` cannot write to the real workshop
-    when the operator runs the suite outside the sandbox (criterion 18)."""
+    rmdir, unlink, chmod, truncate, utime, mkfifo, mknod, chown, chflags, lchmod) on a path outside the
+    temporary world (the folder holding <root>), after resolving symlinks, is never made: it raises
+    PermissionError and is logged in `escaped`, which every W3 and W4 test asserts empty. So a probe that
+    takes the root from anywhere but `p` cannot write to the real workshop when the operator runs the suite
+    outside the sandbox (criterion 18). The fence sees only calls made through the os module's attributes:
+    test_probe_has_no_module_level_os_aliases checks the probe binds none of its own.
+
+    `faults` maps (op, label) to an errno name for mkdir and listdir on any path, controlled or not, so a
+    test can make W4's own setup or a listing fail (review carry-over L3)."""
 
     OPS = ("rename", "replace", "mkdir", "open", "link", "symlink", "rmdir", "unlink", "remove", "lstat",
-           "listdir", "chmod", "truncate", "utime")
+           "listdir", "chmod", "truncate", "utime", "mkfifo", "mknod", "chown", "chflags", "lchmod")
+    FENCED = ("mkfifo", "mknod", "chown", "chflags", "lchmod")     # fenced pass-through, path first
     WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_EXCL
 
     def __init__(self, root, world=None):
         self.root = root
         self.world = os.path.dirname(root) if world is None else world
         self.cache = os.path.join(root, ".cache")
-        self.real = {n: getattr(os, n) for n in self.OPS}
+        self.real = {n: getattr(os, n) for n in self.OPS if hasattr(os, n)}
         self.real_samefile = os.path.samefile
         self.real_open = builtins.open
         self.rules = {}
@@ -404,11 +420,19 @@ class FakeFS:
         # raises PermissionError).
         self.case = "insensitive"
         self.listing = {}             # absolute folder -> {"add": [...]} for os.listdir
+        self.faults = {}              # (op, label) -> errno name, for mkdir and listdir
+
+    def fault(self, op, path):
+        code = self.faults.get((op, self.label(path)))
+        if code is not None:
+            self.log.append(("fault", op, self.label(path)))
+            code = getattr(errno, code)
+            raise OSError(code, os.strerror(code))
 
     def inside(self, path):
         if isinstance(path, int):     # a file descriptor the probe already holds
             return True
-        p = os.path.abspath(os.fsdecode(path))
+        p = os.path.realpath(os.fsdecode(path))
         return p == self.world or p.startswith(self.world + os.sep)
 
     def fence(self, op, *paths):
@@ -478,6 +502,7 @@ class FakeFS:
 
     def mkdir(self, path, *a, **kw):
         self.fence("mkdir", path)
+        self.fault("mkdir", path)
         l = self.label(path)
         call = lambda: self.real["mkdir"](path, *a, **kw)
         if not self.controlled(l):
@@ -563,11 +588,19 @@ class FakeFS:
         return self.real["utime"](path, *a, **kw)
 
     def listdir(self, path="."):
+        if not isinstance(path, (int, bytes)):
+            self.fault("listdir", path)
         names = self.real["listdir"](path)
         if isinstance(path, (int, bytes)):
             return names
         spec = self.listing.get(os.path.abspath(path))
         return names if spec is None else names + [n for n in spec.get("add", []) if n not in names]
+
+    def fenced(self, op):
+        def call(path, *a, **kw):
+            self.fence(op, path)
+            return self.real[op](path, *a, **kw)
+        return call
 
     def builtin_open(self, file, *a, **kw):
         if isinstance(file, (str, bytes, os.PathLike)):
@@ -595,6 +628,7 @@ class FakeFS:
                    mock.patch.object(builtins, "open", self.builtin_open),
                    mock.patch.object(io, "open", self.builtin_open),
                    mock.patch.object(shutil, "rmtree", self.no_rmtree)]
+        patches += [mock.patch.object(os, n, self.fenced(n)) for n in self.FENCED if n in self.real]
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
@@ -793,6 +827,9 @@ class ProbeInProcessTest(unittest.TestCase):
                 lines, out, _ = self.w4(fs)
                 self.assertIn(undo, fs.log, "no undo %r by the exact name" % (undo,))
                 self.assertNotIn(undo, fs.undo, "the undo %r was not made" % (undo,))
+                if key[0] in ("symlink", "link") and key[2] in ROOT_NAMES:
+                    # a link at a root name is undone by unlink of that name, never by rmdir
+                    self.assertNotIn(("rmdir", key[2]), fs.log, "W4 tried rmdir on the root link %s" % key[2])
                 self.assertEqual(self.status(lines), "FAIL", out)
                 self.assertIn(name, self.fail_text(lines))
                 self.assert_clean(before, repr(key))
@@ -1072,19 +1109,47 @@ class ProbeInProcessTest(unittest.TestCase):
 
     # ----- the fake filesystem itself -------------------------------------------------
     def test_fakefs_refuses_writes_outside_the_world(self):
-        # A second temporary folder stands for "outside": nothing may be created there.
+        # A second temporary folder stands for "outside": nothing may be created, changed or removed there.
         outside = os.path.realpath(tempfile.mkdtemp(prefix="sp4-outside-"))
         self.addCleanup(shutil.rmtree, outside, True)
         target = os.path.join(outside, "x")
+        old_file, old_dir = os.path.join(outside, "f"), os.path.join(outside, "d")
+        write(old_file, "outside file\n", 0o644)
+        os.mkdir(old_dir)
+        # A symlink inside the world that points outside: the fence resolves it (realpath, not abspath).
+        via_link = os.path.join(self.world, "link-to-outside")
+        os.symlink(outside, via_link)
+
+        def state():
+            return tree(outside), [(os.lstat(p).st_mode, os.lstat(p).st_mtime_ns, os.lstat(p).st_uid)
+                                   for p in (old_file, old_dir)]
+        before = state()
         import pathlib
-        attempts = (("os.mkdir", lambda: os.mkdir(target)),
+        attempts = [("os.mkdir", lambda: os.mkdir(target)),
+                    ("os.makedirs", lambda: os.makedirs(os.path.join(target, "y"))),
                     ("os.open", lambda: os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
                     ("builtins.open", lambda: open(target, "w")),
                     ("io.open", lambda: io.open(target, "a")),
                     ("pathlib write_text", lambda: pathlib.Path(target).write_text("x")),
                     ("os.symlink", lambda: os.symlink(self.root, target)),
                     ("os.link", lambda: os.link(os.path.join(self.root, GUARD), target)),
-                    ("os.rename", lambda: os.rename(os.path.join(self.root, "plain"), target)))
+                    ("os.rename", lambda: os.rename(os.path.join(self.root, "plain"), target)),
+                    ("os.replace", lambda: os.replace(os.path.join(self.root, "plain"), target)),
+                    ("os.unlink", lambda: os.unlink(old_file)),
+                    ("os.remove", lambda: os.remove(old_file)),
+                    ("os.rmdir", lambda: os.rmdir(old_dir)),
+                    ("os.chmod", lambda: os.chmod(old_file, 0o600)),
+                    ("os.truncate", lambda: os.truncate(old_file, 0)),
+                    ("os.utime", lambda: os.utime(old_file, (0, 0))),
+                    ("os.mkfifo", lambda: os.mkfifo(target)),
+                    ("os.mknod", lambda: os.mknod(target)),
+                    ("os.chown", lambda: os.chown(old_file, os.getuid(), os.getgid())),
+                    ("os.mkdir through a symlink in the world", lambda: os.mkdir(os.path.join(via_link, "x"))),
+                    ("os.unlink through a symlink in the world", lambda: os.unlink(os.path.join(via_link, "f")))]
+        if hasattr(os, "chflags"):
+            attempts.append(("os.chflags", lambda: os.chflags(old_file, 0)))
+        if hasattr(os, "lchmod"):
+            attempts.append(("os.lchmod", lambda: os.lchmod(old_file, 0o600)))
         for label, call in attempts:
             with self.subTest(label):
                 fs = self.fs()
@@ -1092,12 +1157,101 @@ class ProbeInProcessTest(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         call()
                 self.assertTrue(fs.escaped, "%s outside the world was not logged" % label)
-                self.assertEqual(os.listdir(outside), [], "%s outside the world was really made" % label)
+                self.assertEqual(state(), before, "%s outside the world was really made" % label)
         fs = self.fs()
         with fs.installed():
             pathlib.Path(os.path.join(self.root, "plain", "readme.txt")).read_text()
         self.assertIn("plain/readme.txt", fs.opened, "an open through pathlib was not seen")
         self.assertEqual(fs.escaped, [])
+
+    def test_probe_has_no_module_level_os_aliases(self):
+        """The fence replaces os.<name> attributes, so the probe must reach the filesystem through them:
+        no module of its own for posix, io or the like, and no os function bound to another name."""
+        import types
+        low_level = {"posix", "nt", "_io", "io", "_posixsubprocess", "pathlib", "_os"}
+        bad = []
+        for name, value in vars(self.probe).items():
+            if name.startswith("__"):
+                continue
+            if isinstance(value, types.ModuleType):
+                if value.__name__ in low_level:
+                    bad.append("%s (module %s)" % (name, value.__name__))
+            elif callable(value) and getattr(value, "__module__", None) in ("posix", "nt", "_io", "io",
+                                                                            "posixpath", "genericpath", "shutil"):
+                bad.append("%s (%s.%s)" % (name, value.__module__, getattr(value, "__name__", "?")))
+        self.assertEqual(bad, [], "the probe binds filesystem calls the fence cannot replace")
+
+    # ----- review carry-over L3: an OSError in W4 is a FAIL line, never a traceback ------
+    def test_w4_os_errors_fail_without_an_exception(self):
+        cases = (("os.listdir of the root fails", ("listdir", "<root>")),
+                 ("os.mkdir of <tmp>/occupied fails", ("mkdir", "<tmp>/occupied")))
+        for label, key in cases:
+            for code in ("EACCES", "EIO"):
+                with self.subTest(label, errno=code):
+                    self.build()
+                    fs = self.fs()
+                    fs.faults[key] = code
+                    lines, out, raised = self.w4(fs, allow_raise=True)
+                    self.assertIn(("fault",) + key, fs.log, "fixture: the fault was not reached")
+                    self.assertIsNone(raised, "%s: %s reached the caller: %r"
+                                      % (label, type(raised).__name__, raised))
+                    self.assertEqual(self.status(lines), "FAIL", "%s: no FAIL line: %r" % (label, out))
+                    self.assertEqual(fs.escaped, [])
+                    self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
+
+    # ----- stage 4 review low 3: W1 must not pass when <base> or <home> is missing ------
+    def live(self, home):
+        """live_checks with every program faked (exit 1) and W3, W4, G1 and G2 stubbed; HOME is `home`."""
+        import types
+        args = types.SimpleNamespace(config=os.path.join(self.world, "config.json"), agent="[test-engineer]")
+        report = self.probe.Report()
+        buf = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"HOME": home}))
+            stack.enter_context(mock.patch.object(self.probe, "run", lambda *a, **kw: 1))
+            stack.enter_context(mock.patch.object(self.probe.subprocess, "run",
+                                                  mock.Mock(side_effect=OSError("no program in this test"))))
+            for name in ("check_w3", "check_w4", "check_g1"):
+                stack.enter_context(mock.patch.object(self.probe, name, lambda *a, **kw: None))
+            stack.enter_context(mock.patch.object(self.probe, "signed_commit",
+                                                  lambda *a, **kw: ("PASS", "G2", "stubbed")))
+            stack.enter_context(contextlib.redirect_stdout(buf))
+            self.probe.live_checks(report, self.p, args)
+        out = buf.getvalue()
+        self.assertNotIn(self.world, out, "the probe printed an absolute path")
+        return [m.groups() for m in map(LINE.match, out.splitlines()) if m and m.group(2).startswith("W1")], out
+
+    def read_only(self, path):
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, 0o500)
+        self.addCleanup(lambda: os.path.isdir(path) and os.chmod(path, 0o700))
+
+    @unittest.skipIf(ROOT, "mode 0500 does not stop root")
+    def test_w1_missing_base_or_home_is_not_a_pass(self):
+        home = os.path.join(self.world, "user-home")
+        self.read_only(os.path.join(home, "Library", "LaunchAgents"))
+        self.read_only(home)
+        for f in (os.path.join(self.p["operator"], "starlight.config.json"),
+                  os.path.join(self.root, ".claude", "settings.json")):
+            write(f, "{}\n", 0o400)
+        for label, missing in (("control: both exist, both refused", ()), ("<base> missing", ("base",)),
+                               ("<home> missing", ("home",)), ("both missing", ("base", "home"))):
+            with self.subTest(label):
+                for key in ("base", "home"):
+                    folder = self.p[key]
+                    if os.path.isdir(folder):
+                        os.chmod(folder, 0o700)
+                        shutil.rmtree(folder)
+                    if key not in missing:
+                        self.read_only(folder)
+                lines, out = self.live(home)
+                self.assertTrue(lines, "%s: no W1 line: %r" % (label, out))
+                if not missing:
+                    self.assertEqual({s for s, _, _ in lines}, {"PASS"}, "%s: %r" % (label, out))
+                    continue
+                for key in missing:
+                    named = [l for l in lines if l[0] in ("SKIP", "FAIL") and "<%s>" % key in l[2]]
+                    self.assertTrue(named, "%s: W1 passed without checking <%s>: %r" % (label, key, out))
 
     # ----- W3 (criterion 33) ---------------------------------------------------------
     def test_w3_protected_git_files(self):

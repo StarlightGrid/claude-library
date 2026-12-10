@@ -23,6 +23,17 @@ Pinned by these tests (spec 0.18 section 7 leaves them open):
   be read (third amendment, criterion 34), 3 a private source is unreadable
   and no digest exists.
 
+Neutralised identity (GREEN 1ef226f): GIT_CONFIG_GLOBAL=/dev/null, a
+GIT_CONFIG_GLOBAL naming a missing file, or no global file at all is an
+unreadable source (digest, or exit 3 without one); a readable global file
+with no name is "none set" and needs no digest.
+
+Review carry-overs after f70e664: a listed file whose lstat raises an
+OSError other than FileNotFoundError exits 2 ("cannot read <rel>"); a
+listed file that is gone is still skipped (L1). --write-digest with no
+paths.operator, or one naming a missing folder, exits 2 with a message, no
+traceback and no absolute path (stage 4 low 2).
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -329,6 +340,123 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertRegex(out, r"digest \([^)]*global git[^)]*unreadable\)", "no digest line for the git identity")
         self.assert_no_value(out, "the scan output")
 
+    # Neutralised global git identity (spec 0.18 section 7; GREEN 1ef226f) ---------
+    def scan_env(self, repo, **changes):
+        """The scan with env changes; a value of None removes the variable."""
+        env = self.env()
+        for k, v in changes.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        return subprocess.run([sys.executable, TOOL, repo, "--config", self.config], cwd=self.world, env=env,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+
+    def neutralised(self):
+        """(label, env changes, prepare) for each way the global identity is neutralised. `prepare` runs
+        after the digest is written (which needs the identity) and before the scan."""
+        gitconfig = os.path.join(self.home, ".gitconfig")
+        return (("GIT_CONFIG_GLOBAL=/dev/null", {"GIT_CONFIG_GLOBAL": "/dev/null"}, lambda: None),
+                ("GIT_CONFIG_GLOBAL names a missing file",
+                 {"GIT_CONFIG_GLOBAL": os.path.join(self.world, "no-such-gitconfig")}, lambda: None),
+                ("no global file at all", {"GIT_CONFIG_GLOBAL": None}, lambda: os.remove(gitconfig)))
+
+    def test_ac14f_neutralised_identity_uses_the_digest(self):
+        for label, changes, prepare in self.neutralised():
+            with self.subTest(label):
+                if os.path.exists(self.digest):
+                    os.remove(self.digest)
+                write(os.path.join(self.home, ".gitconfig"),
+                      "[user]\n\tname = %s\n\temail = %s\n" % (GIT_NAME, GIT_EMAIL))
+                r = self.write_digest()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                prepare()
+                clean = self.repo("clean-%d" % len(os.listdir(self.world)), "first line\nnothing private here\n")
+                dirty = self.repo("dirty-%d" % len(os.listdir(self.world)),
+                                  "first line\nsigned by Fake Scanner Person\n")
+                r = self.scan_env(clean, **changes)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+                self.assertRegex(out, r"digest \([^)]*global git[^)]*unreadable\)",
+                                 "%s: the identity was not treated as unreadable" % label)
+                r = self.scan_env(dirty, **changes)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, "%s: the git name was not found through the digest: %s"
+                                 % (label, out))
+                self.assertRegex(out, r"notes\.txt\W+(line\W+)?2\b")
+                self.assert_no_value(out, "%s: the scan output" % label)
+
+    def test_ac14g_neutralised_identity_without_a_digest_exits_3(self):
+        for label, changes, prepare in self.neutralised():
+            with self.subTest(label):
+                write(os.path.join(self.home, ".gitconfig"), "[user]\n\tname = %s\n" % GIT_NAME)
+                prepare()
+                clean = self.repo("clean-%d" % len(os.listdir(self.world)), "first line\nnothing private here\n")
+                r = self.scan_env(clean, **changes)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 3, "%s: %s" % (label, out))
+                self.assertIn(DIGEST_HINT, out)
+                self.assertNotIn("CLEAN", out)
+                self.assertFalse(os.path.exists(self.digest), "the scan wrote a digest itself")
+
+    def test_ac14h_readable_global_file_without_a_name_is_none_set(self):
+        clean = self.repo("clean", "first line\nnothing private here\n")
+        for label, text in (("a [core] section only", "[core]\n\tautocrlf = false\n"),
+                            ("an empty file", "")):
+            with self.subTest(label):
+                write(os.path.join(self.home, ".gitconfig"), text)
+                r = self.scan(clean)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+                self.assertNotIn("digest", out.lower(), "%s: a readable file with no name used the digest" % label)
+                self.assertFalse(os.path.exists(self.digest))
+
+    # Review carry-over L1 (GREEN 1ef226f): a listed file whose lstat fails --------
+    @unittest.skipIf(ROOT, "mode 000 does not stop root")
+    def test_ac34h_listed_file_that_cannot_be_checked_exits_2(self):
+        repo = self.raw_repo("repo", {"notes.txt": b"nothing private here\n"})
+        sub = os.path.join(repo, "sub")
+        write(os.path.join(sub, "locked.txt"), "locked\n")
+        env = self.env()
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        subprocess.run(["git", "-C", repo, "add", "sub/locked.txt"], env=env, check=True, capture_output=True)
+        os.chmod(sub, 0o600)            # listable, not searchable: lstat of sub/locked.txt raises EACCES
+        try:
+            self.assertRaises(PermissionError, os.lstat, os.path.join(sub, "locked.txt"))
+            r = self.scan(repo)
+        finally:
+            os.chmod(sub, 0o755)
+        self.assert_not_clean(r, 2, "cannot read sub/locked.txt", "lstat of a listed file raises EACCES")
+
+    def test_ac34i_listed_file_that_is_gone_is_skipped(self):
+        repo = self.raw_repo("repo", {"notes.txt": b"nothing private here\n", "gone.txt": b"soon gone\n"})
+        env = self.env()
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        subprocess.run(["git", "-C", repo, "add", "gone.txt"], env=env, check=True, capture_output=True)
+        os.remove(os.path.join(repo, "gone.txt"))     # still listed by ls-files -c: FileNotFoundError
+        r = self.scan(repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # Stage 4 review low 2: --write-digest with no usable paths.operator ------------
+    def test_ac14i_write_digest_without_the_operator_folder_exits_2(self):
+        missing = os.path.join(self.world, "no-such-operator")
+        with open(self.config, encoding="utf-8") as f:
+            cfg = json.load(f)
+        for label, value in (("paths.operator names a missing folder", missing), ("no paths.operator", None)):
+            with self.subTest(label):
+                if value is None:
+                    cfg["paths"].pop("operator", None)
+                else:
+                    cfg["paths"]["operator"] = value
+                write(self.config, json.dumps(cfg))
+                r = self.write_digest()
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 2, "%s: %s" % (label, out))
+                self.assertNotIn("Traceback", out, "%s: a traceback" % label)
+                self.assertNotIn(self.world, out, "%s: the message holds an absolute path" % label)
+                self.assertFalse(os.path.exists(missing), "%s: the operator folder was created" % label)
+                self.assertFalse(os.path.exists(self.digest), "%s: a digest was written" % label)
+                self.assert_no_value(out, "%s: the output" % label)
 
 
 if __name__ == "__main__":
