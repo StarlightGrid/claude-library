@@ -8,6 +8,9 @@ The source of truth for the agent, skill, command, and hook definitions used by 
 | `skills/` | Skill definitions |
 | `commands/` | Slash command definitions |
 | `hooks/` | Hook definitions |
+| `routing/matrix.json` | The routing matrix: which agents a card is dispatched to, by signal (Charter 3.2.7). `ROUTING.md` is generated from it |
+| `tools/routing.py` | Renders and checks `ROUTING.md`, and applies the matrix to a card: `routing.py route feature frontend docs` |
+| `tools/sync_agents.py` | Copies the profiles into a `.claude/agents/` folder for Claude Code, mapping each tier to a model and leaving out any agent you switched off. Run it after changing a profile |
 | `.gitmessage` | The commit message template every commit follows (Charter 2.11.7). The agents' git environment uses it, and you can too: `git config commit.template <path>` |
 
 ## Org chart
@@ -90,7 +93,16 @@ The relay order is in Charter 3.2.1: `[architect]` → `[ux-designer]` → `[dat
 
 ## Status
 
-Every profile in `agents/` is a **stub**: front matter plus the Charter responsibilities. The full profiles are authored under roadmap deliverable 0.1.
+Each profile in `agents/` has a `status`:
+
+- `approved`: the CEO went through it in an interview. (`[chief-of-staff]`)
+- `defaults-applied`: written from the Charter, with recommended answers applied to its open questions, but not yet interviewed in detail. The other 25 are here.
+
+Every profile has "When to use" and "When to skip" sections and a **Routing** section generated from the routing matrix (`tools/routing.py profiles`). The matrix decides when an agent runs (Charter 3.2.7).
+
+## Using the profiles
+
+Run `python3 claude-library/tools/sync_agents.py` from the workspace. It writes generated copies to `<workspace>/.claude/agents/`, so a Claude Code session in the workspace can delegate to them. To switch an agent off, set `"agents": {"<tag>": {"enabled": false}}` in `operator/starlight.config.json` and sync again. A switched-off agent is never used (Charter 3.2.7 a).
 
 ## Rules
 

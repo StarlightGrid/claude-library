@@ -3,3 +3,7 @@
 starlight.config.json
 secrets/
 home/
+
+# Python
+__pycache__/
+*.pyc
