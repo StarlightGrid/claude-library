@@ -93,7 +93,11 @@ def root_entry(root):
 def repositories(root):
     """(repository names, names whose .git exists but is not a real folder), each sorted."""
     repos, bad = [], []
-    for name in sorted(os.listdir(root)):
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as e:
+        raise Refused("%s: cannot list the root (%s)" % (ROOT_LABEL, type(e).__name__))
+    for name in names:
         st = lstat_or_none(os.path.join(root, name))
         if st is None or not stat.S_ISDIR(st.st_mode):
             continue
@@ -133,7 +137,8 @@ def hooks_list(hooks):
 
 
 def inspect(root, name):
-    """(entry, problems) for one repository. entry is None when .git is not a real folder."""
+    """(entry, problems) for one repository. entry is None when .git is not a real folder. An OSError
+    while listing or hashing inside .git is a refusal naming the repository."""
     repo = os.path.join(root, name)
     st = lstat_or_none(repo)
     if st is None:
@@ -147,17 +152,20 @@ def inspect(root, name):
     if not stat.S_ISDIR(st.st_mode):
         return None, ["%s: .git is not a folder" % name]
     problems = []
-    listed = sorted(n for n in os.listdir(git) if n.casefold() in GIT_NAMES)
-    for n in GIT_NAMES:
-        if lstat_or_none(os.path.join(git, n)) is not None and not [x for x in listed if x.casefold() == n]:
-            listed.append(n)
-    for n in sorted(listed):
-        problems.append("%s: .git/%s exists" % (name, n))
-    config = os.path.join(git, "config")
-    st = lstat_or_none(config)
-    if st is None or not stat.S_ISREG(st.st_mode):
-        raise Refused("%s: .git/config is missing or not a regular file" % name)
-    entry = {"config": sha256_file(config), "hooks": hooks_list(os.path.join(git, "hooks"))}
+    try:
+        listed = sorted(n for n in os.listdir(git) if n.casefold() in GIT_NAMES)
+        for n in GIT_NAMES:
+            if lstat_or_none(os.path.join(git, n)) is not None and not [x for x in listed if x.casefold() == n]:
+                listed.append(n)
+        for n in sorted(listed):
+            problems.append("%s: .git/%s exists" % (name, n))
+        config = os.path.join(git, "config")
+        st = lstat_or_none(config)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            raise Refused("%s: .git/config is missing or not a regular file" % name)
+        entry = {"config": sha256_file(config), "hooks": hooks_list(os.path.join(git, "hooks"))}
+    except OSError as e:
+        raise Refused("%s: cannot read .git (%s)" % (name, type(e).__name__))
     return entry, problems
 
 
@@ -243,13 +251,16 @@ def cmd_check(names):
         lines.append("%s: %s" % (ROOT_LABEL, reason))
     try:
         record = load_record()
-    except Refused as e:
+        repos, bad = repositories(root)
+    except Refused:
         for l in lines:
             print(l)
         raise
-    repos, bad = repositories(root)
     targets = list(names) if names else sorted(set(record) | set(repos) | set(bad))
     for n in targets:
+        if n not in record and not names and n in bad:
+            lines.append("%s: .git is not a folder" % n)
+            continue
         if n not in record:
             refused.append("%s: not in the record; run git_guard.py record %s if it is yours" % (n, n))
             continue

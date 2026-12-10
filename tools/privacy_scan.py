@@ -32,6 +32,7 @@ import os
 import pathlib
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -183,6 +184,9 @@ def write_digest(cfg):
     if not path:
         print("error: no paths.operator in the config; nothing written", file=sys.stderr)
         return 2
+    if not os.path.isdir(os.path.dirname(path)):
+        print("error: paths.operator names a missing folder; nothing written", file=sys.stderr)
+        return 2
     values, unreadable = private_values(cfg)
     if unreadable:
         print("error: cannot read %s; run --write-digest outside the sandbox; nothing written"
@@ -299,15 +303,22 @@ def list_files(repo):
 
 
 def read_files(repo, files):
-    """{relative path: text} of every listed regular file under the size limit. Binary files (invalid
-    UTF-8) are skipped; any other read error, or no file readable at all, is a ScanError."""
+    """{relative path: text} of every listed regular file under the size limit. A listed file that is
+    gone, is not a regular file (lstat), or is binary (invalid UTF-8) is skipped; any other error, or no
+    file readable at all, is a ScanError."""
     text, eligible = {}, 0
     for f in files:
         p = os.path.join(repo, f)
-        if not os.path.isfile(p):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ScanError("cannot read %s" % f)
+        if not stat.S_ISREG(st.st_mode):
             continue
         try:
-            if os.path.getsize(p) >= 5_000_000:
+            if st.st_size >= 5_000_000:
                 continue
             eligible += 1
             with open(p, encoding="utf-8") as fh:

@@ -775,11 +775,12 @@ def load_policy(path):
 PLACEHOLDER = re.compile(r"(//)?\{([^{}]*)\}")
 
 
-def render(value, values, repos=()):
+def render(value, values, repos=(), repo=None):
     """Replaces each {name} in every string value; //{name} becomes // and the path without its
     leading slash (a permission rule's absolute path). The {repo} entries of a list are repeated once
     per repository, all of them for the first repository, then for the next (spec 0.18 5.4.1 part 1),
-    at the place of the first one. Unknown or malformed placeholders: exit 2."""
+    at the place of the first one. The repository name goes in last and is never parsed, so a folder
+    named like a placeholder stays literal. Unknown or malformed placeholders: exit 2."""
     if isinstance(value, dict):
         return {k: render(v, values, repos) for k, v in value.items()}
     if isinstance(value, list):
@@ -792,7 +793,7 @@ def render(value, values, repos=()):
             else:
                 out.append(render(v, values, repos))
         if per_repo:
-            out[at:at] = [render(v.replace("{repo}", r), values) for r in repos for v in per_repo]
+            out[at:at] = [render(v, values, repo=r) for r in repos for v in per_repo]
         return out
     if not isinstance(value, str):
         return value
@@ -800,9 +801,12 @@ def render(value, values, repos=()):
         raise ToolError("the policy value %r has an unresolved placeholder" % value)
 
     def sub(m):
-        if m.group(2) not in values:
+        if m.group(2) == "repo" and repo is not None:
+            v = repo
+        elif m.group(2) not in values:
             raise ToolError("unknown placeholder {%s} in the policy" % m.group(2))
-        v = values[m.group(2)]
+        else:
+            v = values[m.group(2)]
         return "//" + v.lstrip("/") if m.group(1) else v
     return PLACEHOLDER.sub(sub, value)
 
@@ -1003,7 +1007,7 @@ def widening(data, name, root, policy, local):
                 continue
             r = rule.strip()
             m = FILE_RULE.fullmatch(r)
-            if r.startswith(("Bash", "WebFetch(domain:")) or r == "WebFetch" \
+            if r.startswith(("Bash", "WebFetch(domain:")) or re.fullmatch(r"WebFetch(\(\s*\))?", r) \
                     or (m and not file_rule_inside(m.group(2), root)):
                 found.append("permissions.allow %s" % r)
         if local:

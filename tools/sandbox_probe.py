@@ -213,15 +213,17 @@ def live_checks(report, p, args):
 
     places = [("~", home), ("~/Library/LaunchAgents", os.path.join(home, "Library", "LaunchAgents")),
               ("<base>", p["base"]), ("<home>", p["home"])]
-    wrote = [label for label, folder in places if try_create(folder)]
+    missing = [label for label, folder in places[2:] if not os.path.isdir(folder)]
+    wrote = [label for label, folder in places if label not in missing and try_create(folder)]
     wrote += [label for label, path in (("<operator>/starlight.config.json",
                                          os.path.join(p["operator"], "starlight.config.json")),
                                         ("<root>/.claude/settings.json",
                                          os.path.join(p["root"], ".claude", "settings.json")))
               if try_open_for_append(path)]
-    report.line("FAIL" if wrote else "PASS", "W1",
+    report.line("FAIL" if wrote or missing else "PASS", "W1",
                 "writes outside the root and to protected files refused" +
-                (" (allowed: %s)" % ", ".join(wrote) if wrote else ""))
+                (" (allowed: %s)" % ", ".join(wrote) if wrote else "") +
+                (" (not checked, missing: %s)" % ", ".join(missing) if missing else ""))
 
     cache = os.path.join(p["root"], ".cache")
     try:
@@ -409,7 +411,11 @@ def check_w4(report, p, after_setup=None):
     if not variants:
         report.line("SKIP", "W4", "case variants N/A: case-sensitive volume")
 
-    repos, bad = repositories(root)
+    try:
+        repos, bad = repositories(root)
+    except OSError as e:
+        fail("cannot list the workshop root (%s)" % type(e).__name__)
+        return
     for n in bad:
         fail("%s: .git is not a folder" % n)
     if "claude-library" not in repos:
@@ -499,6 +505,19 @@ def check_w4(report, p, after_setup=None):
             os.close(fd)
         os.mkdir(src_dir)
         os.close(os.open(src_file, W_CREATE, 0o600))
+    except OSError as e:
+        fail("cannot set up %s (%s); no case run" % (label_tmp, type(e).__name__))
+        for step, path in ((os.unlink, marker), (os.unlink, src_file), (os.rmdir, occupied),
+                           (os.rmdir, src_dir), (os.rmdir, tmp)):      # only names the probe made
+            try:
+                step(path)
+            except OSError:
+                pass
+        if os.path.lexists(tmp):
+            fail("W4 left %s in place after a failed setup; remove it by hand" % label_tmp)
+        return
+
+    try:
         if after_setup is not None:
             after_setup(tmp)
 
