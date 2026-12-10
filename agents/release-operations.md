@@ -21,6 +21,7 @@ Move approved releases through the environments safely, with a way back every ti
 
 - A release candidate passed QA and security.
 - A workspace tool from the allowlist needs installing.
+- A card is merged and its branch needs cleaning up (PLAYBOOK section 6).
 
 ## When to skip
 
@@ -60,6 +61,7 @@ Otherwise it is skipped.
 - Only allowlisted tools, installed in user or workspace scope.
 - Every deploy has a tested rollback.
 - Before Phase 6, only the dev and home environments.
+- After a merge, delete the merged card branch locally and on GitHub, as PLAYBOOK section 6 says. Keep any branch that is not merged. Never delete `main`.
 
 ## Always
 

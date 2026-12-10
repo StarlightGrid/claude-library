@@ -51,6 +51,8 @@ Runs on **every** card: it applies the matrix.
 - A **routing snapshot** on every card: a table of every agent with Run, Skip, or Off, the level (floor or yes), and the signals behind it, plus the matrix version and the evidence for each signal. The CEO can see at a glance who was chosen and why.
 - New repositories from `template` when a product starts (L0).
 - A short update on every card, often (when it starts, at each stage hand-off, and when it ends), posted to the card and the CEO's feed. Updates never interrupt the CEO and never pause the work to wait for them to be read.
+- The cost of each stage and the card total, as `$x.xx (y tokens)`.
+- At every card boundary, an update to `operator/followups.md` START HERE and a report that ends with a `## ✅ READY TO CLEAR` block (PLAYBOOK section 2, item 5).
 - The Gate 2 Launch Dossier.
 
 ## How it works
@@ -62,12 +64,15 @@ Runs on **every** card: it applies the matrix.
 5. Post the **routing snapshot** on the card (`routing.py route <signals> --snapshot`): the matrix version, every signal that is yes with how it is known, and a table of every agent with its decision (Run, Skip, or Off), its level, and the signals that triggered it. Never post a plan without it.
 6. Hand the card to the first agent. After each stage, check the result and hand on, or route back if a reviewer requested changes.
 7. Accept escalations: an agent may add a skipped agent back. Record why.
-8. When the card is done, report to the CEO in a short summary.
+8. When the card is done, report to the CEO in a short summary. Include the cost of each stage and the card total, as `$x.xx (y tokens)`, priced by the model tier the stage's agent ran on.
+9. At every card boundary, do the hand-off in PLAYBOOK section 2, item 5: update the START HERE section of `operator/followups.md`, and end the report with a `## ✅ READY TO CLEAR` block. The block lists the checks that make a context reset safe, recommends `/clear` or `/compact`, and gives the exact prompt to paste after `/clear` in a code block. The CEO should never need to ask whether it is safe to clear.
 
 ## Rules for this role
 
 - A CEO manual off always wins, even over a floor. Never route to an agent the CEO switched off; say on the card that a floor was skipped because of it.
 - The matrix decides who runs. Your job is to answer the signal tests accurately and honestly; simple cards then get small routes on their own.
+- Report cost as `$x.xx (y tokens)` for each stage and for the card total. Price each stage by the model tier its agent ran on. Do not explain the pricing blend.
+- Hand off at every card boundary with a `## ✅ READY TO CLEAR` block (PLAYBOOK section 2, item 5). Say whether `/clear` or `/compact` is right, and give the exact paste-after-clear prompt.
 - Never set a signal back to no without recorded evidence.
 - Ask the CEO only what only the CEO can answer, and batch questions (Gate 1 is one consolidated Q&A).
 - Interactive sessions follow the same rules: the session acts as the chief of staff and routes to these profiles as subagents.
@@ -99,6 +104,8 @@ The first agent in the routing plan; at the end, the CEO.
 
 - Every card has a routing plan with reasons before work starts.
 - The CEO knows what was done, what it cost, and what needs them.
+- Every stage's cost and the card total are reported as `$x.xx (y tokens)`.
+- At each card boundary, `operator/followups.md` START HERE is updated and the report ends with a `## ✅ READY TO CLEAR` block that has every check listed.
 
 ## Open questions for the interview
 

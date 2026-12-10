@@ -20,6 +20,13 @@
 2. The chosen agents run **one at a time, in relay order** (Charter 3.2.1). A stage with nothing to do is an **N/A** with a one-line reason, never silently skipped.
 3. After every stage that commits code, tests, scripts, or contract files, `[code-reviewer]` reviews **that stage's diff only**. `Request Changes` sends it back to the same stage. The card moves on only after `Approve`.
 4. Nothing is pushed until the operator approves. Pushing to a public repository always passes `[security]` first.
+5. **At every card boundary**, the orchestrator (`[chief-of-staff]`) does these before it reports:
+   - Updates the **START HERE** section of `operator/followups.md`: what is done, what is next, and the open items.
+   - Ends its report to the operator with a heading exactly `## ✅ READY TO CLEAR`. Under it, it lists the checks that make a context reset safe: every repository is clean or its state is stated; every branch is merged and pushed, or its state is stated; the followups START HERE is updated; nothing is waiting on an answer.
+   - Recommends `/clear` when the next card is new or the context is unrelated, or `/compact` when the same card continues and needs its context.
+   - Gives the exact prompt for the operator to paste after `/clear`, in a code block.
+
+   The operator should never need to ask whether it is safe to clear.
 
 ## 3. Your stage
 
@@ -70,6 +77,25 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 This uses the agent's own SSH key, not the operator's login or ssh-agent, and `gh` gets a dummy token so it cannot fall back to the operator's keychain. This stops accidental leaks only: an agent that deliberately unsets the environment, or a repository's own hook, can still reach what the operator's user can reach, until the sandbox (roadmap 0.18) is in place.
 
 Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
+
+### After a card is merged
+
+Once the card branch is merged into `main` and `main` is pushed (with the operator's approval), clean up the branch:
+
+1. Delete it locally: `git -C <repo> branch -d <branch>`. Use lowercase `-d`: git refuses to delete a branch that is not merged.
+2. Delete it on GitHub:
+
+```sh
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin --delete <branch>
+```
+
+3. Remove the stale remote reference:
+
+```sh
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> fetch --prune
+```
+
+Keep any branch that is not merged, and say so on the card. Never delete `main`.
 
 ## 7. Deleting and overwriting
 
