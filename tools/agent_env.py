@@ -8,6 +8,8 @@ the operator's own Git configuration, SSH configuration, or gh login.
     python3 claude-library/tools/agent_env.py init [--check]            # operator only: write operator/agent-env/
     python3 claude-library/tools/agent_env.py claude-settings [--check] # operator only: sandbox and permissions
     python3 claude-library/tools/agent_env.py exec --agent '[role]' --card <id|none> -- <command> [args...]
+    python3 claude-library/tools/agent_env.py ssh-agent install|uninstall [--check]   # operator only
+    python3 claude-library/tools/agent_env.py ssh-agent start|stop|status             # operator only
 
 init writes the generated files (gitconfig, allowed_signers, hooks/, gh/, manifest.json) to
 <paths.operator>/agent-env, and copies the public files id_auth.pub, id_signing.pub and known_hosts
@@ -17,9 +19,11 @@ nothing and exits 1 when something would change.
 claude-settings renders sandbox_policy.json (next to this file) with the paths from the config and
 merges it into <paths.root>/.claude/settings.json: the sandbox object is replaced, permission rules
 are added to the existing ones, the managed env keys are set, and attribution and agent teams stay
-off (0.13). Everything else is kept. It refuses (exit 2, nothing written) a policy that auto-allows
-Bash without a closed sandbox, a secrets, home or base folder inside the root, and Claude Code older
-than 2.1.341. --check also exits 1 when .claude/settings.local.json widens any of it.
+off (0.13); permissions.disableBypassPermissionsMode is "disable". Everything else is kept. It
+refuses (exit 2, nothing written; --check exits 1) a policy that auto-allows Bash without a closed
+sandbox or has guard keys that are not booleans, a secrets, home or base folder inside the root or
+the root inside one of them, Claude Code older than 2.1.341, and a widening entry in settings.json or
+settings.local.json (for example a Bash allow rule, or an Edit rule outside the root).
 
 exec runs the command (never through a shell) with the agent environment and returns its exit code.
 It never writes and never opens anything under paths.secrets: ssh and git signing use the .pub copies
@@ -27,7 +31,15 @@ through the agent-only ssh-agent at <paths.operator>/agent-ssh/agent.sock. When 
 SOCKS5 URL (inside the sandbox), ssh goes through that proxy. It exits 125 if init was never run, the
 generated files are stale ("run agent_env.py init"), the agent socket lacks a key ("run agent_env.py
 ssh-agent start"), or the role, card, or config is invalid; like env(1), 126 when the command is
-found but cannot be run and 127 when it is not found.
+found but cannot be run and 127 when it is not found. init and exec refuse paths that ssh -o cannot
+take (a space, %, a quote or a control character).
+
+ssh-agent runs the agent-only ssh-agent that holds the two agent keys with no lifetime, on
+<paths.operator>/agent-ssh/agent.sock. install writes the LaunchAgent org.starlightgrid.agent-ssh
+(a /bin/sh script that runs only system binaries) and loads it with launchctl; uninstall removes it.
+start loads the LaunchAgent when installed, otherwise spawns ssh-agent and ssh-add itself; stop
+revokes the keys until the next login or start; status exits 0 when both keys are loaded, else 1.
+Keys with a passphrase are refused. --launch-agents-dir and --launchctl are test seams.
 
 Needs git 2.32 or newer: older git silently ignores GIT_CONFIG_GLOBAL and GIT_CONFIG_COUNT, which
 would leak the operator's identity and credential helper, so init and exec refuse it.
@@ -38,6 +50,9 @@ Exit codes: 0 done; 1 --check found changes; 2 usage, config or file error (exec
 Standard library only. Python 3.9 or newer.
 """
 import argparse
+import plistlib
+import signal
+import time
 import hashlib
 import json
 import os
@@ -60,6 +75,9 @@ POLICY = os.path.join(HERE, "sandbox_policy.json")
 PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket")
 MIN_CLAUDE = (2, 1, 341)
 PUBLIC_FILES = ("id_auth.pub", "id_signing.pub", "known_hosts")     # copied from <secrets>/agent by init
+LABEL = "org.starlightgrid.agent-ssh"
+MAX_SOCKET = 103                    # bytes in a Unix socket path on macOS
+GUARD_KEYS = ("enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCommands", "failIfUnavailable")
 LOCAL_PROXY = re.compile(r"socks5h?://(localhost|127\.0\.0\.1):([0-9]{1,5})")
 TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 # Not a credential. With a token variable set, gh never falls back to the operator's keychain login;
@@ -249,6 +267,21 @@ def load_config(path, out):
     c["socket"] = os.path.join(c["operator"], "agent-ssh", "agent.sock")
     c["raw"] = cfg
     return c
+
+
+def bad_path_chars(path):
+    return any(ch in " %'\"" or ord(ch) < 32 or ord(ch) == 127 for ch in path)
+
+
+def check_ssh_paths(c):
+    """ssh splits -o values on whitespace and expands % tokens (spec 0.18 section 5.1, amendment).
+    Names the path by its key, never its value."""
+    if not signing(c):
+        return
+    for key, path in (("paths.operator", c["socket"]), ("<out>", c["out"])):
+        if bad_path_chars(path):
+            raise ToolError("path contains a space or %%, which ssh -o cannot take: %s "
+                            "(also no quote or control character)" % key)
 
 
 def inputs_digest(c):
@@ -498,6 +531,7 @@ def file_matches(path, data, mode):
 
 def cmd_init(args):
     c = load_config(args.config, args.out)
+    check_ssh_paths(c)
     check_git_version()
     env = agent_environ(c, plain_git_environ(), "[init]", "none")
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"       # the generated gitconfig may not exist yet
@@ -627,6 +661,7 @@ def cmd_exec(args, command):
     if not command:
         raise ToolError("exec needs a command after --")
     c = load_config(args.config, args.out)
+    check_ssh_paths(c)
     check_role(c, args.agent)
     check_card(args.card)
     check_git_version()
@@ -693,6 +728,12 @@ def load_policy(path):
     if not all(isinstance(v, str) for v in policy["env"].values()):
         raise ToolError("the policy's env values must be strings")
     sb = policy["sandbox"]
+    for k in GUARD_KEYS:
+        if k in sb and not isinstance(sb[k], bool):
+            raise ToolError("the policy's sandbox.%s must be true or false" % k)
+    if "excludedCommands" in sb and not (isinstance(sb["excludedCommands"], list)
+                                         and all(isinstance(x, str) for x in sb["excludedCommands"])):
+        raise ToolError("the policy's sandbox.excludedCommands must be a list")
     if sb.get("autoAllowBashIfSandboxed") is True and (
             sb.get("allowUnsandboxedCommands") is not False or sb.get("failIfUnavailable") is not True
             or sb.get("excludedCommands", []) != []):
@@ -815,29 +856,13 @@ def turned_on(value, kind):
     return value is True or (isinstance(value, str) and value != "")
 
 
-def local_overrides(path, policy):
-    """What settings.local.json (project local beats shared project; arrays merge across scopes)
-    turns back on or widens."""
+def local_overrides(path):
+    """What settings.local.json (project local beats shared project) turns back on (card 0.13)."""
     if not os.path.isfile(path):
         return []
     _, data = read_json(path)
     found = []
     if isinstance(data, dict):
-        if "sandbox" in data and data["sandbox"] != {}:
-            found.append("sandbox")
-        perms = data.get("permissions")
-        if isinstance(perms, dict):
-            if perms.get("additionalDirectories") not in (None, []):
-                found.append("permissions.additionalDirectories")
-            found += ["permissions.%s" % k for k in ("blockReadsOutsideWorkingDirectories",
-                                                     "blockWritesOutsideWorkingDirectories")
-                      if k in perms and perms[k] is not True]
-            allow = perms.get("allow")
-            if isinstance(allow, list) and any(isinstance(a, str) and a.strip().startswith("Bash") for a in allow):
-                found.append("a Bash rule in permissions.allow")
-        env = data.get("env")
-        if isinstance(env, dict):
-            found += ["env.%s" % k for k in policy["env"] if k in env]
         att = data.get("attribution")
         if att is True:
             found.append("attribution")
@@ -847,6 +872,59 @@ def local_overrides(path, policy):
         if isinstance(env, dict) and TEAMS in env and turned_on(env[TEAMS], "teams"):
             found.append("env.%s" % TEAMS)
     return found
+
+
+FILE_RULE = re.compile(r"(Edit|Write|NotebookEdit)(?:\((.*)\))?", re.S)
+
+
+def file_rule_inside(spec, root):
+    """True when an Edit, Write or NotebookEdit rule's path stays inside root: a settings-relative
+    /path or ./path, or a //absolute path under root. ~/ paths, .. and a bare rule are outside."""
+    if spec is None or spec.strip() == "" or ".." in spec or spec.startswith("~"):
+        return False
+    if not spec.startswith("//"):
+        return True                                   # relative to the project folder
+    fixed = []
+    for part in ("/" + spec[2:]).split("/"):
+        if any(ch in part for ch in "*?[{"):
+            break
+        fixed.append(part)
+    return inside("/".join(fixed) or "/", root)
+
+
+def widening(data, name, root, policy, local):
+    """Spec 0.18 section 5.3 (amendment): entries that reopen what the policy closes. Each item names
+    the file and the key; env values are never included."""
+    if not isinstance(data, dict):
+        return []
+    found = []
+    perms = data.get("permissions")
+    if isinstance(perms, dict):
+        if perms.get("additionalDirectories") not in (None, []):
+            found.append("permissions.additionalDirectories")
+        if perms.get("defaultMode") == "bypassPermissions":
+            found.append("permissions.defaultMode bypassPermissions")
+        allow = perms.get("allow")
+        for rule in allow if isinstance(allow, list) else []:
+            if not isinstance(rule, str):
+                continue
+            r = rule.strip()
+            m = FILE_RULE.fullmatch(r)
+            if r.startswith(("Bash", "WebFetch(domain:")) or (m and not file_rule_inside(m.group(2), root)):
+                found.append("permissions.allow %s" % r)
+        if local:
+            found += ["permissions.%s false" % k for k in ("blockReadsOutsideWorkingDirectories",
+                                                           "blockWritesOutsideWorkingDirectories")
+                      if k in perms and perms[k] is not True]
+            if "disableBypassPermissionsMode" in perms:
+                found.append("permissions.disableBypassPermissionsMode")
+    if local:
+        if "sandbox" in data and data["sandbox"] != {}:
+            found.append("sandbox")
+        env = data.get("env")
+        if isinstance(env, dict):
+            found += ["env.%s" % k for k in policy["env"] if k in env]
+    return ["%s: %s" % (name, f) for f in found]
 
 
 def tracked(path):
@@ -865,24 +943,35 @@ def cmd_claude_settings(args):
     for key in ("secrets", "home", "base"):
         if inside(values[key], c["root"]):
             raise ToolError("paths.%s is inside paths.root, where agents can write; nothing written" % key)
+        if inside(c["root"], values[key]):
+            raise ToolError("paths.root is inside (or equal to) paths.%s; nothing written" % key)
     policy = render(load_policy(POLICY), values)
     check_claude_version()
     target = args.target or c["root"]
     folder = os.path.join(os.path.abspath(target), ".claude")
     path = os.path.join(folder, "settings.json")
+    local_path = os.path.join(folder, "settings.local.json")
     if os.path.islink(folder):
         raise ToolError("%s is a symlink; left untouched" % folder)
     if os.path.islink(path):
         raise ToolError("%s is a symlink; left untouched (edit the file it points to by hand)" % path)
     exists = os.path.isfile(path)
-    if exists:
-        _, data = read_json(path)
-        data, changed = merged(data, policy)
-    else:
-        data, changed = merged({}, policy)
-    overrides = local_overrides(os.path.join(folder, "settings.local.json"), policy)
+    data = read_json(path)[1] if exists else {}
+    local = read_json(local_path)[1] if os.path.isfile(local_path) else {}
+    wide = (widening(data, "settings.json", c["root"], policy, False)
+            + widening(local, "settings.local.json", c["root"], policy, True))
+    for w in wide:
+        info("widening entry %s" % w)
+    if wide:
+        info("remove or move each widening entry, then run claude-settings again")
+        if args.check:
+            return 1
+        raise ToolError("%d widening entr%s in .claude; nothing written"
+                        % (len(wide), "y" if len(wide) == 1 else "ies"))
+    data, changed = merged(data, policy)
+    overrides = local_overrides(local_path)
     for o in overrides:
-        info("warning: .claude/settings.local.json sets %s, which turns it back on or widens the sandbox" % o)
+        info("warning: .claude/settings.local.json sets %s, which turns it back on" % o)
 
     if args.check:
         print("agent_env claude-settings: %s" % (("would %s %s" % ("update" if exists else "create", path))
@@ -902,6 +991,264 @@ def cmd_claude_settings(args):
     write_atomic(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"), mode)
     print("agent_env claude-settings: %s %s" % ("updated" if exists else "created", path))
     return 0
+
+
+# ----- ssh-agent (spec 0.18 section 5.1) ----------------------------------------
+
+def agent_config(args):
+    """The config for ssh-agent, with the socket path checked before anything is created."""
+    c = load_config(args.config, args.out)
+    if not signing(c):
+        raise ToolError("githubMode local signs nothing and needs no agent")
+    if bad_path_chars(c["socket"]):
+        raise ToolError("path contains a space or %, which ssh -o cannot take: paths.operator "
+                        "(also no quote or control character)")
+    size = len(os.fsencode(c["socket"]))
+    if size > MAX_SOCKET:
+        raise ToolError("the agent socket path is %d bytes; macOS allows at most %d (shorten paths.operator)"
+                        % (size, MAX_SOCKET))
+    return c
+
+
+def check_no_passphrase(c):
+    """Both keys must load unattended. ssh-keygen reads each key; this tool never opens it."""
+    env = plain_git_environ()
+    for role in ("auth", "signing"):
+        try:
+            r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", agent_key(c, "id_" + role)], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30)
+            ok = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if not ok:
+            raise ToolError("the agent %s key has a passphrase or cannot be read; the agent keys must load "
+                            "at login without one (spec 0.18 section 5.1.1)" % role)
+
+
+def login_script(c):
+    """The LaunchAgent's script: system binaries only, nothing from the workshop is run."""
+    q = shlex.quote
+    sock, folder = c["socket"], os.path.dirname(c["socket"])
+    return "\n".join([
+        "umask 077",
+        "S=%s; mkdir -p %s; rm -f \"$S\"" % (q(sock), q(folder)),
+        "/usr/bin/ssh-agent -D -a \"$S\" & P=$!",
+        "i=0; while [ ! -S \"$S\" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done",
+        "SSH_AUTH_SOCK=\"$S\" /usr/bin/ssh-add -q %s %s </dev/null || { kill $P; exit 1; }"
+        % (q(agent_key(c, "id_auth")), q(agent_key(c, "id_signing"))),
+        "wait $P",
+    ]) + "\n"
+
+
+def plist_bytes(c):
+    return plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": ["/bin/sh", "-c", login_script(c)],
+        "EnvironmentVariables": {"PATH": "/usr/bin:/bin"},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 10,
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": "/dev/null",
+    })
+
+
+def plist_path(args):
+    return os.path.join(os.path.abspath(args.launch_agents_dir), LABEL + ".plist")
+
+
+def launchctl(args, *argv):
+    """Runs launchctl; True on exit 0. Output is discarded."""
+    try:
+        r = subprocess.run([args.launchctl] + list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def domain():
+    return "gui/%d" % os.getuid()
+
+
+def loaded(args):
+    return launchctl(args, "print", "%s/%s" % (domain(), LABEL))
+
+
+def agent_pid(c):
+    """The pid in agent-ssh/agent.pid when that process is an ssh-agent serving our socket, else None."""
+    try:
+        with open(os.path.join(os.path.dirname(c["socket"]), "agent.pid"), encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    command = r.stdout.strip()
+    if r.returncode != 0 or c["socket"] not in command or "ssh-agent" not in command.split(" ", 1)[0]:
+        return None
+    return pid
+
+
+def wait_until(condition, seconds):
+    deadline = time.time() + seconds
+    while not condition():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def remove_quietly(path):
+    if os.path.lexists(path) and not os.path.isdir(path):
+        os.remove(path)
+
+
+def kill_agent(c):
+    folder = os.path.dirname(c["socket"])
+    pid = agent_pid(c)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+        def gone():
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            return False
+        wait_until(gone, 5)
+    remove_quietly(os.path.join(folder, "agent.pid"))
+    remove_quietly(c["socket"])
+
+
+def agent_start(args):
+    c = agent_config(args)
+    check_no_passphrase(c)
+    plist = plist_path(args)
+    if os.path.islink(plist):
+        raise ToolError("the LaunchAgent plist is a symlink; nothing done")
+    if os.path.isfile(plist):
+        if not loaded(args) and not launchctl(args, "bootstrap", domain(), plist):
+            raise ToolError("launchctl bootstrap of the LaunchAgent failed")
+        if wait_until(lambda: agent_alive(c), 5):
+            print("agent_env ssh-agent: running with both keys (LaunchAgent)")
+            return 0
+        info("the LaunchAgent is loaded but the agent does not answer with both keys yet; "
+             "check again with agent_env.py ssh-agent status")
+        return 1
+
+    if not all(os.path.isfile(public_copy(c, n)) for n in ("id_auth.pub", "id_signing.pub")):
+        raise ToolError("the .pub copies are missing; %s first" % INIT_HINT)
+    if agent_alive(c):
+        print("agent_env ssh-agent: already running with both keys")
+        return 0
+    folder = os.path.dirname(c["socket"])
+    if os.path.islink(folder):
+        raise ToolError("paths.operator/agent-ssh is a symlink; nothing done")
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o700)
+    kill_agent(c)                                     # a stale agent or socket from an earlier start
+    env = plain_git_environ()
+    old = os.umask(0o077)
+    try:
+        proc = subprocess.Popen(["ssh-agent", "-D", "-a", c["socket"]], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        raise ToolError("cannot run ssh-agent (%s)" % e.strerror)
+    finally:
+        os.umask(old)
+    write_atomic(os.path.join(folder, "agent.pid"), b"%d\n" % proc.pid, 0o600)
+    if not wait_until(lambda: os.path.exists(c["socket"]) or proc.poll() is not None, 10) \
+            or proc.poll() is not None:
+        kill_agent(c)
+        raise ToolError("ssh-agent did not create its socket")
+    env["SSH_AUTH_SOCK"] = c["socket"]
+    try:
+        r = subprocess.run(["ssh-add", "-q", agent_key(c, "id_auth"), agent_key(c, "id_signing")], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=60)
+        added = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        added = False
+    if not added or not agent_alive(c):
+        kill_agent(c)
+        raise ToolError("ssh-add could not load both agent keys; the agent was stopped")
+    print("agent_env ssh-agent: started with both keys, no lifetime")
+    return 0
+
+
+def agent_stop(args):
+    c = agent_config(args)
+    plist = plist_path(args)
+    if os.path.isfile(plist) or os.path.islink(plist):
+        launchctl(args, "bootout", "%s/%s" % (domain(), LABEL))     # not loaded: nothing to stop
+    kill_agent(c)
+    print("agent_env ssh-agent: stopped; the agent keys are unusable until the next login or start")
+    return 0
+
+
+def agent_status(args):
+    c = agent_config(args)
+    if agent_alive(c):
+        print("agent_env ssh-agent: running with both keys")
+        return 0
+    print("agent_env ssh-agent: not running or a key is missing (%s)" % AGENT_HINT)
+    return 1
+
+
+def agent_install(args):
+    c = agent_config(args)
+    check_no_passphrase(c)
+    plist = plist_path(args)
+    if os.path.islink(plist):
+        raise ToolError("the LaunchAgent plist is a symlink; nothing written")
+    data = plist_bytes(c)
+    same_file = file_matches(plist, data, 0o644)
+    is_loaded = loaded(args)
+    if args.check:
+        print("agent_env ssh-agent install: %s" % (
+            "up to date" if same_file and is_loaded else
+            "would %s the LaunchAgent" % ("load" if same_file else "write and load")))
+        return 0 if same_file and is_loaded else 1
+    if same_file and is_loaded:
+        print("agent_env ssh-agent install: up to date")
+        return 0
+    if not same_file:
+        os.makedirs(os.path.dirname(plist), exist_ok=True)
+        write_atomic(plist, data, 0o644)
+        print("wrote the LaunchAgent %s.plist" % LABEL)
+    launchctl(args, "bootout", "%s/%s" % (domain(), LABEL))          # failure ignored: not loaded
+    if not launchctl(args, "bootstrap", domain(), plist):
+        raise ToolError("launchctl bootstrap of the LaunchAgent failed")
+    print("agent_env ssh-agent install: loaded; it starts the agent at every login")
+    return 0
+
+
+def agent_uninstall(args):
+    plist = plist_path(args)
+    present = os.path.lexists(plist)
+    if args.check:
+        print("agent_env ssh-agent uninstall: %s"
+              % ("would remove the LaunchAgent" if present else "not installed"))
+        return 1 if present else 0
+    if not present:
+        print("agent_env ssh-agent uninstall: not installed")
+        return 0
+    launchctl(args, "bootout", "%s/%s" % (domain(), LABEL))
+    os.remove(plist)
+    print("agent_env ssh-agent uninstall: removed; the agent no longer starts at login")
+    return 0
+
+
+def cmd_ssh_agent(args):
+    if args.check and args.action not in ("install", "uninstall"):
+        raise ToolError("--check applies to install and uninstall only")
+    return {"install": agent_install, "uninstall": agent_uninstall, "start": agent_start,
+            "stop": agent_stop, "status": agent_status}[args.action](args)
 
 
 # ----- command line ------------------------------------------------------------
@@ -940,6 +1287,13 @@ def main(argv=None):
     p.add_argument("--card", required=True, help="the card id, for example 0.13, or none")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--out", help="default <paths.operator>/agent-env")
+    p = sub.add_parser("ssh-agent", help="the agent-only ssh-agent and its LaunchAgent")
+    p.add_argument("action", choices=("install", "uninstall", "start", "stop", "status"))
+    p.add_argument("--config", default=DEFAULT_CONFIG)
+    p.add_argument("--out", help="default <paths.operator>/agent-env")
+    p.add_argument("--check", action="store_true", help="install, uninstall: report, write nothing")
+    p.add_argument("--launch-agents-dir", default=os.path.expanduser("~/Library/LaunchAgents"))
+    p.add_argument("--launchctl", default="/bin/launchctl")
     args = ap.parse_args(argv)
 
     try:
@@ -947,6 +1301,8 @@ def main(argv=None):
             return cmd_init(args)
         if args.cmd == "claude-settings":
             return cmd_claude_settings(args)
+        if args.cmd == "ssh-agent":
+            return cmd_ssh_agent(args)
         return cmd_exec(args, command)
     except ToolError as e:
         info("error: %s" % e)

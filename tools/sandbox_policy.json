@@ -67,6 +67,7 @@
   "permissions": {
     "blockReadsOutsideWorkingDirectories": true,
     "blockWritesOutsideWorkingDirectories": true,
+    "disableBypassPermissionsMode": "disable",
     "allow": [
       "Edit(/**)"
     ],
