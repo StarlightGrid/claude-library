@@ -324,7 +324,8 @@ def mode_of(rel):
 
 def manifest_text(c, files):
     data = {"schema": 1, "inputs": inputs_digest(c),
-            "files": {rel: sha256(content.encode("utf-8")) for rel, content in sorted(files.items())}}
+            "files": {rel: sha256(content.encode("utf-8")) for rel, content in sorted(files.items())},
+            "modes": {rel: "%04o" % mode_of(rel) for rel in sorted(files)}}
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
@@ -518,7 +519,8 @@ def check_fresh(c):
         raise Stale("manifest.json has an unknown shape")
     if m.get("inputs") != inputs_digest(c):
         raise Stale("the config changed since init")
-    if set(m["files"]) != expected_names(c):
+    if set(m["files"]) != expected_names(c) or not isinstance(m.get("modes"), dict) \
+            or set(m["modes"]) != set(m["files"]):
         raise Stale("manifest.json does not list exactly the generated files")
     expected = static_files(c)
     for rel, digest in m["files"].items():
@@ -529,7 +531,8 @@ def check_fresh(c):
             raise Stale("%s is missing" % rel)
         if actual != digest:
             raise Stale("%s changed since init" % rel)
-        if (os.stat(os.path.join(c["out"], rel)).st_mode & 0o7777) != mode_of(rel):
+        mode = "%04o" % (os.stat(os.path.join(c["out"], rel)).st_mode & 0o7777)
+        if mode != m["modes"][rel] or mode != "%04o" % mode_of(rel):
             raise Stale("the mode of %s changed since init" % rel)
         if rel in expected and actual != sha256(expected[rel].encode("utf-8")):
             raise Stale("%s is out of date" % rel)
