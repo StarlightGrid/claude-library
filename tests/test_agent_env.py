@@ -2625,6 +2625,7 @@ class TestAgentSandbox(AgentEnvTest):
                 os.chmod(signing, 0o600)
 
     def test_sb23_start_and_stop_use_launchctl_when_installed(self):
+        self.init_ok()   # start needs the .pub copies in <out> (criterion 30)
         self.install_ok()
         fakebin, spawn_log = self.logging_bin("ssh-agent", "exit 1")
         env = self.env_with_path(fakebin)
