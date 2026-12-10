@@ -66,7 +66,7 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin <branch>
 ```
 
-This uses the agent's own SSH key. It never uses the operator's login, ssh-agent, or `gh` login.
+This uses the agent's own SSH key, not the operator's login or ssh-agent, and `gh` gets a dummy token so it cannot fall back to the operator's keychain. This stops accidental leaks only: an agent that deliberately unsets the environment, or a repository's own hook, can still reach what the operator's user can reach, until the sandbox (roadmap 0.18) is in place.
 
 Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
 
@@ -81,6 +81,8 @@ Never force-push a branch that is already on GitHub. Public history cannot be re
 ## 8. Privacy
 
 Everything you commit is public forever. No real names, email addresses, personal paths (`/Users/<name>`), hostnames, or account IDs. Use the placeholders the Charter uses, such as `<agent-account>`. `governance/PUBLICATION_POLICY.md` lists what never goes in a repository; the scan in section 5 is the backstop, not the plan.
+
+**Never print a credential.** When you check whether a token, key or login is reachable, run the command with its output discarded and look only at the exit code or the environment. Never run `gh auth token`, `cat` a key, or echo a secret variable, even in a scratch folder: whatever you print goes into the transcript.
 
 ## 9. When you are stuck
 
