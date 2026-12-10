@@ -1,0 +1,24 @@
+
+# <type>(<scope>): <summary>
+#
+# <body: what changed and why, wrapped at 72 characters>
+#
+# Card: <board card id>
+# Agent: [<role>]
+# BREAKING CHANGE: <what breaks and how to migrate>
+#
+# Commit message rules (Charter 2.11.7). Lines starting with # are removed.
+#
+# type     feat, fix, docs, test, refactor, perf, build, ci, chore, revert
+# scope    optional: the area changed, for example wizard or launcher
+# summary  imperative ("add", not "added"), lowercase, no full stop,
+#          72 characters at most, ideally under 50
+# body     optional for trivial changes; explain why, not how
+# trailers only when they apply, at the end, one per line:
+#          Card: links the commit to the board
+#          Agent: names the agent role that made the commit
+#          BREAKING CHANGE: marks a change that needs a major version
+#
+# Never include: AI attribution trailers (Co-Authored-By for an AI,
+# Claude-Session), "Generated with" lines, emojis, or personal names
+# and email addresses.
