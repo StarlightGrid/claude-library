@@ -48,6 +48,9 @@ MODES = ("agent", "own", "local")
 NOREPLY = "@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
 TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
+# Not a credential. With a token variable set, gh never falls back to the operator's keychain login;
+# GitHub rejects this value, so gh calls under exec fail instead of acting as the operator.
+GH_SENTINEL = "agent-env-no-token"
 ATTRIBUTION = {"commit": "", "pr": "", "sessionUrl": False}
 ROLE = re.compile(r"\[([a-z0-9][a-z0-9-]*)\]")
 CARD = re.compile(r"[A-Z0-9]+\.[0-9]+[a-z]?")
@@ -65,6 +68,7 @@ HOOKS = (
 )
 
 # Removed from the caller's environment (spec section 5), plus every GIT_CONFIG_KEY_* and _VALUE_*.
+# GH_TOKEN is removed here and then set to GH_SENTINEL, so an inherited value never reaches the child.
 REMOVED = (
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
     "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS",
@@ -365,6 +369,7 @@ def agent_environ(c, base, agent, card):
         "GH_CONFIG_DIR": os.path.join(c["out"], "gh"),
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
+        "GH_TOKEN": GH_SENTINEL,
         TEAMS: "0",
         "STARLIGHT_AGENT": agent,
         "STARLIGHT_CARD": card,
@@ -441,6 +446,10 @@ def cmd_init(args):
         raise ToolError("--out %s is inside a git work tree; choose a folder outside every repository" % c["out"])
     if os.path.lexists(c["out"]) and not os.path.isdir(c["out"]):
         raise ToolError("--out %s exists and is not a folder" % c["out"])
+    for rel in ("", "hooks", "gh"):
+        if os.path.islink(os.path.join(c["out"], rel).rstrip(os.sep)):
+            raise ToolError("%s is a symlink; nothing written (remove it and run init again)"
+                            % os.path.join(c["out"], rel).rstrip(os.sep))
 
     files = static_files(c)
     if signing(c):
@@ -520,6 +529,8 @@ def check_fresh(c):
             raise Stale("%s is missing" % rel)
         if actual != digest:
             raise Stale("%s changed since init" % rel)
+        if (os.stat(os.path.join(c["out"], rel)).st_mode & 0o7777) != mode_of(rel):
+            raise Stale("the mode of %s changed since init" % rel)
         if rel in expected and actual != sha256(expected[rel].encode("utf-8")):
             raise Stale("%s is out of date" % rel)
 
@@ -628,6 +639,8 @@ def cmd_claude_settings(args):
         target = load_config(args.config, None)["root"]
     folder = os.path.join(os.path.abspath(target), ".claude")
     path = os.path.join(folder, "settings.json")
+    if os.path.islink(folder):
+        raise ToolError("%s is a symlink; left untouched" % folder)
     if os.path.islink(path):
         raise ToolError("%s is a symlink; left untouched (edit the file it points to by hand)" % path)
     exists = os.path.isfile(path)
