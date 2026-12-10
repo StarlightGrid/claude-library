@@ -19,8 +19,9 @@ Pinned by these tests (spec 0.18 section 7 leaves them open):
   digest is <paths.operator>/privacy-digest.json.
 - A digest match is reported as the file name followed by its line number
   (for example `notes.txt:3` or `notes.txt line 3`), never the value.
-- Exit codes: 0 clean, 1 a finding, 3 a private source is unreadable and no
-  digest exists.
+- Exit codes: 0 clean, 1 a finding, 2 the file list or a listed file cannot
+  be read (third amendment, criterion 34), 3 a private source is unreadable
+  and no digest exists.
 
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
@@ -30,6 +31,7 @@ config and secrets file.
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -219,6 +221,111 @@ class PrivacyDigestTest(unittest.TestCase):
             r = self.scan(clean)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(self.digest))
+
+    # 34 (third amendment): the file list fails closed -------------------------
+    def real_git(self):
+        git = shutil.which("git", path=self.env().get("PATH", ""))
+        self.assertTrue(git, "fixture: git not found")
+        return git
+
+    def fake_git(self, body):
+        """A folder holding a fake `git` (a shell script ending in `body`), for putting first on PATH."""
+        folder = os.path.join(self.world, "fakebin-git")
+        write(os.path.join(folder, "git"), "#!/bin/sh\n" + body, 0o755)
+        return folder
+
+    def scan_with(self, repo, path):
+        env = self.env()
+        env["PATH"] = path
+        return subprocess.run([sys.executable, TOOL, repo, "--config", self.config], cwd=self.world, env=env,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+
+    def raw_repo(self, name, files):
+        """A repository whose working tree holds exactly `files` ({name: bytes})."""
+        path = os.path.join(self.world, name)
+        env = self.env()
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        subprocess.run(["git", "init", "-q", path], env=env, check=True, capture_output=True)
+        for n, data in files.items():
+            with open(os.path.join(path, n), "wb") as f:
+                f.write(data)
+        return path
+
+    def assert_not_clean(self, r, code, text, label):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, code, "%s: %s" % (label, out))
+        self.assertIn(text, out, label)
+        self.assertNotIn("CLEAN", out, "%s: the scan says CLEAN" % label)
+
+    def test_ac34a_ls_files_failing_exits_2(self):
+        repo = self.repo("repo", "first line\nnothing private here\n")
+        fake = self.fake_git('for a in "$@"; do [ "$a" = ls-files ] && exit 128; done\nexec %s "$@"\n'
+                             % shlex.quote(self.real_git()))
+        r = self.scan_with(repo, fake + os.pathsep + self.env()["PATH"])
+        self.assert_not_clean(r, 2, "cannot list the files", "git ls-files exits 128")
+
+    def test_ac34b_git_that_cannot_start_exits_2(self):
+        r = self.write_digest()      # so an identity lookup that cannot start git still has the digest
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        repo = self.repo("repo", "first line\nnothing private here\n")
+        empty = os.path.join(self.world, "empty-path")
+        os.makedirs(empty)
+        r = self.scan_with(repo, empty)
+        self.assert_not_clean(r, 2, "git did not start", "no git on PATH")
+
+    def test_ac34c_unreadable_listed_file_exits_2(self):
+        repo = self.raw_repo("repo", {"notes.txt": b"nothing private here\n", "locked.txt": b"locked\n"})
+        locked = os.path.join(repo, "locked.txt")
+        os.chmod(locked, 0)
+        try:
+            r = self.scan(repo)
+        finally:
+            os.chmod(locked, 0o644)
+        self.assert_not_clean(r, 2, "cannot read locked.txt", "a listed file of mode 000")
+
+    def test_ac34d_binary_file_is_skipped(self):
+        repo = self.raw_repo("repo", {"notes.txt": b"nothing private here\n", "blob.bin": b"\xff\xfe\x00\x81binary"})
+        r = self.scan(repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_ac34e_no_listed_file_readable_as_text_exits_2(self):
+        repo = self.raw_repo("repo", {"blob.bin": b"\xff\xfe\x00\x81binary"})
+        r = self.scan(repo)
+        self.assert_not_clean(r, 2, "scanned 0 of 1 files", "only an invalid UTF-8 file listed")
+
+    def test_ac34f_ls_files_runs_without_personal_git_configuration(self):
+        log = os.path.join(self.world, "git-env.log")
+        fake = self.fake_git('{ printf "%%s " "$@"; printf "| GLOBAL=%%s NOSYSTEM=%%s\\n" '
+                             '"${GIT_CONFIG_GLOBAL-unset}" "${GIT_CONFIG_NOSYSTEM-unset}"; } >> %s\n'
+                             'exec %s "$@"\n' % (shlex.quote(log), shlex.quote(self.real_git())))
+        repo = self.repo("dirty", "first line\nwe met Zorblax Quintavus today\n")
+        r = self.scan_with(repo, fake + os.pathsep + self.env()["PATH"])
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, "the denylisted value was not found: " + out)
+        self.assertIn("notes.txt", out)
+        self.assert_no_value(out, "the scan output")
+        with open(log, encoding="utf-8") as f:
+            calls = [l for l in f.read().splitlines() if "ls-files" in l.split("|")[0]]
+        self.assertTrue(calls, "the scan did not run git ls-files")
+        for c in calls:
+            self.assertIn("GLOBAL=/dev/null NOSYSTEM=1", c, "git ls-files ran with the personal git configuration")
+
+    def test_ac34g_unreadable_identity_uses_the_digest_and_still_scans(self):
+        r = self.write_digest()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        repo = self.repo("clean", "first line\nnothing private here\n")
+        gitconfig = os.path.join(self.home, ".gitconfig")
+        os.chmod(gitconfig, 0)
+        try:
+            r = self.scan(repo)
+        finally:
+            os.chmod(gitconfig, 0o644)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"Scanning [1-9][0-9]* files", "the scan listed no file")
+        self.assertRegex(out, r"digest \([^)]*global git[^)]*unreadable\)", "no digest line for the git identity")
+        self.assert_no_value(out, "the scan output")
+
 
 
 if __name__ == "__main__":

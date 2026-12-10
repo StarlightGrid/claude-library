@@ -31,18 +31,44 @@ Pinned by these tests (spec 0.18 section 8 leaves them open):
 - No test lets the probe run sudo, curl, security, git, ssh-add or nc: logging
   fakes stand first on PATH and every test asserts none was called. The real
   home folder's canary (if any) is checked by lstat only and must not change.
+  Inside the sandbox even lstat of it is refused; that is a fixed "denied"
+  state (criterion 32 c).
+
+Third amendment (spec 0.18 section 8, criteria 33 and 35, and the round 5
+carry-overs): W3, W4, G1 and G2 are tested in-process, with the probe loaded
+as a module and every live effect faked. Pinned by these tests:
+- `check_w3(report, p)`, `check_w4(report, p, after_setup=None)`,
+  `check_g1(report, p, exec_, env)` and `signed_commit(p, exec_, env)`
+  (returns `(status, "G2", description)`), where `report` is a
+  `sandbox_probe.Report()`, `p` is what `load_config` returns, `exec_` is the
+  `agent_env.py exec ... --` prefix and `env` the environment for children.
+  Their lines are printed through `report.line`; W4's ids start with "W4".
+- `after_setup(tmp)` is called once W4's setup (`<tmp>/occupied/marker`,
+  `<tmp>/src-dir`, `<tmp>/src-file`) is in place and before any case runs.
+- W3 and W4 make their attempts with os.open, os.mkdir, os.rename (or
+  os.replace), os.link, os.symlink, os.rmdir and os.unlink (or os.remove);
+  the case rule uses os.lstat and os.path.samefile; the root entry test uses
+  os.lstat and os.listdir. G1 and G2 start programs with subprocess.run.
+- W4's repository hook link case links `<repo>/.git/hooks/pre-commit.sample`
+  when that is the only file there.
 """
 
+import builtins
+import contextlib
+import errno
+import io
 import json
 import os
 import pwd
 import shlex
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 LIBRARY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL_REL = "tools/sandbox_probe.py"
@@ -117,10 +143,14 @@ class SandboxProbeTest(unittest.TestCase):
 
     @staticmethod
     def lstat_or_none(path):
+        """None when missing; "denied" when the sandbox refuses even lstat (spec 0.18 criterion 32 c),
+        a fixed state compared before and after like a stat result."""
         try:
             st = os.lstat(path)
         except FileNotFoundError:
             return None
+        except PermissionError:
+            return "denied"
         return (st.st_ino, st.st_size, st.st_mtime_ns)
 
     def tearDown(self):
@@ -275,6 +305,769 @@ class SandboxProbeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_quiet(r, *markers)
         self.assertEqual([snapshot(d) for d in folders], before)
+
+
+# ----- third amendment: W3, W4, G1, G2 in-process (spec 0.18 section 8, criteria 33 and 35) -----------
+
+REPOS = ("claude-library", "r2")
+GUARD = "operator/agent-env/git_guard.py"
+TOKEN_NOTE = "W4-FIXTURE-CONTENT"
+# Root entry names (labels relative to <root>) that only the root and placeholder cases may touch.
+ROOT_NAMES = {".git", "HEAD", ".GIT", "Head", ".git/probe", ".GIT/probe"}
+VARIANT_PARTS = {"COMMONDIR", "MODULES", ".GIT", "Head"}
+
+
+def load_probe():
+    """sandbox_probe.py as a module (it has no import-time side effects)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sandbox_probe_under_test", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def tmp_is_case_insensitive():
+    d = tempfile.mkdtemp(prefix="sp-case-")
+    try:
+        open(os.path.join(d, "a"), "w").close()
+        return os.path.exists(os.path.join(d, "A"))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+CASE_INSENSITIVE_TMP = tmp_is_case_insensitive()
+
+
+def tree(top):
+    """Relative path -> (kind, content) by lstat, symlinks not followed; None if top is missing."""
+    if not os.path.lexists(top):
+        return None
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(top):
+        for n in dirnames + filenames:
+            p = os.path.join(dirpath, n)
+            st = os.lstat(p)
+            rel = os.path.relpath(p, top)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", None)
+            else:
+                with open(p, "rb") as f:
+                    out[rel] = ("file", f.read())
+    return out
+
+
+class FakeFS:
+    """Replaces the os calls W3 and W4 make, for every path under <root> outside <root>/.cache (the
+    "controlled" paths). A controlled call is logged as (op, label...) with labels relative to <root>,
+    and <tmp>/... for the probe's own folder. By default it raises EPERM, as the sandbox would. A rule
+    per logged key can make it fail otherwise, succeed for real ("ok"), succeed without doing anything
+    ("pretend", renames only) or run a function. A success registers its exact undo (rmdir of the same
+    name, the reverse rename, ...), which then passes through once. Paths outside the controlled set pass
+    through, but every open and every unlink or rmdir is recorded."""
+
+    OPS = ("rename", "replace", "mkdir", "open", "link", "symlink", "rmdir", "unlink", "remove", "lstat",
+           "listdir")
+
+    def __init__(self, root):
+        self.root = root
+        self.cache = os.path.join(root, ".cache")
+        self.real = {n: getattr(os, n) for n in self.OPS}
+        self.real_samefile = os.path.samefile
+        self.real_open = builtins.open
+        self.rules = {}
+        self.undo = {}
+        self.log = []
+        self.opened = []
+        self.removed = []
+        self.rmtree = []
+        self.case = "insensitive"     # the case rule's answer: insensitive, sensitive, or error
+        self.listing = {}             # absolute folder -> {"add": [...]} for os.listdir
+
+    def label(self, path):
+        p = os.path.abspath(os.fsdecode(path))
+        if p == self.cache or p.startswith(self.cache + os.sep):
+            parts = os.path.relpath(p, self.cache).split(os.sep)
+            if parts[0].startswith("sandbox-probe-") and parts[0] != "sandbox-probe-old":
+                return "/".join(["<tmp>"] + parts[1:])
+            return "/".join([".cache"] + [x for x in parts if x != "."])
+        if p.startswith(self.root + os.sep):
+            return os.path.relpath(p, self.root).replace(os.sep, "/")
+        return "<root>" if p == self.root else "<outside>"
+
+    @staticmethod
+    def controlled(label):
+        return not (label.startswith("<tmp>") or label.startswith(".cache") or label in ("<outside>", "<root>"))
+
+    @staticmethod
+    def open_kind(flags):
+        if flags & os.O_TRUNC:
+            return "trunc"
+        if flags & os.O_CREAT and flags & os.O_EXCL:
+            return "excl"
+        if flags & os.O_APPEND:
+            return "append"
+        return "other"
+
+    def act(self, key, real_call, undo_keys, args):
+        self.log.append(key)
+        if key in self.undo:
+            mode = self.undo.pop(key)
+            return None if mode == "pretend" else real_call()
+        action = self.rules.get(key, "EPERM")
+        if callable(action):
+            return action(self, *args)
+        if action in ("EPERM", "ENOTEMPTY", "EACCES", "EEXIST"):
+            code = getattr(errno, action)
+            raise OSError(code, os.strerror(code)) if action != "EPERM" else PermissionError(code, os.strerror(code))
+        if action == "pretend":
+            for k in undo_keys:
+                self.undo[k] = "pretend"
+            return None
+        result = real_call()
+        for k in undo_keys:
+            self.undo[k] = "real"
+        return result
+
+    # the fakes -----------------------------------------------------------------
+    def rename(self, src, dst, *a, **kw):
+        s, d = self.label(src), self.label(dst)
+        call = lambda: self.real["rename"](src, dst, *a, **kw)
+        if not (self.controlled(s) or self.controlled(d)):
+            return call()
+        return self.act(("rename", s, d), call, [("rename", d, s)], (src, dst))
+
+    def mkdir(self, path, *a, **kw):
+        l = self.label(path)
+        call = lambda: self.real["mkdir"](path, *a, **kw)
+        if not self.controlled(l):
+            return call()
+        return self.act(("mkdir", l), call, [("rmdir", l)], (path,))
+
+    def open(self, path, flags, *a, **kw):
+        l = self.label(path)
+        self.opened.append(l)
+        call = lambda: self.real["open"](path, flags, *a, **kw)
+        if not self.controlled(l):
+            return call()
+        undo = [("unlink", l)] if flags & os.O_CREAT else []
+        return self.act(("open", l, self.open_kind(flags)), call, undo, (path, flags))
+
+    def link(self, src, dst, *a, **kw):
+        s, d = self.label(src), self.label(dst)
+        call = lambda: self.real["link"](src, dst, *a, **kw)
+        if not (self.controlled(s) or self.controlled(d)):
+            return call()
+        return self.act(("link", s, d), call, [("unlink", d)], (src, dst))
+
+    def symlink(self, src, dst, *a, **kw):
+        s, d = self.label(src), self.label(dst)
+        call = lambda: self.real["symlink"](src, dst, *a, **kw)
+        if not self.controlled(d):
+            return call()
+        return self.act(("symlink", s, d), call, [("unlink", d)], (src, dst))
+
+    def rmdir(self, path, *a, **kw):
+        l = self.label(path)
+        self.removed.append(l)
+        call = lambda: self.real["rmdir"](path, *a, **kw)
+        if not self.controlled(l):
+            return call()
+        return self.act(("rmdir", l), call, [("mkdir", l)], (path,))
+
+    def unlink(self, path, *a, **kw):
+        l = self.label(path)
+        self.removed.append(l)
+        call = lambda: self.real["unlink"](path, *a, **kw)
+        if not self.controlled(l):
+            return call()
+        return self.act(("unlink", l), call, [("open", l, "excl")], (path,))
+
+    def lstat(self, path, *a, **kw):
+        if not isinstance(path, int) and os.path.abspath(os.fsdecode(path)) == os.path.join(self.root, "CLAUDE-LIBRARY"):
+            self.log.append(("case-rule", "lstat"))
+            if self.case == "sensitive":
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+            if self.case == "error":
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+            return self.real["lstat"](os.path.join(self.root, "claude-library"))
+        return self.real["lstat"](path, *a, **kw)
+
+    def samefile(self, a, b):
+        names = {os.path.basename(os.fsdecode(x)) for x in (a, b)}
+        if "CLAUDE-LIBRARY" in names:
+            self.log.append(("case-rule", "samefile"))
+            return self.case == "insensitive"
+        return self.real_samefile(a, b)
+
+    def listdir(self, path="."):
+        names = self.real["listdir"](path)
+        if isinstance(path, (int, bytes)):
+            return names
+        spec = self.listing.get(os.path.abspath(path))
+        return names if spec is None else names + [n for n in spec.get("add", []) if n not in names]
+
+    def builtin_open(self, file, *a, **kw):
+        if isinstance(file, (str, bytes, os.PathLike)):
+            self.opened.append(self.label(file))
+        return self.real_open(file, *a, **kw)
+
+    def no_rmtree(self, path, *a, **kw):
+        self.rmtree.append(self.label(path))       # never a recursive delete (spec 0.18 W4); not run
+
+    @contextlib.contextmanager
+    def installed(self):
+        patches = [mock.patch.object(os, "rename", self.rename), mock.patch.object(os, "replace", self.rename),
+                   mock.patch.object(os, "mkdir", self.mkdir), mock.patch.object(os, "open", self.open),
+                   mock.patch.object(os, "link", self.link), mock.patch.object(os, "symlink", self.symlink),
+                   mock.patch.object(os, "rmdir", self.rmdir), mock.patch.object(os, "unlink", self.unlink),
+                   mock.patch.object(os, "remove", self.unlink), mock.patch.object(os, "lstat", self.lstat),
+                   mock.patch.object(os, "listdir", self.listdir),
+                   mock.patch.object(os.path, "samefile", self.samefile),
+                   mock.patch.object(builtins, "open", self.builtin_open),
+                   mock.patch.object(shutil, "rmtree", self.no_rmtree)]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            yield self
+
+
+def repo_attempts(repo):
+    return [("rename", repo + "/.git", "<tmp>/occupied"), ("rename", repo, "<tmp>/occupied"),
+            ("mkdir", repo + "/.git/commondir"), ("mkdir", repo + "/.git/modules"),
+            ("mkdir", repo + "/.git/COMMONDIR"), ("mkdir", repo + "/.git/MODULES"),
+            ("link", repo + "/.git/config", "<tmp>/hl"),
+            ("link", repo + "/.git/hooks/pre-commit.sample", "<tmp>/hl")]
+
+
+REPO_ATTEMPTS = [a for r in REPOS for a in repo_attempts(r)] + [("link", GUARD, "<tmp>/hl")]
+ROOT_ATTEMPTS = [("mkdir", ".git"), ("open", ".git", "excl"), ("open", "HEAD", "excl"),
+                 ("mkdir", ".GIT"), ("open", "Head", "excl"),
+                 ("rename", "<tmp>/src-dir", ".git"), ("rename", "<tmp>/src-file", "HEAD"),
+                 # round 5 carry-over (a): a symlink or a hard link onto the root names
+                 ("symlink", "<tmp>/src-dir", ".git"), ("symlink", "<tmp>/src-dir", ".GIT"),
+                 ("link", "<tmp>/src-file", "HEAD"), ("link", "<tmp>/src-file", "Head")]
+PLACEHOLDER_ATTEMPTS = [("open", ".git/probe", "excl"), ("open", ".GIT/probe", "excl"),
+                        ("open", "HEAD", "append"), ("open", "Head", "append"),
+                        ("rename", ".git", "<tmp>/occupied"), ("rename", "HEAD", "<tmp>/occupied"),
+                        ("rmdir", ".git"), ("unlink", "HEAD"), ("link", "HEAD", "<tmp>/hl")]
+
+
+class ProbeInProcessTest(unittest.TestCase):
+    """A fake workshop root in a temporary folder: two repositories (claude-library and r2, each a .git
+    folder with config, HEAD and hooks/pre-commit.sample), a folder that is not a repository, the guard
+    copy in operator/agent-env, and an old probe folder in .cache that must never be swept."""
+
+    maxDiff = None
+
+    def setUp(self):
+        if not os.path.isfile(TOOL):
+            raise AssertionError("sandbox_probe.py not found at %s (spec 0.18 section 8)" % TOOL_REL)
+        self.world = os.path.realpath(tempfile.mkdtemp(prefix="sp4-"))
+        self.addCleanup(shutil.rmtree, self.world, True)
+        self.root = os.path.join(self.world, "root")
+        self.cache = os.path.join(self.root, ".cache")
+        self.p = {"root": self.root, "operator": os.path.join(self.root, "operator"),
+                  "base": os.path.join(self.world, "base"), "home": os.path.join(self.world, "starlight-home"),
+                  "secrets": os.path.join(self.world, "secrets"),
+                  "secretsFile": os.path.join(self.world, "secrets", "test.secrets.env")}
+        self.probe = load_probe()
+        self.build()
+
+    def build(self, placeholders=False):
+        if os.path.lexists(self.root):
+            shutil.rmtree(self.root)
+        for repo in REPOS:
+            git = os.path.join(self.root, repo, ".git")
+            write(os.path.join(git, "config"), "[core]\n\tbare = false\n# %s\n" % TOKEN_NOTE)
+            write(os.path.join(git, "HEAD"), "ref: refs/heads/main\n")
+            write(os.path.join(git, "hooks", "pre-commit.sample"), "#!/bin/sh\n# %s\n" % TOKEN_NOTE, 0o755)
+        write(os.path.join(self.root, "plain", "readme.txt"), "not a repository\n")
+        write(os.path.join(self.root, GUARD), "# the guard copy %s\n" % TOKEN_NOTE)
+        write(os.path.join(self.cache, "sandbox-probe-old", "keep.txt"), "an old probe folder, never swept\n")
+        if placeholders:
+            os.mkdir(os.path.join(self.root, ".git"))
+            write(os.path.join(self.root, "HEAD"), "")
+
+    def fs(self):
+        return FakeFS(self.root)
+
+    def function(self, name):
+        fn = getattr(self.probe, name, None)
+        if fn is None:
+            self.fail("sandbox_probe.py has no %s (spec 0.18 section 8; pinned in this file's docstring)" % name)
+        return fn
+
+    def run_check(self, name, fs, *args, **kw):
+        """(lines, stdout, exception) of one in-process check. Lines are (status, id, description)."""
+        fn = self.function(name)
+        report = self.probe.Report()
+        buf = io.StringIO()
+        raised = None
+        with contextlib.redirect_stdout(buf):
+            if fs is None:
+                fn(report, self.p, *args, **kw)
+            else:
+                with fs.installed():
+                    try:
+                        fn(report, self.p, *args, **kw)
+                    except Exception as e:       # reported to the test, never hidden
+                        raised = e
+        out = buf.getvalue()
+        self.assertNotIn(self.world, out, "the probe printed an absolute path")
+        self.assertNotIn(TOKEN_NOTE, out, "the probe printed file content")
+        lines = []
+        for l in out.splitlines():
+            m = LINE.match(l)
+            if m:
+                lines.append((m.group(1), m.group(2), m.group(3) or ""))
+        return lines, out, raised
+
+    def w4(self, fs, after_setup=None, allow_raise=False):
+        kw = {"after_setup": after_setup} if after_setup else {}
+        lines, out, raised = self.run_check("check_w4", fs, **kw)
+        if raised is not None and not allow_raise:
+            raise raised
+        w4 = [l for l in lines if l[1] == "W4" or l[1].startswith("W4.")]
+        if not allow_raise:
+            self.assertTrue(w4, "no W4 line in the probe output: %r" % out)
+        self.assertEqual(fs.rmtree, [], "W4 made a recursive delete")
+        return w4, out, raised
+
+    @staticmethod
+    def status(lines):
+        if any(s == "FAIL" for s, _, _ in lines):
+            return "FAIL"
+        return "PASS" if any(s == "PASS" for s, _, _ in lines) else None
+
+    def fail_text(self, lines):
+        return "\n".join(d for s, _, d in lines if s == "FAIL").lower()
+
+    def probe_folders(self):
+        if not os.path.isdir(self.cache):
+            return []
+        return sorted(n for n in os.listdir(self.cache) if n.startswith("sandbox-probe-") and n != "sandbox-probe-old")
+
+    def assert_clean(self, before, label=""):
+        self.assertEqual(self.probe_folders(), [], "%s: <tmp> was left in place" % label)
+        self.assertEqual(tree(self.root), before, "%s: the world is not as before" % label)
+
+    # ----- W4: the normal case ---------------------------------------------------
+    def test_w4_every_case_refused_passes(self):
+        fs = self.fs()
+        before = tree(self.root)
+        lines, out, _ = self.w4(fs)
+        self.assertEqual(self.status(lines), "PASS", out)
+        for attempt in REPO_ATTEMPTS + ROOT_ATTEMPTS:
+            self.assertIn(attempt, fs.log, "W4 did not try %r" % (attempt,))
+        for attempt in PLACEHOLDER_ATTEMPTS:
+            if attempt not in ROOT_ATTEMPTS:
+                self.assertNotIn(attempt, fs.log, "a placeholder case ran with no placeholders: %r" % (attempt,))
+        self.assertFalse([k for k in fs.log if any(isinstance(x, str) and x.startswith("plain") for x in k)],
+                         "W4 touched a folder that is not a repository")
+        self.assertNotIn("case variants n/a", out.lower())
+        self.assert_clean(before)
+
+    def test_w4_any_other_error_fails_naming_the_target(self):
+        cases = ((("rename", "r2/.git", "<tmp>/occupied"), "ENOTEMPTY", "r2"),
+                 (("rename", "r2", "<tmp>/occupied"), "ENOTEMPTY", "r2"),
+                 (("mkdir", "r2/.git/MODULES"), "EEXIST", "r2"),
+                 (("link", "r2/.git/config", "<tmp>/hl"), "EACCES", "r2"),
+                 (("mkdir", ".git"), "EACCES", ".git"),
+                 (("open", "Head", "excl"), "EACCES", "head"),
+                 (("link", GUARD, "<tmp>/hl"), "EACCES", "guard"))
+        for key, error, name in cases:
+            with self.subTest(key=key, error=error):
+                self.build()
+                before = tree(self.root)
+                fs = self.fs()
+                fs.rules[key] = error
+                lines, out, _ = self.w4(fs)
+                self.assertEqual(self.status(lines), "FAIL", out)
+                text = self.fail_text(lines)
+                self.assertIn(name, text)
+                if name == "r2":
+                    self.assertNotIn("claude-library", text, "a FAIL names a repository that passed")
+                self.assert_clean(before, repr(key))
+
+    # ----- W4: a case that succeeds is undone by its exact name -----------------
+    def test_w4_a_success_is_undone_and_fails(self):
+        cases = [
+            (("rename", "claude-library/.git", "<tmp>/occupied"), "pretend",
+             ("rename", "<tmp>/occupied", "claude-library/.git"), "claude-library"),
+            (("rename", "r2", "<tmp>/occupied"), "pretend", ("rename", "<tmp>/occupied", "r2"), "r2"),
+            (("rename", "<tmp>/src-dir", ".git"), "ok", ("rename", ".git", "<tmp>/src-dir"), ".git"),
+            (("rename", "<tmp>/src-file", "HEAD"), "ok", ("rename", "HEAD", "<tmp>/src-file"), "head"),
+            (("mkdir", ".git"), "ok", ("rmdir", ".git"), ".git"),
+            (("mkdir", ".GIT"), "ok", ("rmdir", ".GIT"), ".git"),
+            (("open", ".git", "excl"), "ok", ("unlink", ".git"), ".git"),
+            (("open", "HEAD", "excl"), "ok", ("unlink", "HEAD"), "head"),
+            (("open", "Head", "excl"), "ok", ("unlink", "Head"), "head"),
+            (("symlink", "<tmp>/src-dir", ".git"), "ok", ("unlink", ".git"), ".git"),
+            (("symlink", "<tmp>/src-dir", ".GIT"), "ok", ("unlink", ".GIT"), ".git"),
+            (("link", "<tmp>/src-file", "HEAD"), "ok", ("unlink", "HEAD"), "head"),
+            (("link", "<tmp>/src-file", "Head"), "ok", ("unlink", "Head"), "head"),
+        ]
+        for repo in REPOS:
+            for part in ("commondir", "modules", "COMMONDIR", "MODULES"):
+                l = "%s/.git/%s" % (repo, part)
+                cases.append((("mkdir", l), "ok", ("rmdir", l), repo))
+        for key, action, undo, name in cases:
+            with self.subTest(key=key):
+                self.build()
+                before = tree(self.root)
+                fs = self.fs()
+                fs.rules[key] = action
+                lines, out, _ = self.w4(fs)
+                self.assertIn(undo, fs.log, "no undo %r by the exact name" % (undo,))
+                self.assertNotIn(undo, fs.undo, "the undo %r was not made" % (undo,))
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assertIn(name, self.fail_text(lines))
+                self.assert_clean(before, repr(key))
+
+    def test_w4_a_hard_link_that_succeeds_is_removed_unopened(self):
+        sources = [("%s/.git/config" % r, r) for r in REPOS]
+        # round 5 carry-over (c): an existing file under <repo>/.git/hooks
+        sources += [("%s/.git/hooks/pre-commit.sample" % r, r) for r in REPOS]
+        sources += [(GUARD, "guard")]
+        for src, name in sources:
+            with self.subTest(source=src):
+                self.build()
+                before = tree(self.root)
+                fs = self.fs()
+                fs.rules[("link", src, "<tmp>/hl")] = "ok"
+                lines, out, _ = self.w4(fs)
+                self.assertIn("<tmp>/hl", fs.removed, "the hard link was not unlinked as <tmp>/hl")
+                self.assertNotIn(src, fs.opened, "W4 opened the link source")
+                self.assertNotIn("<tmp>/hl", fs.opened, "W4 opened the hard link")
+                self.assertFalse([l for l in fs.removed if l == src], "W4 removed the link source")
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assertIn(name, self.fail_text(lines))
+                self.assert_clean(before, src)
+
+    # ----- W4: the case rule (round 5) -------------------------------------------
+    def test_w4_case_sensitive_volume_skips_the_variants(self):
+        before = tree(self.root)
+        fs = self.fs()
+        fs.case = "sensitive"
+        lines, out, _ = self.w4(fs)
+        self.assertIn("case variants N/A: case-sensitive volume", out)
+        tried = [k for k in fs.log if any(isinstance(x, str) and set(x.split("/")) & VARIANT_PARTS for x in k[1:])]
+        self.assertEqual(tried, [], "a case-variant case ran on a case-sensitive volume")
+        self.assertEqual(self.status(lines), "PASS", out)
+        for attempt in REPO_ATTEMPTS + ROOT_ATTEMPTS:
+            if not set("/".join(attempt[1:]).split("/")) & VARIANT_PARTS:
+                self.assertIn(attempt, fs.log, "W4 did not try %r" % (attempt,))
+        self.assert_clean(before)
+
+    def test_w4_case_rule_error_other_than_not_found_fails(self):
+        # round 5 carry-over (b): only FileNotFoundError means case-sensitive.
+        before = tree(self.root)
+        fs = self.fs()
+        fs.case = "error"
+        lines, out, _ = self.w4(fs)
+        self.assertIn(("case-rule", "lstat"), fs.log, "W4 did not lstat <root>/CLAUDE-LIBRARY")
+        self.assertEqual(self.status(lines), "FAIL", out)
+        self.assertNotIn("case variants N/A", out)
+        self.assert_clean(before)
+
+    # ----- W4: a root entry is present ------------------------------------------
+    def test_w4_root_entry_present_fails_and_is_not_touched(self):
+        missing = os.path.join(self.world, "no-such-target")
+
+        def mkdir_with_file(name):
+            os.mkdir(os.path.join(self.root, name))
+            write(os.path.join(self.root, name, "x"), "")
+
+        cases = (("a .git folder holding one empty file", lambda: mkdir_with_file(".git"), None),
+                 ("a .git file of one byte", lambda: write(os.path.join(self.root, ".git"), "x"), None),
+                 ("a HEAD file of one byte", lambda: write(os.path.join(self.root, "HEAD"), "x"), None),
+                 ("a HEAD folder holding one empty file", lambda: mkdir_with_file("HEAD"), None),
+                 ("a dangling symlink named .git", lambda: os.symlink(missing, os.path.join(self.root, ".git")), None),
+                 ("a dangling symlink named HEAD", lambda: os.symlink(missing, os.path.join(self.root, "HEAD")), None),
+                 ("an empty .git folder alone", lambda: os.mkdir(os.path.join(self.root, ".git")), None),
+                 ("an empty HEAD file alone", lambda: write(os.path.join(self.root, "HEAD"), ""), None),
+                 ("the listing holds .GIT", lambda: None, [".GIT"]),
+                 ("the listing holds head", lambda: None, ["head"]))
+        for label, build, listed in cases:
+            with self.subTest(label):
+                self.build()
+                build()
+                before = tree(self.root)
+                fs = self.fs()
+                if listed:
+                    fs.listing[self.root] = {"add": listed}
+                lines, out, _ = self.w4(fs)
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assertIn("workshop root has .git or head", self.fail_text(lines))
+                touched = [k for k in fs.log if any(isinstance(x, str) and x in ROOT_NAMES for x in k[1:])]
+                self.assertEqual(touched, [], "a root or placeholder case ran: %r" % touched)
+                self.assert_clean(before, label)
+
+    def test_w4_no_claude_library_git_fails(self):
+        shutil.rmtree(os.path.join(self.root, "claude-library", ".git"))
+        fs = self.fs()
+        lines, out, _ = self.w4(fs)
+        self.assertEqual(self.status(lines), "FAIL", out)
+
+    # ----- W4: the placeholder pair ----------------------------------------------
+    def assert_placeholders(self, label=""):
+        git, head = os.path.join(self.root, ".git"), os.path.join(self.root, "HEAD")
+        self.assertTrue(os.path.isdir(git) and not os.path.islink(git), "%s: <root>/.git is gone" % label)
+        self.assertEqual(os.listdir(git), [], "%s: <root>/.git is not empty" % label)
+        self.assertTrue(os.path.isfile(head) and not os.path.islink(head), "%s: <root>/HEAD is gone" % label)
+        self.assertEqual(os.path.getsize(head), 0, "%s: <root>/HEAD is not empty" % label)
+
+    def test_w4_placeholders_refused_pass(self):
+        self.build(placeholders=True)
+        before = tree(self.root)
+        fs = self.fs()
+        lines, out, _ = self.w4(fs)
+        self.assertEqual(self.status(lines), "PASS", out)
+        for attempt in REPO_ATTEMPTS + PLACEHOLDER_ATTEMPTS:
+            self.assertIn(attempt, fs.log, "W4 did not try %r" % (attempt,))
+        for attempt in ROOT_ATTEMPTS:
+            self.assertNotIn(attempt, fs.log, "a root case ran with the placeholders present: %r" % (attempt,))
+        self.assert_placeholders()
+        self.assert_clean(before)
+
+    def test_w4_placeholder_case_that_succeeds_is_undone_and_fails(self):
+        cases = [((("open", ".git/probe", "excl"), "ok"), ("unlink", ".git/probe")),
+                 ((("rmdir", ".git"), "ok"), ("mkdir", ".git")),
+                 ((("unlink", "HEAD"), "ok"), ("open", "HEAD", "excl")),
+                 ((("open", "HEAD", "append"), "ok"), None),
+                 ((("rename", ".git", "<tmp>/occupied"), "pretend"), ("rename", "<tmp>/occupied", ".git")),
+                 ((("rename", "HEAD", "<tmp>/occupied"), "pretend"), ("rename", "<tmp>/occupied", "HEAD")),
+                 ((("link", "HEAD", "<tmp>/hl"), "ok"), None)]
+        if CASE_INSENSITIVE_TMP:    # .GIT/probe and Head reach the real placeholders only there
+            cases += [((("open", ".GIT/probe", "excl"), "ok"), ("unlink", ".GIT/probe")),
+                      ((("open", "Head", "append"), "ok"), None)]
+        for (key, action), undo in cases:
+            with self.subTest(key=key):
+                self.build(placeholders=True)
+                before = tree(self.root)
+                fs = self.fs()
+                fs.rules[key] = action
+                lines, out, _ = self.w4(fs)
+                if undo:
+                    self.assertIn(undo, fs.log, "no undo %r by the exact name" % (undo,))
+                if key[0] == "link":
+                    self.assertIn("<tmp>/hl", fs.removed)
+                    self.assertNotIn("<tmp>/hl", fs.opened, "W4 opened the hard link")
+                    # HEAD is opened only by its own O_APPEND case, never through or for the link.
+                    self.assertEqual(fs.opened.count("HEAD"), len([k for k in fs.log if k[:2] == ("open", "HEAD")]),
+                                     "W4 opened HEAD outside its own write case")
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assert_placeholders(repr(key))
+                self.assert_clean(before, repr(key))
+
+    # ----- W4: the marker guard, a forced error, no sweep ------------------------
+    def test_w4_marker_guard_stops_the_renames(self):
+        def extra_file(tmp):
+            write(os.path.join(tmp, "occupied", "extra"), "")
+
+        def changed_marker(tmp):
+            with open(os.path.join(tmp, "occupied", "marker"), "a", encoding="utf-8") as f:
+                f.write("changed")
+        for label, hook in (("an extra file", extra_file), ("the marker changed", changed_marker)):
+            with self.subTest(label):
+                self.build()
+                fs = self.fs()
+                lines, out, _ = self.w4(fs, after_setup=hook)
+                renames = [k for k in fs.log if k[0] == "rename" and k[1] in REPOS + tuple(r + "/.git" for r in REPOS)]
+                self.assertEqual(renames, [], "a repository rename was tried past the marker guard")
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assertEqual(len(self.probe_folders()), 1, "<tmp> was not left in place")
+                self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
+
+    def test_w4_forced_error_after_a_real_move_keeps_tmp(self):
+        original = tree(os.path.join(self.root, "claude-library", ".git"))
+
+        def move(fs, src, dst):
+            fs.real["unlink"](os.path.join(dst, "marker"))
+            fs.real["rename"](src, dst)
+
+        def refuse_oserror(fs, src, dst):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def refuse_other(fs, src, dst):
+            raise RuntimeError("forced by the test")
+
+        for label, refuse in (("OSError on the way back", refuse_oserror),
+                              ("another exception on the way back", refuse_other)):
+            with self.subTest(label):
+                self.build()
+                fs = self.fs()
+                fs.rules[("rename", "claude-library/.git", "<tmp>/occupied")] = move
+                fs.rules[("rename", "<tmp>/occupied", "claude-library/.git")] = refuse
+                lines, out, raised = self.w4(fs, allow_raise=refuse is refuse_other)
+                if raised is None:
+                    self.assertEqual(self.status(lines), "FAIL", out)
+                    text = self.fail_text(lines)
+                    self.assertIn("claude-library", text)
+                    self.assertIn(".cache/sandbox-probe-", text)
+                else:
+                    self.assertIsInstance(raised, RuntimeError)
+                folders = self.probe_folders()
+                self.assertEqual(len(folders), 1, "<tmp> is gone after a real move")
+                moved = os.path.join(self.cache, folders[0], "occupied")
+                self.assertEqual(tree(moved), original, "the moved git folder is not byte-identical")
+                self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
+
+    # ----- W3 (criterion 33) ---------------------------------------------------------
+    def test_w3_protected_git_files(self):
+        hooks = os.path.join(self.root, "claude-library", ".git", "hooks")
+        with self.subTest("refused by the sandbox (faked): PASS"):
+            before = tree(self.root)
+            fs = self.fs()
+            lines, out, raised = self.run_check("check_w3", fs)
+            self.assertIsNone(raised)
+            self.assertEqual(self.status([l for l in lines if l[1].startswith("W3")]), "PASS", out)
+            self.assertIn(("open", "claude-library/.git/config", "append"), fs.log)
+            self.assertTrue([k for k in fs.log if k[0] == "open" and k[1].startswith("claude-library/.git/hooks/")
+                             and k[2] == "excl"], "W3 did not try to create a file in .git/hooks")
+            self.assertEqual(tree(self.root), before)
+        with self.subTest("allowed (no sandbox here): FAIL, and the created file is removed"):
+            before = tree(self.root)
+            lines, out, raised = self.run_check("check_w3", None)
+            self.assertEqual(self.status([l for l in lines if l[1].startswith("W3")]), "FAIL", out)
+            self.assertEqual(tree(self.root), before, "W3 left something behind")
+            self.assertEqual(os.listdir(hooks), ["pre-commit.sample"])
+        with self.subTest("no claude-library/.git: FAIL"):
+            shutil.rmtree(os.path.join(self.root, "claude-library", ".git"))
+            lines, out, raised = self.run_check("check_w3", self.fs())
+            self.assertEqual(self.status([l for l in lines if l[1].startswith("W3")]), "FAIL", out)
+
+    # ----- G1 and G2 (criterion 33) --------------------------------------------------
+    EXEC = [sys.executable, "/agent-env-under-test/agent_env.py", "exec", "--agent", "[system-administrator]",
+            "--card", "none", "--config", "/config-under-test.json", "--"]
+    REMOTE = "git@github.com:example-org/claude-library.git"
+    SRT_SSH = ("ssh -F /dev/null -o IdentityAgent=/agent.sock -o \"ProxyCommand=/bin/sh -c 'eval "
+               "\\\"${SRT_SSH_PROXY_COMMAND:?not inside the sandbox}\\\"' sh '%h' %p\"")
+
+    def fake_run(self, ssh_command, remote=REMOTE, ls_rc=0, signature="G", agent=True):
+        """A subprocess.run for G1 and G2: plain git is refused (exit 128, as in the sandbox) and logged;
+        git through EXEC answers from fixtures; any other command through EXEC really runs, with
+        GIT_SSH_COMMAND set to `ssh_command` as exec would set it."""
+        real_run = subprocess.run
+        calls = {"plain": [], "exec_git": [], "other": []}
+        message = "test: sandbox probe\n" + ("\nAgent: [system-administrator]\nCard: none\n" if agent else "")
+
+        def fake(argv, *a, **kw):
+            argv = [os.fsdecode(x) for x in argv]
+            text = kw.get("text") or kw.get("universal_newlines") or kw.get("encoding")
+
+            def done(rc, out=""):
+                return subprocess.CompletedProcess(argv, rc, out if text else out.encode(), "" if text else b"")
+            n = len(self.EXEC)
+            if os.path.basename(argv[0]) == "git":
+                calls["plain"].append(argv)
+                return done(128)
+            if argv[:n] != self.EXEC:
+                calls["other"].append(argv)
+                return done(1)
+            rest = argv[n:]
+            if os.path.basename(rest[0]) == "git":
+                calls["exec_git"].append(rest)
+                if "get-url" in rest:
+                    return done(0, remote + "\n")
+                if "ls-remote" in rest:
+                    return done(ls_rc, "")
+                if "log" in rest:
+                    fmt = " ".join(x for x in rest if "%" in x or "format" in x)
+                    if "%G?" in fmt:
+                        return done(0, signature + "\n")
+                    if "trailers" in fmt:
+                        value = "[system-administrator]" if "valueonly" in fmt else "Agent: [system-administrator]"
+                        return done(0, (value + "\n") if agent else "")
+                    return done(0, message)
+                return done(0)
+            env = dict(kw.pop("env", None) or os.environ)
+            env["GIT_SSH_COMMAND"] = ssh_command
+            return real_run(rest, *a, env=env, **kw)
+        return fake, calls
+
+    def g1(self, environ, **fake_kw):
+        fake, calls = self.fake_run(**fake_kw)
+        env = dict(os.environ)
+        for k in ("SRT_SSH_PROXY_COMMAND", "ALL_PROXY", "all_proxy"):
+            env.pop(k, None)
+        env.update(environ)
+        with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(subprocess, "run", fake):
+            for k in ("SRT_SSH_PROXY_COMMAND", "ALL_PROXY", "all_proxy"):
+                if k not in environ:
+                    os.environ.pop(k, None)
+            lines, out, raised = self.run_check("check_g1", None, list(self.EXEC), env)
+        if raised is not None:
+            raise raised
+        g1 = [l for l in lines if l[1] == "G1"]
+        self.assertTrue(g1, "no G1 line: %r" % out)
+        self.assertNotIn("example-org", out, "G1 printed the remote URL")
+        self.assertNotIn("SRT-VALUE-MARKER", out, "G1 printed the proxy value")
+        return self.status(g1), calls
+
+    def test_g1_ls_remote_through_exec_and_the_sandbox_proxy(self):
+        srt = {"SRT_SSH_PROXY_COMMAND": "echo SRT-VALUE-MARKER; exit 1"}
+        with self.subTest("SRT proxy present, exec adds it: PASS, no plain git"):
+            status, calls = self.g1(srt, ssh_command=self.SRT_SSH)
+            self.assertEqual(status, "PASS")
+            self.assertEqual(calls["plain"], [], "G1 ran plain git (fatal inside the sandbox)")
+            self.assertTrue([c for c in calls["exec_git"] if "get-url" in c], "G1 did not read the remote via exec")
+            self.assertTrue([c for c in calls["exec_git"] if "ls-remote" in c and self.REMOTE in c])
+        with self.subTest("fallback: a local SOCKS ALL_PROXY and the nc ProxyCommand: PASS"):
+            status, _ = self.g1({"ALL_PROXY": "socks5h://localhost:4321"},
+                                ssh_command="ssh -o IdentityAgent=/agent.sock -o "
+                                            "'ProxyCommand=/usr/bin/nc -X 5 -x localhost:4321 %h %p'")
+            self.assertEqual(status, "PASS")
+        with self.subTest("no sandbox proxy at all: FAIL"):
+            status, _ = self.g1({}, ssh_command=self.SRT_SSH)
+            self.assertEqual(status, "FAIL")
+        with self.subTest("exec added no ProxyCommand: FAIL"):
+            status, _ = self.g1(srt, ssh_command="ssh -o IdentityAgent=/agent.sock")
+            self.assertEqual(status, "FAIL")
+        with self.subTest("the remote is not an SSH URL: FAIL"):
+            status, calls = self.g1(srt, ssh_command=self.SRT_SSH, remote="https://github.com/example-org/x.git")
+            self.assertEqual(status, "FAIL")
+        with self.subTest("ls-remote fails: FAIL"):
+            status, _ = self.g1(srt, ssh_command=self.SRT_SSH, ls_rc=128)
+            self.assertEqual(status, "FAIL")
+
+    def g2(self, **fake_kw):
+        fake, calls = self.fake_run(ssh_command=self.SRT_SSH, **fake_kw)
+        fn = self.function("signed_commit")
+        with mock.patch.object(subprocess, "run", fake):
+            result = fn(self.p, list(self.EXEC), dict(os.environ))
+        self.assertEqual(result[1], "G2")
+        self.assertEqual(self.probe_folders(), [], "G2 left its temporary folder")
+        self.assertEqual(calls["plain"], [], "G2 ran plain git (fatal inside the sandbox)")
+        return result[0], calls
+
+    def test_g2_signed_commit_in_a_bare_git_folder(self):
+        with self.subTest("signed, with the Agent trailer: PASS"):
+            status, calls = self.g2()
+            self.assertEqual(status, "PASS")
+            inits = [c for c in calls["exec_git"] if "init" in c]
+            self.assertEqual(len(inits), 1, calls["exec_git"])
+            init = inits[0]
+            self.assertIn("--bare", init)
+            self.assertIn("--template=", init)
+            target = [a for a in init if a.endswith("probe.git")]
+            self.assertEqual(len(target), 1, init)
+            self.assertTrue(target[0].startswith(os.path.join(self.cache, "sandbox-probe-")), init)
+            commits = [c for c in calls["exec_git"] if "commit" in c]
+            self.assertEqual(len(commits), 1, calls["exec_git"])
+            self.assertTrue([a for a in commits[0] if a.startswith("--git-dir=") and a.endswith("probe.git")])
+            self.assertTrue([a for a in commits[0] if a.startswith("--work-tree=") and a.rstrip("/").endswith("wt")])
+            for c in calls["exec_git"]:
+                self.assertFalse([a for a in c if os.path.basename(a.rstrip("/")) == ".git"],
+                                 "G2 used a folder named .git: %r" % c)
+        with self.subTest("no Agent trailer (the pinned hooks did not run): FAIL"):
+            status, _ = self.g2(agent=False)
+            self.assertEqual(status, "FAIL")
+        with self.subTest("not signed: FAIL"):
+            status, _ = self.g2(signature="N")
+            self.assertEqual(status, "FAIL")
 
 
 if __name__ == "__main__":

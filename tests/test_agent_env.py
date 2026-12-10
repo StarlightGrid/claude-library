@@ -35,6 +35,15 @@ throwaway keys) at <operator>/agent-ssh/agent.sock when a test runs exec.
 Tests that need a Unix socket skip with the reason "unix sockets blocked
 here; covered by probe A1 and G2" only when binding one fails.
 
+The third amendment (spec 0.18 sections 5.4, 5.4.1, criteria 10, 31, 32, 36
+to 38) adds sb31 (the sandbox's own SSH proxy), sb32 (the suite inside the
+sandbox: the ssh-agent cleanup when ps cannot start, and the ps skip), sb36
+(repository deny entries), sb37 (init copies git_guard.py) and sb38 (the root
+entry test and the placeholders in claude-settings). Exec tests that must run
+inside the sandbox use a fake ssh-add that lists both agent keys instead of a
+real agent socket. The harness's parent environment drops the real sandbox's
+SRT_SSH_PROXY_COMMAND and SANDBOX_RUNTIME, so no other test sees them.
+
 The ssh-agent subcommand is always run with --launch-agents-dir (a folder in
 the temporary world) and --launchctl (a fake that logs its arguments), so no
 test reads or writes the real ~/Library/LaunchAgents or calls the real
@@ -59,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 LIBRARY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL_REL = "tools/agent_env.py"
@@ -70,6 +80,8 @@ EMAIL = "0+starlight-test-agent@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
 # Spec 0.18 criteria 12 and 22: the only allowed reason to skip a socket test.
 SOCKET_SKIP = "unix sockets blocked here; covered by probe A1 and G2"
+# Spec 0.18 criterion 32 (b): the only allowed reason to skip a test that needs the real ps.
+PS_SKIP = "ps blocked here (setuid programs cannot run in the sandbox); covered by criterion 18"
 
 # Roles in the temporary workspace root. The placeholder exists only there, so
 # a tool that looks roles up next to itself instead of under paths.root
@@ -188,8 +200,9 @@ def base_environ():
     env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
     env.pop("EMAIL", None)
     # Card 0.18: the sandbox's proxy variables would add a ProxyCommand (spec 0.18 section 5.4).
+    # Third amendment (criterion 31): also the sandbox runtime's own SSH proxy snippet and marker.
     for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-              "NO_PROXY", "no_proxy"):
+              "NO_PROXY", "no_proxy", "SRT_SSH_PROXY_COMMAND", "SANDBOX_RUNTIME"):
         env.pop(k, None)
     env["LANG"] = env["LC_ALL"] = "C"
     return env
@@ -1405,7 +1418,7 @@ class TestAgentEnv(AgentEnvTest):
 
 POLICY_REL = "tools/sandbox_policy.json"
 POLICY = os.path.join(LIBRARY, POLICY_REL)
-PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket")
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "repo")
 LIVENESS_HINT = "ssh-agent start"
 MIN_CLAUDE = "2.1.341"
 
@@ -1422,6 +1435,9 @@ SANDBOX_TEMPLATE = {
             "{operator}/starlight.config.json", "{operator}/progress.json",
             "{operator}/agent-env", "{operator}/agent-ssh", "{operator}/privacy-digest.json",
             "~/Library/LaunchAgents",
+            # Third amendment, 5.4.1 part 1: once at the root, and once per repository ({repo}).
+            "{root}/.git", "{root}/HEAD",
+            "{repo}/.git/config", "{repo}/.git/hooks", "{repo}/.git/commondir", "{repo}/.git/modules",
         ],
         "denyRead": [
             "{base}", "{secrets}", "{home}",
@@ -1447,6 +1463,10 @@ SANDBOX_TEMPLATE = {
         ],
     },
 }
+
+# Spec 0.18 section 5.4.1 part 1: the entries added to filesystem.denyWrite.
+ROOT_DENY = ["{root}/.git", "{root}/HEAD"]
+REPO_DENY = ["{repo}/.git/config", "{repo}/.git/hooks", "{repo}/.git/commondir", "{repo}/.git/modules"]
 
 # Spec 0.18 section 5.3. Permission rules use //<absolute path>: "//" then the path without its leading "/".
 DENY_TEMPLATE = [
@@ -1484,6 +1504,135 @@ def load_privacy_scan():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def sorted_deny(sandbox):
+    """The sandbox object with filesystem.denyWrite sorted: its order is the tool's (spec 0.18 5.4.1);
+    criterion 36 pins only the order of the {repo} entries."""
+    sb = json.loads(json.dumps(sandbox))
+    fs = sb.get("filesystem") if isinstance(sb, dict) else None
+    if isinstance(fs, dict) and isinstance(fs.get("denyWrite"), list):
+        fs["denyWrite"] = sorted(fs["denyWrite"])
+    return sb
+
+
+# Spec 0.18 section 5.4 (third amendment): the fixed ProxyCommand exec appends when the sandbox runtime
+# exports SRT_SSH_PROXY_COMMAND. The variable is referenced by name; its value never appears.
+SRT_PROXY = ("ProxyCommand=/bin/sh -c 'eval \"${SRT_SSH_PROXY_COMMAND:?not inside the sandbox}\"' "
+             "sh '%h' %p")
+
+_LISTING_WRAPPER = '''import os, runpy, sys
+_real_listdir = os.listdir
+_FAKES = %(fakes)r
+
+
+def _listdir(path="."):
+    names = _real_listdir(path)
+    if isinstance(path, (int, bytes)):
+        return names
+    spec = _FAKES.get(os.path.realpath(os.fsdecode(path)))
+    if spec is None:
+        return names
+    renamed = [spec.get("rename", {}).get(n, n) for n in names]
+    return renamed + [n for n in spec.get("add", []) if n not in renamed]
+
+
+os.listdir = _listdir
+sys.argv = [%(tool)r] + sys.argv[1:]
+runpy.run_path(%(tool)r, run_name="__main__")
+'''
+
+
+def listing_wrapper(path, tool, fakes):
+    """Writes a script that runs `tool` with os.listdir faked for the folders in `fakes`:
+    {absolute folder: {"rename": {real name: listed name}, "add": [extra listed names]}}.
+    Spec 0.18 criterion 38: so the root entry test is checked independently of the volume's case rule."""
+    write(path, _LISTING_WRAPPER % {"fakes": fakes, "tool": tool})
+    return path
+
+
+def root_entry_cases(world):
+    """(label, entry name, build(root)) for every root entry other than the exact placeholder pair
+    (spec 0.18 criteria 36 to 38). `world` holds the targets of the dangling symlinks (never created)."""
+    missing = os.path.join(world, "no-such-target")
+
+    def mkdir_with_file(name):
+        def build(root):
+            os.mkdir(os.path.join(root, name))
+            write(os.path.join(root, name, "x"), "")
+        return build
+
+    def one_byte(name):
+        return lambda root: write(os.path.join(root, name), "x")
+
+    def dangling(name):
+        return lambda root: os.symlink(missing, os.path.join(root, name))
+
+    return [
+        ("a .git folder holding one empty file", ".git", mkdir_with_file(".git")),
+        ("a .git file of one byte", ".git", one_byte(".git")),
+        ("a HEAD file of one byte", "HEAD", one_byte("HEAD")),
+        ("a HEAD folder holding one empty file", "HEAD", mkdir_with_file("HEAD")),
+        ("a dangling symlink named .git", ".git", dangling(".git")),
+        ("a dangling symlink named HEAD", "HEAD", dangling("HEAD")),
+        ("an empty .git folder alone (one placeholder)", ".git", lambda root: os.mkdir(os.path.join(root, ".git"))),
+        ("an empty HEAD file alone (one placeholder)", "HEAD", lambda root: write(os.path.join(root, "HEAD"), "")),
+    ]
+
+
+def placeholder_variants(world):
+    """(label, build(root), listing fake for the root or None): near misses of the placeholder pair
+    (an empty real .git folder and an empty regular HEAD file), each refused (spec 0.18 criterion 38)."""
+    empty_dir = os.path.join(world, "empty-dir-target")
+    empty_file = os.path.join(world, "empty-file-target")
+
+    def git_dir(root):
+        os.mkdir(os.path.join(root, ".git"))
+
+    def head_file(root):
+        write(os.path.join(root, "HEAD"), "")
+
+    def git_holds_file(root):
+        git_dir(root)
+        write(os.path.join(root, ".git", "x"), "")
+        head_file(root)
+
+    def head_one_byte(root):
+        git_dir(root)
+        write(os.path.join(root, "HEAD"), "x")
+
+    def git_symlink(root):
+        os.makedirs(empty_dir, exist_ok=True)
+        os.symlink(empty_dir, os.path.join(root, ".git"))
+        head_file(root)
+
+    def head_symlink(root):
+        write(empty_file, "")
+        git_dir(root)
+        os.symlink(empty_file, os.path.join(root, "HEAD"))
+
+    def head_folder(root):
+        git_dir(root)
+        os.mkdir(os.path.join(root, "HEAD"))
+
+    def git_file(root):
+        write(os.path.join(root, ".git"), "")
+        head_file(root)
+
+    def pair(root):
+        git_dir(root)
+        head_file(root)
+
+    return [
+        ("<root>/.git holding one empty file", git_holds_file, None),
+        ("<root>/HEAD holding one byte", head_one_byte, None),
+        ("<root>/.git a symlink to an empty folder", git_symlink, None),
+        ("<root>/HEAD a symlink to an empty file", head_symlink, None),
+        ("an empty folder named HEAD", head_folder, None),
+        ("an empty file named .git", git_file, None),
+        ("the placeholders listed as .GIT and HEAD", pair, {"rename": {".git": ".GIT"}}),
+        ("the placeholders listed as .git and Head", pair, {"rename": {"HEAD": "Head"}}),
+    ]
 
 
 def strings_in(value):
@@ -1540,10 +1689,30 @@ class TestAgentSandbox(AgentEnvTest):
         if not loaded:
             write(self.not_loaded_flag, "")
 
+    def world_has_socket(self):
+        """True when anything under the world is a socket, or is named like one (*.sock)."""
+        for dirpath, dirnames, filenames in os.walk(self.world):
+            for n in dirnames + filenames:
+                p = os.path.join(dirpath, n)
+                try:
+                    if n.endswith(".sock") or stat.S_ISSOCK(os.lstat(p).st_mode):
+                        return True
+                except OSError:
+                    continue
+        return False
+
     def socket_agent_pids(self, sock=None):
-        """Pids of every process whose command line names the socket (an ssh-agent a test started)."""
+        """Pids of every process whose command line names the socket (an ssh-agent a test started).
+        Spec 0.18 criterion 32 (a): when ps cannot be started (inside the sandbox it is setuid and
+        refused), no agent can be serving a socket that does not exist, so with no socket under the
+        world this is []; with one, the error propagates, so a leaked agent is never hidden."""
         sock = sock or self.socket
-        r = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True)
+        try:
+            r = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True)
+        except OSError:
+            if self.world_has_socket():
+                raise
+            return []
         pids = []
         for line in r.stdout.splitlines():
             pid, _, command = line.strip().partition(" ")
@@ -1559,6 +1728,14 @@ class TestAgentSandbox(AgentEnvTest):
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
+
+    def require_ps(self):
+        """Spec 0.18 criterion 32 (b): skip (never fail) when the real ps cannot be started."""
+        try:
+            subprocess.run(["ps", "-p", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=TIMEOUT)
+        except OSError:
+            self.skipTest(PS_SKIP)
 
     def fake_bin(self, name, body):
         """A folder holding one fake program, for putting first on PATH."""
@@ -1576,7 +1753,27 @@ class TestAgentSandbox(AgentEnvTest):
                 "secretsFile": os.path.join(self.secrets, "test.secrets.env"), "home": self.starlight_home,
                 "agentSocket": self.socket}
 
+    def repo_paths(self):
+        """Spec 0.18 5.4.1 part 1: every direct subfolder of the root whose .git is a real folder, sorted."""
+        found = []
+        for n in sorted(os.listdir(self.root)):
+            try:
+                st = os.lstat(os.path.join(self.root, n, ".git"))
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                found.append(os.path.join(self.root, n))
+        return found
+
     def render(self, value):
+        if isinstance(value, list):
+            out = []
+            for v in value:
+                if isinstance(v, str) and "{repo}" in v:
+                    out += [self.render(v.replace("{repo}", r)) for r in self.repo_paths()]
+                else:
+                    out.append(self.render(v))
+            return out
         if isinstance(value, str):
             for k, v in self.values().items():
                 value = value.replace("//{%s}" % k, "//" + v.lstrip("/"))
@@ -1584,8 +1781,6 @@ class TestAgentSandbox(AgentEnvTest):
             return value
         if isinstance(value, dict):
             return {k: self.render(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [self.render(v) for v in value]
         return value
 
     def settings_path(self):
@@ -1639,8 +1834,8 @@ class TestAgentSandbox(AgentEnvTest):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         sandbox = self.settings().get("sandbox")
         self.assertIsInstance(sandbox, dict, "no sandbox object in settings.json")
-        with self.subTest("equal to spec section 5.2 with the config's paths"):
-            self.assertEqual(sandbox, self.render(SANDBOX_TEMPLATE))
+        with self.subTest("equal to spec section 5.2 (and 5.4.1 part 1) with the config's paths"):
+            self.assertEqual(sorted_deny(sandbox), sorted_deny(self.render(SANDBOX_TEMPLATE)))
         with self.subTest("no placeholder left"):
             self.assertFalse([t for t in strings_in(sandbox) if re.search(r"\{[A-Za-z]+\}", t)])
         with self.subTest("the pinned values"):
@@ -1762,6 +1957,10 @@ class TestAgentSandbox(AgentEnvTest):
             for m in re.finditer(r"(?:^|(?<=[(\s=,]))/+(?=[A-Za-z0-9._-])", t):
                 self.fail("absolute path in policy value %r" % t)
         self.assertTrue(found, "the policy uses no placeholder at all")
+        # Third amendment, criterion 36: the 5.4.1 part 1 entries are in the policy's denyWrite.
+        deny = policy.get("sandbox", {}).get("filesystem", {}).get("denyWrite", [])
+        for entry in ROOT_DENY + REPO_DENY:
+            self.assertEqual(deny.count(entry), 1, "%s is not in the policy's denyWrite exactly once" % entry)
         scan = load_privacy_scan()
         for label in ("email address", "personal path", "private IP", "token", "private key"):
             hits = [m.group(0) for m in re.finditer(scan.PATTERNS[label], text)]
@@ -1912,7 +2111,7 @@ class TestAgentSandbox(AgentEnvTest):
                                                         "filesystem": {"allowWrite": ["/"]}}}))
             r = self.claude_settings()
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(self.settings().get("sandbox"), self.render(SANDBOX_TEMPLATE))
+            self.assertEqual(sorted_deny(self.settings().get("sandbox")), sorted_deny(self.render(SANDBOX_TEMPLATE)))
 
         for label, content in (("sandbox a string", '{"sandbox": "on"}'), ("sandbox a list", '{"sandbox": []}'),
                                ("sandbox true", '{"sandbox": true}'),
@@ -2135,6 +2334,10 @@ class TestAgentSandbox(AgentEnvTest):
 
     # 10 --------------------------------------------------------------------
     def test_sb10_proxy_command_only_for_a_local_socks_url(self):
+        # Third amendment: criterion 10 holds with SRT_SSH_PROXY_COMMAND absent (criterion 31 covers it set).
+        for k in ("SRT_SSH_PROXY_COMMAND", "SANDBOX_RUNTIME"):
+            self.assertNotIn(k, base_environ(), "the harness passes the real sandbox's %s on" % k)
+            self.assertNotIn(k, self.parent_env())
         self.init_ok()
         marker = os.path.join(self.world, "proxy-shell-ran")
         good = (("ALL_PROXY", "socks5h://localhost:4321", "localhost:4321"),
@@ -2239,6 +2442,7 @@ class TestAgentSandbox(AgentEnvTest):
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
     def test_sb12_ssh_agent_start_stop_status_without_the_launch_agent(self):
         self.require_unix_sockets()
+        self.require_ps()
         self.init_ok()
         self.addCleanup(self.stop_tool_agent)
         self.assertEqual(os.listdir(self.launch_agents), [], "fixture: the LaunchAgent folder is not empty")
@@ -2572,6 +2776,7 @@ class TestAgentSandbox(AgentEnvTest):
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
     def test_sb22_the_login_script_works(self):
         self.require_unix_sockets()
+        self.require_ps()
         self.use_operator_in_root()
         self.set_loaded(False)
         r = self.install()
@@ -2840,6 +3045,7 @@ class TestAgentSandbox(AgentEnvTest):
 
     def test_sb29_stop_checks_the_pid_before_killing(self):
         self.require_unix_sockets()
+        self.require_ps()
         self.init_ok()
         self.addCleanup(self.stop_tool_agent)
         self.assertEqual(os.listdir(self.launch_agents), [], "fixture: the LaunchAgent folder is not empty")
@@ -2938,6 +3144,279 @@ class TestAgentSandbox(AgentEnvTest):
                     self.assertEqual(self.launchctl_calls(), [], "start called launchctl")
                 finally:
                     self.init_ok()
+
+    # 31 to 38: the third amendment of 2026-12-10 ------------------------------
+
+    def fake_ssh_add_alive(self):
+        """A fake ssh-add first on PATH that lists both agent keys, so exec's liveness check (criterion 11)
+        passes without a Unix socket: inside the sandbox none can be bound. Prints only fingerprints."""
+        lines = []
+        for key in ("id_auth", "id_signing"):
+            r = subprocess.run(["ssh-keygen", "-lf", os.path.join(self.agent_dir, key + ".pub")],
+                               env=self.helper_env(), capture_output=True, text=True, check=True, timeout=TIMEOUT)
+            lines.append(r.stdout.strip())
+        body = "".join("printf '%%s\\n' %s\n" % shlex.quote(l) for l in lines) + "exit 0\n"
+        return self.fake_bin("ssh-add", body)
+
+    def srt_parent(self, value, **extra):
+        """The caller's environment inside the sandbox: SRT_SSH_PROXY_COMMAND set to `value`."""
+        env = self.env_with_path(self.fake_ssh_add_alive())
+        env["SRT_SSH_PROXY_COMMAND"] = value
+        env.update(extra)
+        return env
+
+    def srt_exec_env(self, parent):
+        return self.exec_env(env=parent, agent_up=False)
+
+    # 31 --------------------------------------------------------------------
+    def test_sb31_exec_uses_the_sandbox_ssh_proxy(self):
+        self.init_ok()
+        marker = "MARKER-" + os.urandom(8).hex()
+        value = "echo %s >&2; exit 1 # $(x) ;" % marker
+        expected = self.expected_ssh_argv()
+
+        with self.subTest("SRT_SSH_PROXY_COMMAND set: the fixed ProxyCommand is appended, the value is not"):
+            env = self.srt_exec_env(self.srt_parent(value))
+            argv = self.ssh_argv(env)
+            self.assertEqual(argv[-2:], ["-o", SRT_PROXY], argv)
+            self.assertEqual(argv[:-2], expected)
+            self.assertEqual(len([a for a in argv if "ProxyCommand" in a]), 1, argv)
+            self.assertNotIn(marker, env.get("GIT_SSH_COMMAND", ""), "the proxy value is in GIT_SSH_COMMAND")
+            self.assertEqual(env.get("SRT_SSH_PROXY_COMMAND"), value, "exec changed SRT_SSH_PROXY_COMMAND")
+
+        with self.subTest("the SRT form wins over a local SOCKS ALL_PROXY: exactly one ProxyCommand"):
+            env = self.srt_exec_env(self.srt_parent(value, ALL_PROXY="socks5h://localhost:4321"))
+            argv = self.ssh_argv(env)
+            self.assertEqual(argv[-2:], ["-o", SRT_PROXY], argv)
+            self.assertEqual(argv[:-2], expected)
+            self.assertEqual(len([a for a in argv if "ProxyCommand" in a]), 1, argv)
+
+        with self.subTest("the value appears in no file under <out> and in no tool output"):
+            r = self.run_tool("init", "--config", self.config, "--out", self.out, env=self.srt_parent(value))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn(marker, r.stdout + r.stderr, "init printed the proxy value")
+            r = self.exec_(sys.executable, "-I", "-c", "pass", env=self.srt_parent(value), agent_up=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn(marker, r.stdout + r.stderr, "exec printed the proxy value")
+            for dirpath, _, filenames in os.walk(self.out):
+                for n in filenames:
+                    p = os.path.join(dirpath, n)
+                    self.assertNotIn(marker.encode(), self.read_bytes(p),
+                                     "%s holds the proxy value" % os.path.relpath(p, self.out))
+
+        for blank in ("", "   ", " \t "):
+            with self.subTest("empty or blank: no SRT ProxyCommand, criterion 10 applies", value=blank):
+                argv = self.ssh_argv(self.srt_exec_env(self.srt_parent(blank)))
+                self.assertEqual(argv, expected)
+                argv = self.ssh_argv(self.srt_exec_env(self.srt_parent(blank, ALL_PROXY="socks5h://localhost:4321")))
+                self.assertEqual(argv[-2:], ["-o", "ProxyCommand=/usr/bin/nc -X 5 -x localhost:4321 %h %p"])
+                self.assertEqual(argv[:-2], expected)
+
+    def test_sb31_ssh_runs_the_sandbox_proxy_snippet(self):
+        if shutil.which("ssh") is None:
+            self.skipTest("ssh not on PATH")
+        self.init_ok()
+        args_file = os.path.join(self.world, "proxy-args")
+        value = "printf '%%s %%s\\n' \"$1\" \"$2\" > %s; exit 1" % shlex.quote(args_file)
+        env = self.srt_exec_env(self.srt_parent(value))
+        # ssh gets a HOME of its own, so it cannot touch the fake operator HOME.
+        env["HOME"] = os.path.join(self.world, "ssh-home")
+        os.makedirs(env["HOME"])
+        r = subprocess.run(["sh", "-c", env.get("GIT_SSH_COMMAND", "") + " -p 2222 example.invalid true"], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertNotEqual(r.returncode, 0, "ssh succeeded against example.invalid")
+        self.assertTrue(os.path.exists(args_file), "ssh did not run the sandbox's proxy snippet")
+        with open(args_file, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "example.invalid 2222\n")
+
+    # 32 --------------------------------------------------------------------
+    def test_sb32a_agent_cleanup_when_ps_cannot_start(self):
+        fake = os.path.join(self.world, "fakebin-noexec-ps")
+        write(os.path.join(fake, "ps"), "#!/bin/sh\nexit 0\n", 0o644)     # not executable: cannot be started
+        self.assertFalse(self.world_has_socket(), "fixture: a socket already exists in the world")
+        with mock.patch.dict(os.environ, {"PATH": fake}):
+            with self.subTest("no socket: the cleanup does nothing, without error"):
+                self.assertEqual(self.socket_agent_pids(), [])
+                self.kill_socket_agents()
+            with self.subTest("a socket file present: the error propagates"):
+                write(self.socket, "")
+                try:
+                    with self.assertRaises(OSError):
+                        self.socket_agent_pids()
+                    with self.assertRaises(OSError):
+                        self.kill_socket_agents()
+                finally:
+                    os.remove(self.socket)
+
+    # 36 to 38 --------------------------------------------------------------
+    def deny_write(self):
+        sb = self.settings().get("sandbox", {})
+        return sb.get("filesystem", {}).get("denyWrite", [])
+
+    def remove_root_entries(self):
+        for n in os.listdir(self.root):
+            if n.casefold() in (".git", "head"):
+                path = os.path.join(self.root, n)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    remove_tree(path)
+                else:
+                    os.remove(path)
+
+    def settings_pair(self):
+        """Both settings files with content, so 'byte-identical' means something."""
+        self.fresh_settings('{"keepShared": 1}\n', '{"keepLocal": 2}\n')
+        return self.read_bytes(self.settings_path()), self.read_bytes(self.local_path())
+
+    def assert_refused(self, r, before, label, names=()):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 2, "%s: %s" % (label, out))
+        self.assertEqual((self.read_bytes(self.settings_path()), self.read_bytes(self.local_path())), before,
+                         "%s: a settings file changed" % label)
+        for n in names:
+            self.assertIn(n.lower(), out.lower(), "%s: the message does not name %s" % (label, n))
+
+    def test_sb36_repository_deny_entries_are_rendered(self):
+        root_git, root_head = os.path.join(self.root, ".git"), os.path.join(self.root, "HEAD")
+        with self.subTest("no repository: no {repo} entries, a warning, the root entries once each"):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("warning", (r.stdout + r.stderr).lower())
+            deny = self.deny_write()
+            self.assertFalse([d for d in deny if "{repo}" in d or "/.git/" in d], deny)
+            self.assertEqual((deny.count(root_git), deny.count(root_head)), (1, 1), deny)
+
+        for n in ("r1", "r2"):
+            os.makedirs(os.path.join(self.root, n, ".git"))
+        os.makedirs(os.path.join(self.root, "plain"))
+        with self.subTest("two repositories: four entries each, in order, absolute; nothing for plain"):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            deny = self.deny_write()
+            want = [os.path.join(self.root, n, ".git", part) for n in ("r1", "r2")
+                    for part in ("config", "hooks", "commondir", "modules")]
+            mine = [d for d in deny if any(d.startswith(os.path.join(self.root, n) + os.sep)
+                                           for n in ("r1", "r2", "plain"))]
+            self.assertEqual(mine, want)
+            self.assertFalse([d for d in deny if "{" in d], deny)
+            self.assertEqual((deny.count(root_git), deny.count(root_head)), (1, 1), deny)
+
+        with self.subTest("a repository added after a run makes --check exit 1"):
+            self.fresh_settings()
+            self.assertEqual(self.claude_settings().returncode, 0)
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 0, "fixture: --check right after a run: " + r.stdout + r.stderr)
+            os.makedirs(os.path.join(self.root, "r4", ".git"))
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            remove_tree(os.path.join(self.root, "r4"))
+
+        for kind in ("symlink", "file"):
+            with self.subTest("r3/.git is a %s: exit 2, nothing written, r3 named" % kind):
+                git = os.path.join(self.root, "r3", ".git")
+                os.makedirs(os.path.dirname(git))
+                if kind == "symlink":
+                    elsewhere = os.path.join(self.world, "elsewhere-git")
+                    os.makedirs(elsewhere, exist_ok=True)
+                    os.symlink(elsewhere, git)
+                else:
+                    write(git, "gitdir: %s\n" % os.path.join(self.world, "elsewhere-git"))
+                try:
+                    self.assert_refused(self.claude_settings(), self.settings_pair(), kind, ("r3",))
+                finally:
+                    remove_tree(os.path.join(self.root, "r3"))
+
+        for label, name, build in root_entry_cases(self.world):
+            with self.subTest("root entry: %s" % label):
+                self.remove_root_entries()
+                before = self.settings_pair()
+                build(self.root)
+                try:
+                    r = self.claude_settings()
+                    self.assert_refused(r, before, label, (name,))
+                    self.assertNotIn(os.path.join(self.root, name), r.stdout + r.stderr,
+                                     "%s: the message holds the absolute path" % label)
+                finally:
+                    self.remove_root_entries()
+
+    def test_sb37_init_copies_the_git_guard(self):
+        guard = os.path.join(LIBRARY, "tools", "git_guard.py")
+        self.assertTrue(os.path.isfile(guard), "tools/git_guard.py not found (spec 0.18 section 5.4.1 part 2)")
+        self.init_ok()
+        dst = os.path.join(self.out, "git_guard.py")
+        with self.subTest("copied, 0644, same bytes, in the manifest"):
+            self.assertTrue(os.path.isfile(dst), "<out>/git_guard.py missing")
+            self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o644)
+            self.assertEqual(self.read_bytes(dst), self.read_bytes(guard))
+            self.assertEqual(self.manifest()["files"].get("git_guard.py"), sha256_file(dst))
+        with self.subTest("init --check exits 1 after the source changes"):
+            tools = os.path.join(self.world, "lib-copy", "tools")
+            remove_tree(os.path.dirname(tools))
+            os.makedirs(tools)
+            for n in ("agent_env.py", "sandbox_policy.json"):
+                shutil.copy2(os.path.join(LIBRARY, "tools", n), os.path.join(tools, n))
+            write(os.path.join(tools, "git_guard.py"), self.read_bytes(guard).decode("utf-8") + "\n# changed\n")
+            before = snapshot(self.out)
+            r = self.run_tool("init", "--config", self.config, "--out", self.out, "--check",
+                              tool=os.path.join(tools, "agent_env.py"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(snapshot(self.out), before)
+
+    def listing_tool(self, fakes):
+        """agent_env.py run through a wrapper that fakes os.listdir for the folders in `fakes`
+        (spec 0.18 criterion 38: the result must not depend on the volume's case rule)."""
+        return listing_wrapper(os.path.join(self.world, "listing-wrapper-%d.py" % len(os.listdir(self.world))),
+                               TOOL, fakes)
+
+    def test_sb38_root_entry_test_and_placeholders(self):
+        root_git, root_head = os.path.join(self.root, ".git"), os.path.join(self.root, "HEAD")
+
+        def run(fakes=None):
+            if fakes:
+                return self.run_tool("claude-settings", "--config", self.config, "--target", self.root,
+                                     tool=self.listing_tool(fakes))
+            return self.claude_settings()
+
+        for label, build in ((".GIT, an empty folder", lambda: os.mkdir(os.path.join(self.root, ".GIT"))),
+                             ("head, an empty file", lambda: write(os.path.join(self.root, "head"), ""))):
+            with self.subTest("refused: " + label):
+                self.remove_root_entries()
+                before = self.settings_pair()
+                build()
+                try:
+                    self.assert_refused(run(), before, label)
+                finally:
+                    self.remove_root_entries()
+        for name in (".GIT", "head"):
+            with self.subTest("refused: only the faked listing holds " + name):
+                self.remove_root_entries()
+                before = self.settings_pair()
+                self.assert_refused(run({self.root: {"add": [name]}}), before, "listing " + name)
+
+        with self.subTest("accepted: the placeholder pair (an empty .git folder and an empty HEAD file)"):
+            self.remove_root_entries()
+            os.mkdir(root_git)
+            write(root_head, "")
+            try:
+                self.fresh_settings()
+                r = run()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual((os.listdir(root_git), os.path.getsize(root_head)), ([], 0))
+                self.assertFalse(os.path.islink(root_git) or os.path.islink(root_head))
+            finally:
+                self.remove_root_entries()
+
+        for label, build, fakes in placeholder_variants(self.world):
+            with self.subTest("refused: " + label):
+                self.remove_root_entries()
+                before = self.settings_pair()
+                build(self.root)
+                try:
+                    self.assert_refused(run({self.root: fakes} if fakes else None), before, label)
+                finally:
+                    self.remove_root_entries()
+
 
 if __name__ == "__main__":
     unittest.main()
