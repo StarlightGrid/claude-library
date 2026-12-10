@@ -13,7 +13,8 @@ What it does to each profile:
     operator/starlight.config.json ("modelTiers"), or the defaults below;
   - leaves out every agent the CEO switched off ("agents": {"<tag>": {"enabled": false}}), because a
     manual off always wins (Charter 3.2.7 a);
-  - keeps only the front matter keys Claude Code uses, and marks the file as generated.
+  - keeps only the front matter keys Claude Code uses, and marks the file as generated;
+  - adds one line pointing every agent to PLAYBOOK.md, so no profile can leave it out.
 Standard library only. Python 3.9 or newer.
 """
 import argparse
@@ -26,6 +27,7 @@ LIBRARY = os.path.dirname(HERE)
 WORKSPACE = os.path.dirname(LIBRARY)
 DEFAULT_TIERS = {"Fast": "haiku", "Balanced": "sonnet", "Reasoning": "opus"}
 KEEP = ("name", "description", "tools", "model")
+PLAYBOOK_LINE = "**Before any work, read `claude-library/PLAYBOOK.md`:** how work is done here, step by step (branches, tests first, committing, pushing, deleting safely, and what to do when stuck)."
 MARK = "<!-- Generated from claude-library/agents/%s by tools/sync_agents.py. Do not edit: change the source and sync again. -->"
 
 
@@ -79,7 +81,7 @@ def build(cfg):
             continue
         meta["model"] = tiers[tier]
         head = "\n".join("%s: %s" % (k, meta[k]) for k in KEEP if meta.get(k))
-        out[fn] = "---\n%s\n---\n%s\n%s" % (head, MARK % fn, body)
+        out[fn] = "---\n%s\n---\n%s\n\n%s\n%s" % (head, MARK % fn, PLAYBOOK_LINE, body)
     return out, skipped, problems
 
 

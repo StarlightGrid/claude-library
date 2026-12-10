@@ -1,0 +1,94 @@
+# Playbook: how work is done here
+
+> Read this before you start any card. The Charter (`governance/STARLIGHT_MASTER_SPEC.md`) says **what the rules are**. Your profile says **what your role does**. This playbook says **how, step by step**, so nobody has to work the routine out again. If a step here is wrong or missing, say so in your handoff note, and fix it through a card. Never work around it quietly.
+
+## 1. Before you start
+
+1. **Read the card.** Its acceptance criteria ("Done when") are the definition of done. If it has none that a test could check, stop and route it to `[product-manager]`.
+2. **Read the plan.** For a card that went through `[architect]`, that is the card's `SPEC.md`. Build what it says. If it is wrong, say so in your handoff note instead of building something else.
+3. **Read your profile** and the handoff notes of the stages before you. Do only your stage's work.
+4. **Know where things are.** The workspace root holds one folder per repository plus `operator/` (per-operator state, never committed). Your settings come from `operator/starlight.config.json`. Never hard-code a path, name, or address that is in that file (Charter 2.13.1).
+5. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). The only exception is the signing-key path in section 5, which you pass to git and never open.
+
+## 2. How a card moves
+
+1. `[chief-of-staff]` routes the card: it answers the yes/no signals in `claude-library/ROUTING.md` and posts the snapshot (`python3 claude-library/tools/routing.py route <signals> --snapshot`).
+2. The chosen agents run **one at a time, in relay order** (Charter 3.2.1). A stage with nothing to do is an **N/A** with a one-line reason, never silently skipped.
+3. After every stage that commits code, tests, scripts, or contract files, `[code-reviewer]` reviews **that stage's diff only**. `Request Changes` sends it back to the same stage. The card moves on only after `Approve`.
+4. Nothing is pushed until the operator approves. Pushing to a public repository always passes `[security]` first.
+
+## 3. Your stage
+
+1. **Tests come first.** `[test-engineer]` writes tests that fail for the right reason (RED). Implementers make them pass (GREEN) without editing the tests. If a test is wrong, send it back to `[test-engineer]` in your handoff note; never weaken a test to make it pass.
+2. **Stay small.** Change only what your stage needs. No drive-by refactors, no new dependencies unless the plan names them (`approved-packages.json` decides what is allowed).
+3. **Run the checks** before you finish: the repository's tests, and any `--check` its tools offer (for example `tools/generate_checklist.py --check` in `setup-wizard`).
+4. **Write a handoff note** at the end, in this shape, and nothing longer:
+
+```
+Stage: [<role>]  Card: <id>  Result: done | N/A | blocked
+Changed: <files, one line each, with why>
+Checks: <what you ran, and the result>
+Open: <questions, risks, anything the next stage must know; "none" if none>
+Next: [<role>]
+```
+
+## 4. Working in a repository
+
+1. **One branch per card:** `card/<id>-<short-name>`, for example `card/0.4-board-schema`. Every stage of the card commits on it. Never commit to `main` directly; `main` changes only by merging a finished, approved card.
+2. Until each agent gets its own git worktree (`ROADMAP_AGENT_ISOLATION.md`, I.3), stages run one at a time in the repository's own checkout, so two agents never edit at once.
+3. Check `git status` before you start and before you finish. Leave the checkout clean: everything committed, nothing stray.
+
+## 5. Committing
+
+Every commit, every time:
+
+1. **Scan the repository:** `python3 claude-library/tools/privacy_scan.py <repo> --history`. Do not commit if it fails.
+2. **Write the message** from `claude-library/.gitmessage`: `<type>(<scope>): <summary>`, lowercase imperative, at most 72 characters, a body that says why, and the trailers `Card: <id>` and `Agent: [<role>]`. Never add AI attribution (`Co-Authored-By` for an AI, `Claude-Session`, "Generated with"), emojis, or personal names and addresses (Charter 2.11.7).
+3. **Scan the message:** write it to a file in `operator/` and run `privacy_scan.py --message <file>`. Delete the file after committing. Run every command in this section from the workspace root.
+4. **Commit as the agent, signed.** Until the agents' git environment exists (roadmap 0.13), pass the identity and the signing key on the command line, read from `starlight.config.json`. Never change any git configuration:
+
+```sh
+CFG=operator/starlight.config.json
+NAME=$(python3 -c "import json;print(json.load(open('$CFG'))['git']['authorName'])")
+EMAIL=$(python3 -c "import json;print(json.load(open('$CFG'))['git']['authorEmail'])")
+KEY=$(python3 -c "import json;print(json.load(open('$CFG'))['paths']['secrets'])")/agent/id_signing
+git -C <repo> -c user.name="$NAME" -c user.email="$EMAIL" \
+    -c gpg.format=ssh -c user.signingkey="$KEY" -c commit.gpgsign=true \
+    commit -F "$PWD/operator/<message-file>"   # absolute: git -C resolves paths inside <repo>
+```
+
+**If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, keeping your `Agent:` trailer, and records the commit on the card.
+
+## 6. Pushing (only with the operator's approval)
+
+Push with the agent's own SSH key, never the operator's login:
+
+```sh
+A=$(python3 -c "import json;print(json.load(open('operator/starlight.config.json'))['paths']['secrets'])")/agent
+GIT_SSH_COMMAND="ssh -i $A/id_auth -o IdentitiesOnly=yes -o UserKnownHostsFile=$A/known_hosts -o StrictHostKeyChecking=yes" \
+    git -C <repo> push origin <branch>
+```
+
+Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
+
+## 7. Deleting and overwriting
+
+1. **Look before you change.** Read a file before you overwrite it, and list a folder before you delete from it.
+2. Delete or move tracked files with `git rm` or `git mv`, so git can bring them back.
+3. Delete only what you created in this card. Never `rm -rf` anything outside a scratch folder you made yourself.
+4. Before overwriting or deleting an untracked file you did not create, stop and ask in your handoff note. There is no undo for it yet (`ROADMAP_AGENT_ISOLATION.md`, I.5).
+5. Never touch `operator/`, the secrets folder, or the `home` folder, except to read `starlight.config.json` and to write message files in `operator/`.
+
+## 8. Privacy
+
+Everything you commit is public forever. No real names, email addresses, personal paths (`/Users/<name>`), hostnames, or account IDs. Use the placeholders the Charter uses, such as `<agent-account>`. `governance/PUBLICATION_POLICY.md` lists what never goes in a repository; the scan in section 5 is the backstop, not the plan.
+
+## 9. When you are stuck
+
+1. **Stop after two failed attempts** at the same thing. Do not try a third variation, and do not work around a check.
+2. Write what you tried and what happened in your handoff note, with `Result: blocked`.
+3. Route the question: design to `[architect]`, product to `[product-manager]`, a missing role to `[recruiter]`, and anything only the operator can decide to the operator. Ask the operator one question at a time, **each with a recommended answer**.
+
+## 10. Keeping this true
+
+This playbook describes how work is actually done. When the routine changes, for example when roadmap 0.13 gives agents their own git environment, the card that changes it also updates this file. `[technical-writer]` checks it against the Charter before each release.
