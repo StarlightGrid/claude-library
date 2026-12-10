@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -46,6 +47,12 @@ TIMEOUT = 60
 NAME = "Starlight Test Agent"
 EMAIL = "0+starlight-test-agent@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
+
+# Roles in the temporary workspace root. The placeholder exists only there, so
+# a tool that looks roles up next to itself instead of under paths.root
+# (spec section 9, pinned detail d) rejects it.
+TEMP_ROLES = ("architect", "security", "starlight-placeholder-role")
+PLACEHOLDER_ROLE = "[starlight-placeholder-role]"
 
 # Spec section 5: removed from the caller's environment.
 REMOVED = [
@@ -172,7 +179,7 @@ class AgentEnvTest(unittest.TestCase):
         self.assertNotEqual(probe.stdout.strip(), "true", "temporary folder is inside a git work tree")
 
         # Workspace root: the roles the tool validates and the commit template.
-        for role in ("architect", "security"):
+        for role in TEMP_ROLES:
             write(os.path.join(self.root, "claude-library", "agents", role + ".md"), "# %s\n" % role)
         write(os.path.join(self.root, "claude-library", ".gitmessage"), "# <type>(<scope>): <summary>\n")
         os.makedirs(self.operator)
@@ -300,10 +307,24 @@ class AgentEnvTest(unittest.TestCase):
     # ----- running things ----------------------------------------------------
 
     def run_tool(self, *args, env=None):
+        """Run the tool in its own process group. On timeout, kill the whole
+        group (the tool and every git, sh or hook process under it) and reap
+        it before failing, so a hook loop cannot outlive the test."""
         require_tool()
-        return subprocess.run([sys.executable, TOOL] + list(args), cwd=self.world,
-                              env=env or self.parent_env(), capture_output=True, text=True,
-                              timeout=TIMEOUT)
+        proc = subprocess.Popen([sys.executable, TOOL] + list(args), cwd=self.world,
+                                env=env or self.parent_env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            self.fail("agent_env.py %s did not finish within %d seconds; its process group was killed"
+                      % (" ".join(args[:1]), TIMEOUT))
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
     def init(self, *extra, out=None):
         return self.run_tool("init", "--config", self.config, "--out", out or self.out, *extra)
@@ -607,10 +628,19 @@ class TestAgentEnv(AgentEnvTest):
             self.write_config(name="Renamed Test Agent")
             refused("config changed")
 
-        for agent in ("[nobody]", "architect", "[]"):
+        real_only = sorted(n[:-3] for n in os.listdir(os.path.join(LIBRARY, "agents"))
+                           if n.endswith(".md") and n[:-3] not in TEMP_ROLES)
+        self.assertTrue(real_only, "no role found that exists only in the real claude-library/agents/")
+        for agent in ("[nobody]", "architect", "[]", "[%s]" % real_only[0]):
             with self.subTest("bad role", agent=agent):
                 fresh()
                 refused("role " + agent, stale=False, agent=agent)
+
+        with self.subTest("role found under paths.root, not next to the tool"):
+            fresh()
+            r = self.exec_("true", agent=PLACEHOLDER_ROLE)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.exec_env(agent=PLACEHOLDER_ROLE).get("STARLIGHT_AGENT"), PLACEHOLDER_ROLE)
 
         for card in ("t.1", "0.13ab", "card-13", "13", "0.13 ", "", "None"):
             with self.subTest("bad card id", card=card):
@@ -845,10 +875,7 @@ class TestAgentEnv(AgentEnvTest):
         with self.subTest("local core.hooksPath pointing at <out>/hooks: no loop"):
             repo = self.make_repo("h3")
             self.git("-C", repo, "config", "--local", "core.hooksPath", os.path.join(self.out, "hooks"))
-            try:
-                r = self.commit(repo)
-            except subprocess.TimeoutExpired:
-                self.fail("commit did not finish within %d seconds (hook loop)" % TIMEOUT)
+            r = self.commit(repo)   # run_tool kills the process group and fails on a hook loop
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self.message_lines(repo)[-2:], ["Card: 0.13", "Agent: [architect]"])
 
