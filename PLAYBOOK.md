@@ -1,15 +1,16 @@
 # Playbook: how work is done here
 
-> Read this before you start any card. The Charter (`governance/STARLIGHT_MASTER_SPEC.md`) says **what the rules are**. Your profile says **what your role does**. This playbook says **how, step by step**, so nobody has to work the routine out again. If a step here is wrong or missing, say so in your handoff note, and fix it through a card. Never work around it quietly.
+> Read this before you start any card. The Charter (`governance/charter/README.md`) says **what the rules are**. Your profile says **what your role does**. This playbook says **how, step by step**, so nobody has to work the routine out again. If a step here is wrong or missing, say so in your handoff note, and fix it through a card. Never work around it quietly.
 
 ## 1. Before you start
 
 1. **Read the card.** Its acceptance criteria ("Done when") are the definition of done. If it has none that a test could check, stop and route it to `[product-manager]`.
 2. **Read the plan.** For a card that went through `[architect]`, that is the card's `SPEC.md`. Build what it says. If it is wrong, say so in your handoff note instead of building something else.
 3. **Read your profile** and the handoff notes of the stages before you. Do only your stage's work.
-4. **Know where things are.** The workspace root holds one folder per repository plus `operator/` (per-operator state, never committed). Your settings come from `operator/starlight.config.json`. Never hard-code a path, name, or address that is in that file (Charter 2.13.1).
-5. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). `agent_env.py` passes the key paths to git and ssh (section 5). You never open them yourself.
-6. **Operator setup** (the operator or the orchestrator only; agents never run these). Git 2.32 or newer is required: `init` and `exec` refuse older git.
+4. **Read the index, then only what you need.** Read `governance/charter/README.md` and `governance/roadmap/README.md`. Then open only the Charter and roadmap files that your card and profile cite. `python3 claude-library/tools/charter_check.py --where <id>` prints the file and line of a clause (for example `--where 2.11.7`) without reading any file.
+5. **Know where things are.** The workspace root holds one folder per repository plus `operator/` (per-operator state, never committed). Your settings come from `operator/starlight.config.json`. Never hard-code a path, name, or address that is in that file (Charter 2.13.1).
+6. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). `agent_env.py` passes the key paths to git and ssh (section 5). You never open them yourself.
+7. **Operator setup** (the operator or the orchestrator only; agents never run these). Git 2.32 or newer is required: `init` and `exec` refuse older git.
    - Run `python3 claude-library/tools/agent_env.py init` once after setup, and again after any change to `starlight.config.json` or after rotating the signing key. `init --check` reports what would change and writes nothing; exit 1 means something would change.
    - Run `python3 claude-library/tools/agent_env.py claude-settings` on the same occasions. It sets Claude Code's commit and PR attribution off and agent teams off in `<paths.root>/.claude/settings.json`, keeps every other setting, and also applies to your own sessions started in that folder. `claude-settings --check` reports without writing.
 
@@ -24,7 +25,7 @@
 
 1. **Tests come first.** `[test-engineer]` writes tests that fail for the right reason (RED). Implementers make them pass (GREEN) without editing the tests. If a test is wrong, send it back to `[test-engineer]` in your handoff note; never weaken a test to make it pass.
 2. **Stay small.** Change only what your stage needs. No drive-by refactors, no new dependencies unless the plan names them (`approved-packages.json` decides what is allowed).
-3. **Run the checks** before you finish: the repository's tests, and any `--check` its tools offer (for example `tools/generate_checklist.py --check` in `setup-wizard`).
+3. **Run the checks** before you finish: the repository's tests, and any `--check` its tools offer (for example `tools/generate_checklist.py --check` in `setup-wizard`). Then run `python3 claude-library/tools/charter_check.py` from the workspace root. It checks every "Charter" clause reference in every repository and uses no tokens.
 4. **Write a handoff note** at the end, in this shape, and nothing longer:
 
 ```
@@ -56,7 +57,7 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 
    The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed (unsigned in local mode). Use the absolute message path (`$PWD/...`), because `git -C` changes folder. `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
 
-   If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator or the orchestrator can run `init` (section 1, item 6).
+   If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator or the orchestrator can run `init` (section 1, item 7).
 
 **If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, with your role as `--agent`, so the `Agent` trailer is yours, and records the commit on the card.
 

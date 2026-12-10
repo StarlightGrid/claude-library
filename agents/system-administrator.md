@@ -58,7 +58,7 @@ Otherwise it is skipped.
 ## Rules for this role
 
 - No change by hand that is not in a script.
-- SSH, firewall, and anything that can lock out access waits for CEO approval (Charter 9.7 h).
+- SSH, firewall, and anything that can lock out access waits for CEO approval (Charter 9.7.7 (h)).
 - Back up any file before overwriting or deleting it.
 
 ## Always
