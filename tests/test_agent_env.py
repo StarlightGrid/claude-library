@@ -1068,6 +1068,12 @@ class TestAgentEnv(AgentEnvTest):
                 r = self.commit(repo, message)
                 self.assertNotEqual(r.returncode, 0, label)
                 self.assertIsNone(self.head(repo), label)
+        with self.subTest("control: a harmless comment line still commits"):
+            repo = self.make_repo("rv1-control")
+            r = self.commit(repo, "test: probe\n\nWhy this change.\n# a harmless comment")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIsNotNone(self.head(repo))
+            self.assertEqual(self.message_lines(repo)[0], "test: probe")
 
     def test_review2_empty_or_comment_only_message_is_rejected(self):
         self.init_ok()
@@ -1088,7 +1094,7 @@ class TestAgentEnv(AgentEnvTest):
         """Parent env with a git on PATH that reports `version` and otherwise runs the real git."""
         real = shutil.which("git")
         self.assertTrue(real, "git not found")
-        fakebin = os.path.join(self.world, "fakebin-" + version)
+        fakebin = os.path.join(self.world, "fakebin-" + re.sub(r"[^0-9A-Za-z.-]", "_", version))
         write(os.path.join(fakebin, "git"),
               '#!/bin/sh\ncase "$1" in --version|version) echo "git version %s"; exit 0;; esac\n'
               'exec %s "$@"\n' % (version, shlex.quote(real)), 0o755)
@@ -1097,9 +1103,17 @@ class TestAgentEnv(AgentEnvTest):
         return env
 
     def test_review3_git_older_than_2_32_is_refused(self):
-        with self.subTest("control: git 2.32.0 is accepted"):
-            r = self.run_tool("init", "--config", self.config, "--out", self.out, env=self.fake_git_env("2.32.0"))
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for version in ("2.32.0", "2.39.5 (Apple Git-154)"):
+            with self.subTest("control: accepted", version=version):
+                r = self.run_tool("init", "--config", self.config, "--out", self.out,
+                                  env=self.fake_git_env(version))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with self.subTest("2.4.0 is refused (numeric, not text, comparison)"):
+            other = os.path.join(self.operator, "agent-env-2-4")
+            r = self.run_tool("init", "--config", self.config, "--out", other, env=self.fake_git_env("2.4.0"))
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("2.32", r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(other))
         old = self.fake_git_env("2.30.2")
         with self.subTest("init exits 2 naming 2.32"):
             other = os.path.join(self.operator, "agent-env-old")
@@ -1114,6 +1128,7 @@ class TestAgentEnv(AgentEnvTest):
             self.assertIn("2.32", r.stdout + r.stderr)
             self.assertFalse(os.path.exists(marker))
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
     def test_review4_unreadable_settings_exits_2_without_traceback(self):
         content = json.dumps({"model": "example-model"})
         self.reset_settings(content, mode=0)
