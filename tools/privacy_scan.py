@@ -11,7 +11,9 @@ It scans every file git would commit (tracked and untracked, minus anything igno
 personal paths, private IPs, token and private-key patterns, and your private values:
 the scan denylist in the secrets file, your global git name and email, your macOS username and home folder,
 and this Mac's name. Commit messages are checked separately for format and AI attribution lines. Private values are read at run time and are never printed or stored. gitleaks runs too,
-when it is installed. Exit code 0 means clean; anything else means do not commit.
+when it is installed. Exit code 0 means clean; anything else means do not commit: 1 a finding; 2 a usage
+error, or the file list or a listed file cannot be read (never a silent CLEAN); 3 a private source is
+unreadable and there is no digest. --help prints this text.
 
 Inside the agent sandbox the secrets file and the global git configuration cannot be read. For each
 private source it cannot read, the scan uses <paths.operator>/privacy-digest.json instead: salted
@@ -104,17 +106,34 @@ def global_git_files():
 
 def git_identity():
     """The global git name and email. git config exits 1 both for "not set" and for "cannot read", so
-    each global file is opened first: one that exists but cannot be read is Unreadable."""
+    each global file is opened first: one that exists but cannot be read is Unreadable. So is a global
+    configuration that is neutralised (GIT_CONFIG_GLOBAL=/dev/null or a missing file, or no global file
+    at all), git that cannot start, and any git exit other than 0 or 1: the identity would read as empty
+    and the scan would check nothing, so the digest is used instead (spec 0.18 section 7)."""
+    found = False
     for path in global_git_files():
+        if os.path.realpath(path) == os.devnull:
+            continue
         try:
             with open(path, "rb"):
-                pass
+                found = True
         except FileNotFoundError:
             continue
         except OSError:
             raise Unreadable("the global git configuration")
-    g = lambda k: run(["git", "config", "--global", k]).stdout.strip()
-    return [x for x in (g("user.name"), g("user.email")) if x]
+    if not found:
+        raise Unreadable("the global git configuration (none can be found)")
+    values = []
+    for key in ("user.name", "user.email"):
+        try:
+            r = run(["git", "config", "--global", key])
+        except OSError:
+            raise Unreadable("the global git configuration (git did not start)")
+        if r.returncode not in (0, 1):
+            raise Unreadable("the global git configuration (git exit %d)" % r.returncode)
+        if r.stdout.strip():
+            values.append(r.stdout.strip())
+    return values
 
 
 SOURCES = (
@@ -260,8 +279,53 @@ def option(args, name):
     return value
 
 
+class ScanError(Exception):
+    """The file list or a listed file cannot be read: exit 2, never CLEAN."""
+
+
+def list_files(repo):
+    """The files git would commit, listed without the personal git configuration (spec 0.18 section 7):
+    losing a global excludes file only adds files to the scan. Fails closed: ScanError."""
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    name = os.path.basename(repo)
+    try:
+        r = subprocess.run(["git", "ls-files", "-c", "-o", "--exclude-standard", "-z"], cwd=repo, env=env,
+                           capture_output=True)
+    except OSError:
+        raise ScanError("cannot list the files of %s (git did not start)" % name)
+    if r.returncode != 0:
+        raise ScanError("cannot list the files of %s (git exit %d)" % (name, r.returncode))
+    return [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
+def read_files(repo, files):
+    """{relative path: text} of every listed regular file under the size limit. Binary files (invalid
+    UTF-8) are skipped; any other read error, or no file readable at all, is a ScanError."""
+    text, eligible = {}, 0
+    for f in files:
+        p = os.path.join(repo, f)
+        if not os.path.isfile(p):
+            continue
+        try:
+            if os.path.getsize(p) >= 5_000_000:
+                continue
+            eligible += 1
+            with open(p, encoding="utf-8") as fh:
+                text[f] = fh.read()
+        except UnicodeDecodeError:
+            continue
+        except OSError:
+            raise ScanError("cannot read %s" % f)
+    if eligible and not text:
+        raise ScanError("scanned 0 of %d files" % eligible)
+    return text
+
+
 def main():
     args = sys.argv[1:]
+    if args[:1] in (["--help"], ["-h"]):
+        print(__doc__)
+        return 0
     if args[:1] == ["--message"]:
         bad = check_message(args[1])
         for b in bad:
@@ -276,7 +340,7 @@ def main():
         return 2
     if "--write-digest" in args:
         return write_digest(cfg)
-    if not args:
+    if not args or args[0].startswith("-"):
         print(__doc__)
         return 2
     repo = os.path.abspath(args[0])
@@ -287,15 +351,11 @@ def main():
         if digest is None:
             print("cannot read %s, and there is no privacy digest; %s" % (", ".join(unreadable), DIGEST_HINT))
             return 3
-    files = [f for f in run(["git", "ls-files", "-c", "-o", "--exclude-standard"], repo).stdout.split("\n") if f]
-    text = {}
-    for f in files:
-        p = os.path.join(repo, f)
-        if os.path.isfile(p) and os.path.getsize(p) < 5_000_000:
-            try:
-                text[f] = open(p, encoding="utf-8").read()
-            except (UnicodeDecodeError, OSError):
-                pass
+    try:
+        text = read_files(repo, list_files(repo))
+    except ScanError as e:
+        print("%s; do not commit" % e)
+        return 2
     failed = 0
     print("Scanning %d files in %s" % (len(text), os.path.basename(repo)))
     for name, rx in PATTERNS.items():
