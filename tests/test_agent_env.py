@@ -59,8 +59,14 @@ REMOVED = [
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
     "EMAIL", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
     "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK",
-    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+    "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
 ]
+
+# GH_TOKEN is replaced, not removed: a fixed non-credential value, so gh never
+# falls back to the operator's token in the macOS keychain ([security], card 0.13).
+# No test runs gh: it could reach the real keychain or the network.
+GH_SENTINEL = "agent-env-no-token"
+
 
 # githooks(5) client hooks the tool must chain at the least (spec section 4).
 CORE_HOOKS = [
@@ -128,6 +134,9 @@ def hash_tree(top):
 
 def remove_tree(path):
     if not os.path.lexists(path):
+        return
+    if os.path.islink(path):
+        os.remove(path)
         return
     os.chmod(path, 0o700)
     for dirpath, dirnames, filenames in os.walk(path):
@@ -687,6 +696,7 @@ class TestAgentEnv(AgentEnvTest):
                     "GH_CONFIG_DIR": os.path.join(self.out, "gh"),
                     "GH_PROMPT_DISABLED": "1",
                     "GH_NO_UPDATE_NOTIFIER": "1",
+                    "GH_TOKEN": GH_SENTINEL,
                     TEAMS: "0",
                     "STARLIGHT_AGENT": "[architect]",
                     "STARLIGHT_CARD": "0.13",
@@ -903,16 +913,19 @@ class TestAgentEnv(AgentEnvTest):
             self.assertNotIn("fake_operator_key", r.stdout)
             self.assertNotIn("fakeoperator", r.stdout)
 
-        with self.subTest("gh: empty config folder, logged out"):
+        with self.subTest("gh: empty config folder, sentinel token, no other token"):
+            # Checked on the child environment only; gh itself is never run
+            # (it could read the operator's keychain or reach the network).
             gh_dir = os.path.join(self.out, "gh")
             self.assertEqual(env.get("GH_CONFIG_DIR"), gh_dir)
             self.assertEqual(os.listdir(gh_dir), [])
-            for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"):
+            token = env.get("GH_TOKEN")
+            self.assertTrue(token, "GH_TOKEN is not set, so gh falls back to the keychain")
+            self.assertFalse(token.startswith(("gho_", "ghp_", "ghu_", "ghs_", "ghr_", "github_pat_")),
+                             "GH_TOKEN looks like a real credential")
+            self.assertEqual(token, GH_SENTINEL)
+            for k in ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"):
                 self.assertNotIn(k, env)
-            if shutil.which("gh", path=env.get("PATH")):
-                r = self.exec_("gh", "auth", "status")
-                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(os.listdir(gh_dir), [])
 
     # 16 --------------------------------------------------------------------
     def settings_path(self, target=None):
@@ -1181,6 +1194,62 @@ class TestAgentEnv(AgentEnvTest):
         with self.subTest("not found: 127"):
             self.assertEqual(self.exec_(os.path.join(self.world, "no-such-command")).returncode, 127)
             self.assertEqual(self.exec_("starlight-no-such-command").returncode, 127)
+
+
+    # Security findings (card 0.13) ------------------------------------------
+    def test_security1_generated_file_mode_change_makes_exec_refuse(self):
+        marker = os.path.join(self.world, "ran-after-chmod")
+        for label, rel, change in (("hook made world-writable", "hooks/commit-msg", stat.S_IWOTH),
+                                   ("_chain made world-writable", "hooks/_chain", stat.S_IWOTH),
+                                   ("gitconfig made world-writable", "gitconfig", stat.S_IWOTH | stat.S_IWGRP)):
+            with self.subTest(label):
+                remove_tree(self.out)
+                self.init_ok()
+                path = os.path.realpath(os.path.join(self.out, rel))
+                os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) | change)
+                r = self.exec_("touch", marker)
+                self.assertEqual(r.returncode, 125, label + ": " + r.stdout + r.stderr)
+                self.assertFalse(os.path.exists(marker), label)
+
+    def test_security2_init_refuses_symlinked_hooks_folder(self):
+        elsewhere = os.path.join(self.world, "elsewhere-hooks")
+        with self.subTest("hooks/ is a symlink before the first init"):
+            os.makedirs(elsewhere)
+            os.makedirs(self.out)
+            os.symlink(elsewhere, os.path.join(self.out, "hooks"))
+            before = (snapshot(self.out), snapshot(elsewhere))
+            r = self.init()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertEqual((snapshot(self.out), snapshot(elsewhere)), before)
+        with self.subTest("hooks/ replaced by a symlink after init"):
+            remove_tree(self.out)
+            remove_tree(elsewhere)
+            self.init_ok()
+            os.rename(os.path.join(self.out, "hooks"), elsewhere)
+            os.symlink(elsewhere, os.path.join(self.out, "hooks"))
+            before = (snapshot(self.out), snapshot(elsewhere))
+            r = self.init()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertEqual((snapshot(self.out), snapshot(elsewhere)), before)
+
+    def test_security3_claude_settings_refuses_symlinked_claude_folder(self):
+        elsewhere = os.path.join(self.world, "elsewhere-claude")
+        for label, content in (("with settings.json", json.dumps({"model": "example-model"})),
+                               ("without settings.json", None)):
+            with self.subTest(label):
+                self.reset_settings()
+                remove_tree(elsewhere)
+                os.makedirs(elsewhere)
+                if content is not None:
+                    write(os.path.join(elsewhere, "settings.json"), content)
+                link = os.path.join(self.root, ".claude")
+                os.symlink(elsewhere, link)
+                before = (snapshot(elsewhere), os.readlink(link))
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertTrue(os.path.islink(link))
+                self.assertEqual((snapshot(elsewhere), os.readlink(link)), before)
+                os.remove(link)
 
 
 if __name__ == "__main__":
