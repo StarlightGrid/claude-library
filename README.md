@@ -58,7 +58,7 @@ Tiers map to models through configuration (`ModelTiers`, Charter 3.1.1), so prof
 | Balanced | `claude-sonnet-5-5` | Implementation, tests, review, security, QA |
 | Reasoning | `claude-opus-5-5` | `[architect]` only, plus a Balanced stage's second failed attempt |
 
-Phase 0 verifies which models the plan actually allows, so these defaults are unconfirmed until then.
+If your plan lacks one of these models, override that tier with `modelTiers` in `operator/starlight.config.json`.
 
 | Tag | Role | Reports to | Tier | Default model | How it runs | Active from | What it does |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
