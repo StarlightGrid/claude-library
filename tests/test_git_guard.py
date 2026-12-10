@@ -19,13 +19,17 @@ Pinned by these tests (spec 0.18 section 5.4.1 leaves them open):
 - Each failing part of `check` is one output line that names the repository
   folder name and the part (`config`, `hook`, `.git`, `commondir`,
   `modules`), or `workshop root` for a root entry. Matching ignores case.
-- Criterion 38's faked listings run the guard copy through a wrapper script
-  that replaces os.listdir for one folder (the spec names os.listdir), then
-  runs the copy with runpy, so the copy still finds the root from its own
-  location.
+- Every run starts the guard copy through a wrapper script that runs the copy
+  with runpy, so the copy still finds the root from its own location.
+  Criterion 38's faked listings use the same wrapper to replace os.listdir
+  for one folder (the spec names os.listdir).
 
-The guard never starts a process: a fake `git` that writes a marker file
-stands first on PATH in every run, and every test checks the marker is absent.
+The guard never starts a process. The wrapper replaces every way Python
+starts one (subprocess.Popen and _posixsubprocess.fork_exec, os.system,
+os.popen, os.exec*, os.spawn*, os.posix_spawn*, os.fork and os.forkpty):
+each writes a marker file naming the call and raises OSError, so any program
+counts, by name or absolute path, git or not. A fake `git` that writes a
+marker also stands first on PATH. Every test checks both markers are absent.
 """
 
 import json
@@ -44,9 +48,33 @@ TIMEOUT = 60
 # In every fixture config and hook. It must never appear in the guard's output.
 CONTENT = "GUARD-FIXTURE-CONTENT-never-printed"
 
-_LISTING_WRAPPER = '''import os, runpy, sys
+_WRAPPER = '''import os, runpy, sys
+import subprocess
 _real_listdir = os.listdir
 _FAKES = %(fakes)r
+_MARKER = %(marker)r
+_real_open = open
+
+
+def _trap(name):
+    def refuse(*args, **kwargs):
+        with _real_open(_MARKER, "a", encoding="utf-8") as f:
+            f.write(name + "\\n")
+        raise OSError("the guard tried to start a process with " + name)
+    return refuse
+
+
+subprocess.Popen = _trap("subprocess.Popen")
+try:
+    import _posixsubprocess
+    _posixsubprocess.fork_exec = _trap("_posixsubprocess.fork_exec")
+except ImportError:
+    pass
+for _name in ("system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp",
+              "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+              "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"):
+    if hasattr(os, _name):
+        setattr(os, _name, _trap("os." + _name))
 
 
 def _listdir(path="."):
@@ -112,9 +140,10 @@ class GitGuardTest(unittest.TestCase):
                       "secrets": os.path.join(self.world, "secrets"),
                       "secretsFile": os.path.join(self.world, "secrets", "test.secrets.env")},
         }, indent=2) + "\n")
-        # The guard never starts a process: this git only leaves a marker.
+        # The guard never starts a process: this git only leaves a marker, and the wrapper traps the rest.
         self.fakebin = os.path.join(self.world, "fakebin")
         self.git_marker = os.path.join(self.world, "fake-git-ran")
+        self.process_marker = os.path.join(self.world, "process-started")
         write(os.path.join(self.fakebin, "git"), "#!/bin/sh\ntouch '%s'\nexit 1\n" % self.git_marker, 0o755)
         # The workshop also holds folders that are not repositories.
         os.makedirs(os.path.join(self.root, ".cache"))
@@ -125,6 +154,8 @@ class GitGuardTest(unittest.TestCase):
 
     def tearDown(self):
         self.assertFalse(os.path.exists(self.git_marker), "the guard started git")
+        started = read_bytes(self.process_marker).decode() if os.path.exists(self.process_marker) else ""
+        self.assertEqual(started, "", "the guard started a process: %s" % started.split())
 
     # ----- the world --------------------------------------------------------
 
@@ -152,13 +183,12 @@ class GitGuardTest(unittest.TestCase):
         return env
 
     def run_guard(self, *args, fakes=None):
-        """The guard copy, started as the operator starts it: python3 -I <copy> ... With `fakes`, through a
-        wrapper that fakes os.listdir for the given folders (criterion 38)."""
-        script = self.guard
-        if fakes:
-            self.wrappers += 1
-            script = os.path.join(self.world, "listing-wrapper-%d.py" % self.wrappers)
-            write(script, _LISTING_WRAPPER % {"fakes": fakes, "tool": self.guard})
+        """The guard copy, started as the operator starts it (python3 -I ...), through the wrapper that traps
+        every process start; with `fakes`, the wrapper also fakes os.listdir for the given folders
+        (criterion 38)."""
+        self.wrappers += 1
+        script = os.path.join(self.world, "guard-wrapper-%d.py" % self.wrappers)
+        write(script, _WRAPPER % {"fakes": fakes or {}, "tool": self.guard, "marker": self.process_marker})
         r = subprocess.run([sys.executable, "-I", script] + list(args), cwd=self.world, env=self.env(),
                            capture_output=True, text=True, timeout=TIMEOUT)
         self.assertNotIn(CONTENT, r.stdout + r.stderr, "the guard printed file content")

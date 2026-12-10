@@ -272,7 +272,10 @@ class PrivacyDigestTest(unittest.TestCase):
         os.makedirs(empty)
         r = self.scan_with(repo, empty)
         self.assert_not_clean(r, 2, "git did not start", "no git on PATH")
+        # the whole section 7 message: the file list failed, and why
+        self.assertIn("cannot list the files", r.stdout + r.stderr, "no git on PATH")
 
+    @unittest.skipIf(ROOT, "mode 000 does not stop root")
     def test_ac34c_unreadable_listed_file_exits_2(self):
         repo = self.raw_repo("repo", {"notes.txt": b"nothing private here\n", "locked.txt": b"locked\n"})
         locked = os.path.join(repo, "locked.txt")

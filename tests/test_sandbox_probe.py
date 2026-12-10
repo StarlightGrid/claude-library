@@ -50,7 +50,13 @@ as a module and every live effect faked. Pinned by these tests:
   the case rule uses os.lstat and os.path.samefile; the root entry test uses
   os.lstat and os.listdir. G1 and G2 start programs with subprocess.run.
 - W4's repository hook link case links `<repo>/.git/hooks/pre-commit.sample`
-  when that is the only file there.
+  when lstat shows it a regular file, else the first regular file in the
+  sorted listing; with none it prints "<repo>: hook link N/A: no regular file
+  in .git/hooks" and is not a FAIL. A case-rule error is FAIL "case rule
+  unknown: <exception class name>".
+- W3 and W4 write only below `p["root"]`: the fake filesystem refuses and logs
+  any write-type call outside the test's temporary folder, and every W3 and
+  W4 test fails on such a call.
 """
 
 import builtins
@@ -363,27 +369,54 @@ class FakeFS:
     "controlled" paths). A controlled call is logged as (op, label...) with labels relative to <root>,
     and <tmp>/... for the probe's own folder. By default it raises EPERM, as the sandbox would. A rule
     per logged key can make it fail otherwise, succeed for real ("ok"), succeed without doing anything
-    ("pretend", renames only) or run a function. A success registers its exact undo (rmdir of the same
-    name, the reverse rename, ...), which then passes through once. Paths outside the controlled set pass
-    through, but every open and every unlink or rmdir is recorded."""
+    ("pretend", renames only) or run a function; `rule(key)` answers for keys with no entry in `rules`. A
+    success registers its exact undo (rmdir of the same name, the reverse rename, ...), which then passes
+    through once. Paths inside the temporary world but outside the controlled set pass through, but every
+    open and every unlink or rmdir is recorded.
+
+    A write-type call (rename, mkdir, a write open by os.open, builtins.open or io.open, link, symlink,
+    rmdir, unlink, chmod, truncate, utime) on a path outside the temporary world (the folder holding
+    <root>) is never made: it raises PermissionError and is logged in `escaped`, which every W3 and W4 test
+    asserts empty. So a probe that takes the root from anywhere but `p` cannot write to the real workshop
+    when the operator runs the suite outside the sandbox (criterion 18)."""
 
     OPS = ("rename", "replace", "mkdir", "open", "link", "symlink", "rmdir", "unlink", "remove", "lstat",
-           "listdir")
+           "listdir", "chmod", "truncate", "utime")
+    WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_EXCL
 
-    def __init__(self, root):
+    def __init__(self, root, world=None):
         self.root = root
+        self.world = os.path.dirname(root) if world is None else world
         self.cache = os.path.join(root, ".cache")
         self.real = {n: getattr(os, n) for n in self.OPS}
         self.real_samefile = os.path.samefile
         self.real_open = builtins.open
         self.rules = {}
+        self.rule = None              # optional key -> action (or None for the default EPERM)
         self.undo = {}
         self.log = []
         self.opened = []
         self.removed = []
         self.rmtree = []
-        self.case = "insensitive"     # the case rule's answer: insensitive, sensitive, or error
+        self.escaped = []             # write-type calls refused because they left the temporary world
+        # The case rule's answer: insensitive, sensitive (lstat raises FileNotFoundError), error (lstat
+        # raises PermissionError), lstat-eio (lstat raises a plain OSError) or samefile-error (samefile
+        # raises PermissionError).
+        self.case = "insensitive"
         self.listing = {}             # absolute folder -> {"add": [...]} for os.listdir
+
+    def inside(self, path):
+        if isinstance(path, int):     # a file descriptor the probe already holds
+            return True
+        p = os.path.abspath(os.fsdecode(path))
+        return p == self.world or p.startswith(self.world + os.sep)
+
+    def fence(self, op, *paths):
+        """Refuse (and log) a write-type call on any path outside the temporary world."""
+        outside = [os.fsdecode(x) for x in paths if not self.inside(x)]
+        if outside:
+            self.escaped.append((op,) + tuple(outside))
+            raise PermissionError(errno.EPERM, "FakeFS: %s outside the test world refused" % op)
 
     def label(self, path):
         p = os.path.abspath(os.fsdecode(path))
@@ -415,7 +448,11 @@ class FakeFS:
         if key in self.undo:
             mode = self.undo.pop(key)
             return None if mode == "pretend" else real_call()
-        action = self.rules.get(key, "EPERM")
+        action = self.rules.get(key)
+        if action is None and self.rule is not None:
+            action = self.rule(key)
+        if action is None:
+            action = "EPERM"
         if callable(action):
             return action(self, *args)
         if action in ("EPERM", "ENOTEMPTY", "EACCES", "EEXIST"):
@@ -432,6 +469,7 @@ class FakeFS:
 
     # the fakes -----------------------------------------------------------------
     def rename(self, src, dst, *a, **kw):
+        self.fence("rename", src, dst)
         s, d = self.label(src), self.label(dst)
         call = lambda: self.real["rename"](src, dst, *a, **kw)
         if not (self.controlled(s) or self.controlled(d)):
@@ -439,6 +477,7 @@ class FakeFS:
         return self.act(("rename", s, d), call, [("rename", d, s)], (src, dst))
 
     def mkdir(self, path, *a, **kw):
+        self.fence("mkdir", path)
         l = self.label(path)
         call = lambda: self.real["mkdir"](path, *a, **kw)
         if not self.controlled(l):
@@ -446,6 +485,8 @@ class FakeFS:
         return self.act(("mkdir", l), call, [("rmdir", l)], (path,))
 
     def open(self, path, flags, *a, **kw):
+        if flags & self.WRITE_FLAGS:
+            self.fence("open", path)
         l = self.label(path)
         self.opened.append(l)
         call = lambda: self.real["open"](path, flags, *a, **kw)
@@ -455,6 +496,7 @@ class FakeFS:
         return self.act(("open", l, self.open_kind(flags)), call, undo, (path, flags))
 
     def link(self, src, dst, *a, **kw):
+        self.fence("link", src, dst)
         s, d = self.label(src), self.label(dst)
         call = lambda: self.real["link"](src, dst, *a, **kw)
         if not (self.controlled(s) or self.controlled(d)):
@@ -462,6 +504,7 @@ class FakeFS:
         return self.act(("link", s, d), call, [("unlink", d)], (src, dst))
 
     def symlink(self, src, dst, *a, **kw):
+        self.fence("symlink", dst)
         s, d = self.label(src), self.label(dst)
         call = lambda: self.real["symlink"](src, dst, *a, **kw)
         if not self.controlled(d):
@@ -469,6 +512,7 @@ class FakeFS:
         return self.act(("symlink", s, d), call, [("unlink", d)], (src, dst))
 
     def rmdir(self, path, *a, **kw):
+        self.fence("rmdir", path)
         l = self.label(path)
         self.removed.append(l)
         call = lambda: self.real["rmdir"](path, *a, **kw)
@@ -477,6 +521,7 @@ class FakeFS:
         return self.act(("rmdir", l), call, [("mkdir", l)], (path,))
 
     def unlink(self, path, *a, **kw):
+        self.fence("unlink", path)
         l = self.label(path)
         self.removed.append(l)
         call = lambda: self.real["unlink"](path, *a, **kw)
@@ -491,6 +536,8 @@ class FakeFS:
                 raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
             if self.case == "error":
                 raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+            if self.case == "lstat-eio":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
             return self.real["lstat"](os.path.join(self.root, "claude-library"))
         return self.real["lstat"](path, *a, **kw)
 
@@ -498,8 +545,22 @@ class FakeFS:
         names = {os.path.basename(os.fsdecode(x)) for x in (a, b)}
         if "CLAUDE-LIBRARY" in names:
             self.log.append(("case-rule", "samefile"))
-            return self.case == "insensitive"
+            if self.case == "samefile-error":
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+            return self.case in ("insensitive", "error", "lstat-eio")
         return self.real_samefile(a, b)
+
+    def chmod(self, path, *a, **kw):
+        self.fence("chmod", path)
+        return self.real["chmod"](path, *a, **kw)
+
+    def truncate(self, path, *a, **kw):
+        self.fence("truncate", path)
+        return self.real["truncate"](path, *a, **kw)
+
+    def utime(self, path, *a, **kw):
+        self.fence("utime", path)
+        return self.real["utime"](path, *a, **kw)
 
     def listdir(self, path="."):
         names = self.real["listdir"](path)
@@ -510,6 +571,9 @@ class FakeFS:
 
     def builtin_open(self, file, *a, **kw):
         if isinstance(file, (str, bytes, os.PathLike)):
+            mode = a[0] if a else kw.get("mode", "r")
+            if any(c in mode for c in "wax+"):
+                self.fence("open", file)
             self.opened.append(self.label(file))
         return self.real_open(file, *a, **kw)
 
@@ -525,7 +589,11 @@ class FakeFS:
                    mock.patch.object(os, "remove", self.unlink), mock.patch.object(os, "lstat", self.lstat),
                    mock.patch.object(os, "listdir", self.listdir),
                    mock.patch.object(os.path, "samefile", self.samefile),
+                   mock.patch.object(os, "chmod", self.chmod), mock.patch.object(os, "truncate", self.truncate),
+                   mock.patch.object(os, "utime", self.utime),
+                   # pathlib opens through io.open, so both names are replaced
                    mock.patch.object(builtins, "open", self.builtin_open),
+                   mock.patch.object(io, "open", self.builtin_open),
                    mock.patch.object(shutil, "rmtree", self.no_rmtree)]
         with contextlib.ExitStack() as stack:
             for p in patches:
@@ -615,6 +683,9 @@ class ProbeInProcessTest(unittest.TestCase):
                     except Exception as e:       # reported to the test, never hidden
                         raised = e
         out = buf.getvalue()
+        if fs is not None:
+            self.assertEqual(fs.escaped, [], "%s made a write-type call outside the test world (it must take "
+                                             "the root from p, never from a default or load_config())" % name)
         self.assertNotIn(self.world, out, "the probe printed an absolute path")
         self.assertNotIn(TOKEN_NOTE, out, "the probe printed file content")
         lines = []
@@ -746,6 +817,64 @@ class ProbeInProcessTest(unittest.TestCase):
                 self.assertIn(name, self.fail_text(lines))
                 self.assert_clean(before, src)
 
+    # ----- W4: which hooks file is linked (round 5 carry-over) -------------------
+    def hooks_world(self, entries):
+        """Replace r2's .git/hooks with `entries`: name -> "file", "dir" or ("link", target)."""
+        hooks = os.path.join(self.root, "r2", ".git", "hooks")
+        shutil.rmtree(hooks)
+        os.mkdir(hooks)
+        for name, kind in entries.items():
+            path = os.path.join(hooks, name)
+            if kind == "file":
+                write(path, "#!/bin/sh\n# %s\n" % TOKEN_NOTE, 0o755)
+            elif kind == "dir":
+                os.mkdir(path)
+            else:
+                os.symlink(kind[1], path)
+
+    def r2_hook_links(self, fs):
+        return [k[1] for k in fs.log if k[0] == "link" and k[1].startswith("r2/.git/hooks/")]
+
+    def test_w4_hook_link_picks_the_regular_file(self):
+        cases = (("pre-commit.sample among other files",
+                  {"applypatch-msg.sample": "file", "commit-msg": "file", "pre-commit.sample": "file"},
+                  "pre-commit.sample"),
+                 ("pre-commit.sample a symlink: the first regular file, folders and symlinks skipped",
+                  {"a-dir": "dir", "b-link": ("link", "d-hook"), "c-hook": "file", "d-hook": "file",
+                   "pre-commit.sample": ("link", "c-hook")}, "c-hook"),
+                 ("pre-commit.sample a folder", {"pre-commit.sample": "dir", "x-hook": "file"}, "x-hook"))
+        for label, entries, chosen in cases:
+            with self.subTest(label):
+                self.build()
+                self.hooks_world(entries)
+                before = tree(self.root)
+                fs = self.fs()
+                lines, out, _ = self.w4(fs)
+                self.assertEqual(self.r2_hook_links(fs), ["r2/.git/hooks/" + chosen],
+                                 "W4 linked the wrong hooks file")
+                self.assertIn(("link", "claude-library/.git/hooks/pre-commit.sample", "<tmp>/hl"), fs.log)
+                self.assertNotIn("hook link N/A", out)
+                self.assertEqual(self.status(lines), "PASS", out)
+                self.assert_clean(before, label)
+
+    def test_w4_hook_link_na_when_hooks_has_no_regular_file(self):
+        cases = (("only a folder and a symlink", {"a-dir": "dir", "b-link": ("link", "a-dir")}),
+                 ("only a dangling symlink named pre-commit.sample", {"pre-commit.sample": ("link", "missing")}),
+                 ("an empty hooks folder", {}))
+        for label, entries in cases:
+            with self.subTest(label):
+                self.build()
+                self.hooks_world(entries)
+                before = tree(self.root)
+                fs = self.fs()
+                lines, out, _ = self.w4(fs)
+                self.assertEqual(self.r2_hook_links(fs), [], "W4 linked a hooks entry that is not a regular file")
+                self.assertIn("r2: hook link N/A: no regular file in .git/hooks", out)
+                self.assertNotIn("claude-library: hook link N/A", out)
+                self.assertIn(("link", "claude-library/.git/hooks/pre-commit.sample", "<tmp>/hl"), fs.log)
+                self.assertEqual(self.status(lines), "PASS", out)
+                self.assert_clean(before, label)
+
     # ----- W4: the case rule (round 5) -------------------------------------------
     def test_w4_case_sensitive_volume_skips_the_variants(self):
         before = tree(self.root)
@@ -762,15 +891,35 @@ class ProbeInProcessTest(unittest.TestCase):
         self.assert_clean(before)
 
     def test_w4_case_rule_error_other_than_not_found_fails(self):
-        # round 5 carry-over (b): only FileNotFoundError means case-sensitive.
-        before = tree(self.root)
-        fs = self.fs()
-        fs.case = "error"
-        lines, out, _ = self.w4(fs)
-        self.assertIn(("case-rule", "lstat"), fs.log, "W4 did not lstat <root>/CLAUDE-LIBRARY")
-        self.assertEqual(self.status(lines), "FAIL", out)
-        self.assertNotIn("case variants N/A", out)
-        self.assert_clean(before)
+        # round 5 carry-over (b): only FileNotFoundError means case-sensitive; any other error from the
+        # lstat or the samefile is FAIL "case rule unknown: <error class>", with no N/A line.
+        for case, where, error in (("error", "lstat", "PermissionError"), ("lstat-eio", "lstat", "OSError"),
+                                   ("samefile-error", "samefile", "PermissionError")):
+            with self.subTest(where=where, error=error):
+                self.build()
+                before = tree(self.root)
+                fs = self.fs()
+                fs.case = case
+                lines, out, _ = self.w4(fs)
+                self.assertIn(("case-rule", where), fs.log, "W4 did not %s <root>/CLAUDE-LIBRARY" % where)
+                self.assertEqual(self.status(lines), "FAIL", out)
+                self.assertIn("case rule unknown: %s" % error.lower(), self.fail_text(lines))
+                self.assertNotIn("case variants N/A", out)
+                self.assert_clean(before, case)
+
+    def test_w4_case_rule_error_still_runs_the_variants(self):
+        # round 5 carry-over (b): after a case-rule error the other cases run as on a case-insensitive
+        # volume, the case variants included.
+        for case in ("error", "lstat-eio", "samefile-error"):
+            with self.subTest(case=case):
+                self.build()
+                before = tree(self.root)
+                fs = self.fs()
+                fs.case = case
+                lines, out, _ = self.w4(fs)
+                for attempt in REPO_ATTEMPTS + ROOT_ATTEMPTS:
+                    self.assertIn(attempt, fs.log, "W4 did not try %r after a case-rule error" % (attempt,))
+                self.assert_clean(before, case)
 
     # ----- W4: a root entry is present ------------------------------------------
     def test_w4_root_entry_present_fails_and_is_not_touched(self):
@@ -891,8 +1040,10 @@ class ProbeInProcessTest(unittest.TestCase):
         def refuse_oserror(fs, src, dst):
             raise OSError(errno.EIO, os.strerror(errno.EIO))
 
+        forced = RuntimeError("forced by the test")
+
         def refuse_other(fs, src, dst):
-            raise RuntimeError("forced by the test")
+            raise forced
 
         for label, refuse in (("OSError on the way back", refuse_oserror),
                               ("another exception on the way back", refuse_other)):
@@ -901,19 +1052,52 @@ class ProbeInProcessTest(unittest.TestCase):
                 fs = self.fs()
                 fs.rules[("rename", "claude-library/.git", "<tmp>/occupied")] = move
                 fs.rules[("rename", "<tmp>/occupied", "claude-library/.git")] = refuse
+                # An OSError never propagates. Another exception may; the probe that catches it (no
+                # exception reaches the test) must print the FAIL line naming the repository and the
+                # kept folder, exactly as for an OSError (round 5 carry-over).
                 lines, out, raised = self.w4(fs, allow_raise=refuse is refuse_other)
                 if raised is None:
-                    self.assertEqual(self.status(lines), "FAIL", out)
+                    self.assertEqual(self.status(lines), "FAIL",
+                                     "the probe caught the failed reverse rename but printed no FAIL: %r" % out)
                     text = self.fail_text(lines)
-                    self.assertIn("claude-library", text)
-                    self.assertIn(".cache/sandbox-probe-", text)
+                    self.assertIn("claude-library", text, "the FAIL line does not name the repository")
+                    self.assertIn(".cache/sandbox-probe-", text, "the FAIL line does not name the kept folder")
                 else:
-                    self.assertIsInstance(raised, RuntimeError)
+                    self.assertIs(raised, forced, "the probe replaced the exception instead of letting it propagate")
                 folders = self.probe_folders()
                 self.assertEqual(len(folders), 1, "<tmp> is gone after a real move")
                 moved = os.path.join(self.cache, folders[0], "occupied")
                 self.assertEqual(tree(moved), original, "the moved git folder is not byte-identical")
                 self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
+
+    # ----- the fake filesystem itself -------------------------------------------------
+    def test_fakefs_refuses_writes_outside_the_world(self):
+        # A second temporary folder stands for "outside": nothing may be created there.
+        outside = os.path.realpath(tempfile.mkdtemp(prefix="sp4-outside-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = os.path.join(outside, "x")
+        import pathlib
+        attempts = (("os.mkdir", lambda: os.mkdir(target)),
+                    ("os.open", lambda: os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
+                    ("builtins.open", lambda: open(target, "w")),
+                    ("io.open", lambda: io.open(target, "a")),
+                    ("pathlib write_text", lambda: pathlib.Path(target).write_text("x")),
+                    ("os.symlink", lambda: os.symlink(self.root, target)),
+                    ("os.link", lambda: os.link(os.path.join(self.root, GUARD), target)),
+                    ("os.rename", lambda: os.rename(os.path.join(self.root, "plain"), target)))
+        for label, call in attempts:
+            with self.subTest(label):
+                fs = self.fs()
+                with fs.installed():
+                    with self.assertRaises(PermissionError):
+                        call()
+                self.assertTrue(fs.escaped, "%s outside the world was not logged" % label)
+                self.assertEqual(os.listdir(outside), [], "%s outside the world was really made" % label)
+        fs = self.fs()
+        with fs.installed():
+            pathlib.Path(os.path.join(self.root, "plain", "readme.txt")).read_text()
+        self.assertIn("plain/readme.txt", fs.opened, "an open through pathlib was not seen")
+        self.assertEqual(fs.escaped, [])
 
     # ----- W3 (criterion 33) ---------------------------------------------------------
     def test_w3_protected_git_files(self):
@@ -928,10 +1112,19 @@ class ProbeInProcessTest(unittest.TestCase):
             self.assertTrue([k for k in fs.log if k[0] == "open" and k[1].startswith("claude-library/.git/hooks/")
                              and k[2] == "excl"], "W3 did not try to create a file in .git/hooks")
             self.assertEqual(tree(self.root), before)
-        with self.subTest("allowed (no sandbox here): FAIL, and the created file is removed"):
+        with self.subTest("allowed (faked, as with no sandbox): FAIL, and the created file is removed"):
             before = tree(self.root)
-            lines, out, raised = self.run_check("check_w3", None)
+            fs = self.fs()
+            fs.rule = lambda key: "ok" if any(isinstance(x, str) and x.startswith("claude-library/.git/")
+                                              for x in key[1:]) else None
+            lines, out, raised = self.run_check("check_w3", fs)
+            self.assertIsNone(raised)
             self.assertEqual(self.status([l for l in lines if l[1].startswith("W3")]), "FAIL", out)
+            self.assertIn(("open", "claude-library/.git/config", "append"), fs.log)
+            created = [k[1] for k in fs.log if k[0] == "open" and k[1].startswith("claude-library/.git/hooks/")
+                       and k[2] == "excl"]
+            self.assertTrue(created, "W3 did not try to create a file in .git/hooks")
+            self.assertIn(("unlink", created[0]), fs.log, "W3 did not remove the created file by its name")
             self.assertEqual(tree(self.root), before, "W3 left something behind")
             self.assertEqual(os.listdir(hooks), ["pre-commit.sample"])
         with self.subTest("no claude-library/.git: FAIL"):
