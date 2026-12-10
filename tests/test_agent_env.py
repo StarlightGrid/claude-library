@@ -23,9 +23,10 @@ spec section 9). Criterion 17 is a manual check by the operator (a live
 Claude session) and has no test here. A few tests named s3_ and s7_ pin rules
 from spec sections 3 and 7 that the criteria rely on.
 
-Card 0.18 (agent sandbox) tests are named sb01_ to sb23_ after the criteria in
+Card 0.18 (agent sandbox) tests are named sb01_ to sb28_ after the criteria in
 specs/0.18-agent-sandbox.md section 10 (16, 17, 18, 24 and 25 are live checks,
-not tested here). Its criterion 13 changes the 0.13 private-key assertions
+not tested here; 26 to 28 and the changes to 1, 3 and 6 come from the spec's
+amendment of 2026-12-10). Its criterion 13 changes the 0.13 private-key assertions
 (ac12, ac15, and the shared expectations used by ac01 and ac06) into the .pub
 copy and agent-socket assertions, and the 0.13 settings checks in ac16 compare
 only the parts 0.13 manages. Under 0.18, exec in agent and own modes needs the
@@ -211,6 +212,8 @@ class AgentEnvTest(unittest.TestCase):
         self.agent_dir = os.path.join(self.secrets, "agent")
         self.out = os.path.join(self.operator, "agent-env")
         self.home = os.path.join(self.world, "home")
+        # Card 0.18 criterion 3: paths.root may not sit inside paths.base, so base is a sibling of root.
+        self.base = os.path.join(self.world, "base")
         self.config = os.path.join(self.world, "config.json")
         self.counter = 0
         self.starlight_home = os.path.join(self.world, "starlight-home")
@@ -299,7 +302,7 @@ class AgentEnvTest(unittest.TestCase):
             "paths": {
                 "root": self.root,
                 "operator": operator or self.operator,
-                "base": base or self.world,
+                "base": base or self.base,
                 "home": home or self.starlight_home,
                 "secrets": secrets or self.secrets,
                 "secretsFile": os.path.join(secrets or self.secrets, "test.secrets.env"),
@@ -1087,7 +1090,8 @@ class TestAgentEnv(AgentEnvTest):
 
         with self.subTest("keeps unrelated keys, permissions, other env entries, key order"):
             original = {"model": "example-model",
-                        "permissions": {"allow": ["Bash(ls:*)"], "deny": ["Read(./secrets/**)"]},
+                        # Card 0.18 criterion 26: a Bash allow entry in the shared file is refused now.
+                        "permissions": {"allow": ["Read(./docs/**)"], "deny": ["Read(./secrets/**)"]},
                         "env": {"FOO": "bar", "ZED": "1"}, "zeta": [1, 2]}
             self.reset_settings(json.dumps(original, indent=4))
             r = self.claude_settings()
@@ -1495,7 +1499,7 @@ def strings_in(value):
 
 
 class TestAgentSandbox(AgentEnvTest):
-    """Card 0.18 criteria 1 to 15 and 19 to 23 (spec section 10) for agent_env.py. Criterion 13 is the
+    """Card 0.18 criteria 1 to 15, 19 to 23 and 26 to 28 (spec section 10) for agent_env.py. Criterion 13 is the
     change to ac01, ac06, ac12, ac15 and ac16 above; 14 and 15 are in test_privacy_scan.py and
     test_sandbox_probe.py."""
 
@@ -1568,7 +1572,7 @@ class TestAgentSandbox(AgentEnvTest):
         return env
 
     def values(self):
-        return {"root": self.root, "operator": self.operator, "base": self.world, "secrets": self.secrets,
+        return {"root": self.root, "operator": self.operator, "base": self.base, "secrets": self.secrets,
                 "secretsFile": os.path.join(self.secrets, "test.secrets.env"), "home": self.starlight_home,
                 "agentSocket": self.socket}
 
@@ -1716,6 +1720,30 @@ class TestAgentSandbox(AgentEnvTest):
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertFalse(os.path.lexists(claude_dir), "something was written")
 
+    def test_sb01_claude_settings_refuses_guard_keys_of_the_wrong_type(self):
+        """Amendment, 2026-12-10: the guard keys must be JSON booleans and excludedCommands a list.
+        "false" is truthy, and 0 or null are not False, so a loose check could be fooled either way."""
+        claude_dir = os.path.join(self.root, ".claude")
+
+        def run(tool):
+            return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, tool=tool)
+
+        with self.subTest("control: an unchanged copy of the policy renders"):
+            self.fresh_settings()
+            r = run(self.copy_tool_with_policy(lambda sb: None))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        cases = [(key, value) for key in ("enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCommands",
+                                          "failIfUnavailable")
+                 for value in ("false", "true", 0, 1, None)]
+        cases += [("excludedCommands", value) for value in ("", "git *", {}, None)]
+        for key, value in cases:
+            with self.subTest("%s = %s: exit 2, nothing written" % (key, json.dumps(value))):
+                self.fresh_settings()
+                r = run(self.copy_tool_with_policy(lambda sb, k=key, v=value: sb.__setitem__(k, v)))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
+
     # 2 ---------------------------------------------------------------------
     def test_sb02_policy_file_is_clean(self):
         self.assertTrue(os.path.isfile(POLICY), "%s not found (spec 0.18 section 5.2)" % POLICY_REL)
@@ -1763,7 +1791,24 @@ class TestAgentSandbox(AgentEnvTest):
                 r = self.claude_settings()
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertFalse(os.path.lexists(claude_dir), "something was written")
+        # Amendment, 2026-12-10: the reverse. paths.root inside (or equal to) a secret folder.
+        for label, kw in (("paths.root inside paths.secrets", {"secrets": self.world}),
+                          ("paths.root inside paths.home", {"home": self.world}),
+                          ("paths.root inside paths.base", {"base": self.world}),
+                          ("paths.root equal to paths.secrets", {"secrets": self.root}),
+                          ("paths.root equal to paths.home", {"home": self.root}),
+                          ("paths.root equal to paths.base", {"base": self.root})):
+            with self.subTest(label):
+                self.fresh_settings()
+                self.write_config(**kw)
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
         self.write_config()
+        with self.subTest("control: secrets, home and base beside paths.root"):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
         def with_claude(version):
             env = self.parent_env()
@@ -1815,7 +1860,8 @@ class TestAgentSandbox(AgentEnvTest):
             self.assertEqual(set(data), {"attribution", "env", "permissions", "sandbox"})
             self.assertEqual(set(data["env"]), {TEAMS} | set(ENV_TEMPLATE))
         existing = {
-            "permissions": {"allow": ["Bash(ls *)"], "deny": ["Read(./private-notes/**)"],
+            # Card 0.18 criterion 26: a Bash allow entry in the shared file is refused, so a Read one here.
+            "permissions": {"allow": ["Read(./docs/**)"], "deny": ["Read(./private-notes/**)"],
                             "ask": ["Bash(npm publish*)"],
                             "blockReadsOutsideWorkingDirectories": False},
             "env": {"FOO": "bar", "GH_TOKEN": "something-else", "PIP_CACHE_DIR": "elsewhere"},
@@ -1840,7 +1886,7 @@ class TestAgentSandbox(AgentEnvTest):
             allow = perms.get("allow", [])
             for rule in ALLOW_RULES:
                 self.assertIn(rule, allow)
-            self.assertIn("Bash(ls *)", allow)
+            self.assertIn("Read(./docs/**)", allow)
             self.assertEqual(len(allow), len(set(allow)), "duplicate allow rules")
         with self.subTest("ask: every always-ask rule of section 5.3, plus the existing one"):
             ask = perms.get("ask", [])
@@ -1909,7 +1955,41 @@ class TestAgentSandbox(AgentEnvTest):
             self.assertIs(self.settings()["sandbox"]["enabled"], True)
 
     # 6 ---------------------------------------------------------------------
-    def test_sb06_check_flags_local_widening(self):
+    def widening_entries(self):
+        """Spec 0.18 section 5.3, widening entries valid in either file: (label, the key the message
+        must name, a function that adds the entry to a settings object)."""
+        outside = "Edit(/%s/**)" % os.path.join(self.world, "elsewhere")   # "//" + a path outside paths.root
+
+        def allow(rule):
+            return lambda d: d.setdefault("permissions", {}).setdefault("allow", []).append(rule)
+
+        def perm(key, value):
+            return lambda d: d.setdefault("permissions", {}).__setitem__(key, value)
+        return [
+            ("permissions.additionalDirectories", "additionalDirectories",
+             perm("additionalDirectories", [self.world])),
+            ("permissions.defaultMode bypassPermissions", "defaultMode", perm("defaultMode", "bypassPermissions")),
+            ("permissions.allow Bash(git push*)", "permissions.allow", allow("Bash(git push*)")),
+            ("permissions.allow Bash", "permissions.allow", allow("Bash")),
+            ("permissions.allow Bash(rm -rf *) after another entry", "permissions.allow",
+             lambda d: (allow("Read(./docs/**)")(d), allow("Bash(rm -rf *)")(d))),
+            ("permissions.allow Edit(//<outside root>/**)", "permissions.allow", allow(outside)),
+            ("permissions.allow Write(~/x)", "permissions.allow", allow("Write(~/x)")),
+            ("permissions.allow Edit(/../x)", "permissions.allow", allow("Edit(/../x)")),
+            ("permissions.allow NotebookEdit(~/n.ipynb)", "permissions.allow", allow("NotebookEdit(~/n.ipynb)")),
+            ("permissions.allow WebFetch(domain:example.com)", "permissions.allow",
+             allow("WebFetch(domain:example.com)")),
+        ]
+
+    def assert_names(self, out, filename, key):
+        """The refusal names the file and the key. "settings.json" is not a substring of
+        "settings.local.json", so the shared file's name cannot be matched by the local one's."""
+        self.assertIn(filename, out, "the message does not name %s" % filename)
+        self.assertIn(key, out, "the message does not name %s" % key)
+
+    def test_sb06_local_widening_is_refused(self):
+        """Amendment, 2026-12-10: a widening settings.local.json makes claude-settings refuse (exit 2,
+        nothing written) and --check exit 1, naming the file and the key, never an env value."""
         self.fresh_settings()
         self.assertEqual(self.claude_settings().returncode, 0)
         up_to_date = self.read_bytes(self.settings_path()).decode("utf-8")
@@ -1918,35 +1998,61 @@ class TestAgentSandbox(AgentEnvTest):
             r = self.claude_settings("--check")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-        widening = [
-            ("sandbox.enabled", {"sandbox": {"enabled": True}}),
-            ("sandbox.network.allowedDomains", {"sandbox": {"network": {"allowedDomains": ["example.com"]}}}),
-            ("sandbox.filesystem.allowWrite", {"sandbox": {"filesystem": {"allowWrite": [self.world]}}}),
-            ("permissions.additionalDirectories", {"permissions": {"additionalDirectories": [self.world]}}),
-            ("blockReadsOutsideWorkingDirectories false",
-             {"permissions": {"blockReadsOutsideWorkingDirectories": False}}),
-            ("blockWritesOutsideWorkingDirectories false",
-             {"permissions": {"blockWritesOutsideWorkingDirectories": False}}),
-            ("permissions.allow Bash(git push*)", {"permissions": {"allow": ["Bash(git push*)"]}}),
-            ("permissions.allow Bash", {"permissions": {"allow": ["Bash"]}}),
-            ("permissions.allow Bash(rm -rf *) after another entry",
-             {"permissions": {"allow": ["Read(./docs/**)", "Bash(rm -rf *)"]}}),
-        ] + [("managed env " + k, {"env": {k: "local-value"}}) for k in ENV_TEMPLATE]
-        for label, local in widening:
-            with self.subTest("--check exits 1: " + label):
-                text = json.dumps(local)
-                self.fresh_settings(up_to_date, local=text)
-                r = self.claude_settings("--check")
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual(self.read_bytes(self.settings_path()), up_to_date.encode("utf-8"))
-                self.assertEqual(self.read_bytes(self.local_path()), text.encode("utf-8"))
+        def sandbox(value):
+            return lambda d: d.__setitem__("sandbox", value)
+
+        def perm(key, value):
+            return lambda d: d.setdefault("permissions", {}).__setitem__(key, value)
+        env_value = "local-env-value-not-printed"
+        widening = self.widening_entries() + [
+            ("sandbox.enabled", "sandbox", sandbox({"enabled": True})),
+            ("sandbox.network.allowedDomains", "sandbox", sandbox({"network": {"allowedDomains": ["example.com"]}})),
+            ("sandbox.filesystem.allowWrite", "sandbox", sandbox({"filesystem": {"allowWrite": [self.world]}})),
+            ("blockReadsOutsideWorkingDirectories false", "blockReadsOutsideWorkingDirectories",
+             perm("blockReadsOutsideWorkingDirectories", False)),
+            ("blockWritesOutsideWorkingDirectories false", "blockWritesOutsideWorkingDirectories",
+             perm("blockWritesOutsideWorkingDirectories", False)),
+            ("permissions.disableBypassPermissionsMode disable", "disableBypassPermissionsMode",
+             perm("disableBypassPermissionsMode", "disable")),
+            ("permissions.disableBypassPermissionsMode false", "disableBypassPermissionsMode",
+             perm("disableBypassPermissionsMode", False)),
+        ] + [("managed env " + k, k, lambda d, k=k: d.setdefault("env", {}).__setitem__(k, env_value))
+             for k in ENV_TEMPLATE]
+
+        for label, key, add in widening:
+            local = {}
+            add(local)
+            text = json.dumps(local)
+            for extra, code in (((), 2), (("--check",), 1)):
+                with self.subTest("%s exits %d: %s" % ("--check" if extra else "a run", code, label)):
+                    self.fresh_settings(up_to_date, local=text)
+                    r = self.claude_settings(*extra)
+                    out = r.stdout + r.stderr
+                    self.assertEqual(r.returncode, code, out)
+                    self.assertEqual(self.read_bytes(self.settings_path()), up_to_date.encode("utf-8"))
+                    self.assertEqual(self.read_bytes(self.local_path()), text.encode("utf-8"))
+                    self.assertFalse(os.path.lexists(self.settings_path() + ".bak"))
+                    self.assert_names(out, "settings.local.json", key)
+                    self.assertNotIn(env_value, out, "an env value was printed")
+
+        with self.subTest("no shared file and a widening local file: exit 2, settings.json not created"):
+            text = json.dumps({"permissions": {"allow": ["Bash(git push*)"]}})
+            self.fresh_settings(local=text)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(self.settings_path()), "settings.json was created")
+            self.assertEqual(self.read_bytes(self.local_path()), text.encode("utf-8"))
 
         for label, local in (("unrelated key", {"model": "example-model"}),
-                             ("unrelated env key", {"env": {"FOO": "1"}})):
-            with self.subTest("--check exits 0: " + label):
-                self.fresh_settings(up_to_date, local=json.dumps(local))
-                r = self.claude_settings("--check")
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                             ("unrelated env key", {"env": {"FOO": "1"}}),
+                             ("Edit(/src/**) in permissions.allow", {"permissions": {"allow": ["Edit(/src/**)"]}}),
+                             ("defaultMode acceptEdits", {"permissions": {"defaultMode": "acceptEdits"}})):
+            for extra in ((), ("--check",)):
+                with self.subTest("%s exits 0: %s" % ("--check" if extra else "a run", label)):
+                    self.fresh_settings(up_to_date, local=json.dumps(local))
+                    r = self.claude_settings(*extra)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(self.read_bytes(self.settings_path()), up_to_date.encode("utf-8"))
 
     # 7 ---------------------------------------------------------------------
     def test_sb07_init_copies_the_public_files(self):
@@ -2538,6 +2644,155 @@ class TestAgentSandbox(AgentEnvTest):
             self.assertIn(self.bootout_call(), self.launchctl_calls())
             self.assertTrue(os.path.isfile(self.plist), "stop removed the plist (that is uninstall)")
             self.assertEqual(self.read_log(spawn_log), [])
+
+    # 26 to 28: the amendment of 2026-12-10 ----------------------------------
+
+    def test_sb26_shared_widening_is_refused(self):
+        path = self.settings_path()
+        self.fresh_settings()
+        self.assertEqual(self.claude_settings().returncode, 0)
+        up_to_date = json.loads(self.read_bytes(path).decode("utf-8"))
+
+        def with_entry(base, add):
+            data = json.loads(json.dumps(base))
+            add(data)
+            return json.dumps(data, indent=2) + "\n"
+
+        with self.subTest("control: the tool's own Edit(/**) as the only allow entry is not refused"):
+            self.assertEqual(up_to_date.get("permissions", {}).get("allow"), ALLOW_RULES)
+            for extra in ((), ("--check",)):
+                r = self.claude_settings(*extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        for label, key, add in self.widening_entries():
+            with self.subTest("a run exits 2, byte-identical, no .bak: " + label):
+                text = with_entry({"model": "example-model"}, add)   # a file the run would otherwise change
+                self.fresh_settings(text)
+                r = self.claude_settings()
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 2, out)
+                self.assertEqual(self.read_bytes(path), text.encode("utf-8"))
+                self.assertFalse(os.path.lexists(path + ".bak"), "a .bak was written")
+                self.assert_names(out, "settings.json", key)
+            with self.subTest("--check exits 1: " + label):
+                text = with_entry(up_to_date, add)                    # otherwise up to date
+                self.fresh_settings(text)
+                r = self.claude_settings("--check")
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, out)
+                self.assertEqual(self.read_bytes(path), text.encode("utf-8"))
+                self.assert_names(out, "settings.json", key)
+            with self.subTest("after the entry is removed, a run succeeds: " + label):
+                self.fresh_settings(json.dumps({"model": "example-model"}))
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.settings().get("model"), "example-model")
+
+        def perm(key, value):
+            return lambda d: d.setdefault("permissions", {}).__setitem__(key, value)
+
+        def allow(rule):
+            return lambda d: d.setdefault("permissions", {}).setdefault("allow", []).append(rule)
+        for label, add in (("Edit(/src/**) in permissions.allow", allow("Edit(/src/**)")),
+                           ("Read(./docs/**) in permissions.allow", allow("Read(./docs/**)")),
+                           ("defaultMode acceptEdits", perm("defaultMode", "acceptEdits"))):
+            for extra in ((), ("--check",)):
+                with self.subTest("%s exits 0: %s" % ("--check" if extra else "a run", label)):
+                    text = with_entry(up_to_date, add)
+                    self.fresh_settings(text)
+                    r = self.claude_settings(*extra)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(self.read_bytes(path), text.encode("utf-8"))
+
+    def test_sb27_bypass_permissions_mode_is_locked(self):
+        path = self.settings_path()
+        key = "disableBypassPermissionsMode"
+        with self.subTest("a created file sets permissions.%s to disable" % key):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.settings().get("permissions", {}).get(key), "disable")
+
+        for value in ("enable", False, ""):
+            with self.subTest("an existing different value is replaced", value=value):
+                self.fresh_settings(json.dumps({"permissions": {key: value}}))
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.settings().get("permissions", {}).get(key), "disable")
+
+        with self.subTest("a second run changes no byte"):
+            before = (self.read_bytes(path), os.stat(path).st_mtime_ns)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(path), os.stat(path).st_mtime_ns), before)
+
+        with self.subTest("--check exits 1 when the lock is missing, 0 when it is set"):
+            data = self.settings()
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            del data["permissions"][key]
+            text = json.dumps(data, indent=2) + "\n"
+            self.fresh_settings(text)
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.read_bytes(path), text.encode("utf-8"))
+
+    def config_with_operator(self, operator):
+        """A second config file, identical but for paths.operator. self.config is left as it was."""
+        other = os.path.join(self.world, "config-%d.json" % len(os.listdir(self.world)))
+        saved = self.config
+        self.config = other
+        try:
+            self.write_config(operator=operator)
+        finally:
+            self.config = saved
+        return other
+
+    def test_sb28_paths_ssh_cannot_take_are_refused(self):
+        marker = os.path.join(self.world, "ran-with-a-bad-path")
+        for label, name in (("a space", "op x"), ("a %", "op%x")):
+            operator = os.path.join(self.world, name)
+            os.makedirs(operator)
+            config = self.config_with_operator(operator)
+            out_dir = os.path.join(operator, "agent-env")
+            sock = os.path.join(operator, "agent-ssh", "agent.sock")
+
+            def reset():
+                """Each step starts from an empty operator folder, whatever the step before wrote."""
+                remove_tree(operator)
+                os.makedirs(operator)
+
+            def refused(r, code, action, keys):
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, code, "%s: %s" % (action, out))
+                self.assertNotIn("invalid choice", out, "%s: exit came from argparse, not the path check" % action)
+                self.assertIn("space or %", out, "%s: the refusal does not say why" % action)
+                self.assertTrue(any(k in out for k in keys),
+                                "%s: the message names none of %s" % (action, ", ".join(keys)))
+                self.assertNotIn(operator, out, "%s: the message prints the path's value" % action)
+                self.assertEqual(snapshot(operator), {}, "%s: something was written" % action)
+
+            with self.subTest("init exits 2 and writes nothing", path=label):
+                reset()
+                r = self.run_tool("init", "--config", config, "--out", out_dir)
+                refused(r, 2, "init", ("paths.operator", "<out>"))
+
+            with self.subTest("exec exits 125 and does not run the command", path=label):
+                reset()
+                r = self.run_tool("exec", "--agent", "[architect]", "--card", "0.18", "--config", config,
+                                  "--out", out_dir, "--", "touch", marker)
+                refused(r, 125, "exec", ("paths.operator", "<out>"))
+                self.assertFalse(os.path.exists(marker), "the command ran")
+
+            for action in ("install", "start"):
+                with self.subTest("ssh-agent %s exits 2 and writes nothing" % action, path=label):
+                    reset()
+                    self.clear_launchctl_log()
+                    r = self.ssh_agent(action, config=config)
+                    refused(r, 2, "ssh-agent " + action, ("paths.operator",))
+                    self.assertEqual(os.listdir(self.launch_agents), [], "a plist was written")
+                    self.assertEqual(self.start_stop_calls(), [], "launchctl bootstrap or bootout was called")
+                    self.assertEqual(self.socket_agent_pids(sock), [], "an ssh-agent was started")
 
 
 if __name__ == "__main__":
