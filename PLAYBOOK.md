@@ -82,18 +82,21 @@ Never force-push a branch that is already on GitHub. Public history cannot be re
 
 Once the card branch is merged into `main` and `main` is pushed (with the operator's approval), clean up the branch:
 
-1. Delete it locally: `git -C <repo> branch -d <branch>`. Use lowercase `-d`: git refuses to delete a branch that is not merged.
-2. Delete it on GitHub:
+1. Delete it locally: `git -C <repo> branch -d <branch>`. Use lowercase `-d`: git refuses to delete a branch that is not merged. If git refuses, stop. The branch is not merged: skip steps 2 to 5 and say so on the card.
+2. Fetch through the agent environment, so `origin/main` is current:
+
+```sh
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> fetch --prune
+```
+
+3. Check that GitHub also shows the branch as merged. `git -C <repo> branch -r --merged origin/main` must list `origin/<branch>`. If it does not, stop, skip steps 4 and 5, and say so on the card.
+4. Delete it on GitHub:
 
 ```sh
 python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin --delete <branch>
 ```
 
-3. Remove the stale remote reference:
-
-```sh
-python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> fetch --prune
-```
+5. Prune the stale remote reference, through `exec` as in step 2.
 
 Keep any branch that is not merged, and say so on the card. Never delete `main`.
 
