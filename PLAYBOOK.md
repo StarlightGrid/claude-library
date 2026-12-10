@@ -54,7 +54,7 @@ Every commit, every time:
 python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> commit -F "$PWD/operator/<message-file>"
 ```
 
-   The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed. Use the absolute message path (`$PWD/...`), because `git -C` changes folder. `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
+   The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed (unsigned in local mode). Use the absolute message path (`$PWD/...`), because `git -C` changes folder. `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
 
    If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator or the orchestrator can run `init` (section 1, item 6).
 
