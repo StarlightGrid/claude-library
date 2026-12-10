@@ -136,6 +136,10 @@ def snapshot(top):
                 snap[rel] = ("link", None, os.readlink(p))
             elif stat.S_ISDIR(st.st_mode):
                 snap[rel] = ("dir", stat.S_IMODE(st.st_mode), None)
+            elif stat.S_ISSOCK(st.st_mode):   # card 0.18: the agent socket; never opened
+                snap[rel] = ("sock", stat.S_IMODE(st.st_mode), None)
+            elif not stat.S_ISREG(st.st_mode):
+                snap[rel] = ("special", stat.S_IMODE(st.st_mode), None)
             else:
                 with open(p, "rb") as f:
                     snap[rel] = ("file", stat.S_IMODE(st.st_mode), f.read())
@@ -1092,7 +1096,8 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual([k for k in data if k in original], list(original))
             for k in ("model", "zeta"):
                 self.assertEqual(data[k], original[k])
-            self.assertEqual(data["permissions"]["allow"], original["permissions"]["allow"])
+            # Card 0.18 adds Edit(/**) to allow (spec 0.18 criterion 4); the existing entry stays first.
+            self.assertEqual(data["permissions"]["allow"][:1], original["permissions"]["allow"])
             self.assertIn("Read(./secrets/**)", data["permissions"]["deny"])
             self.assertEqual({k: data["env"].get(k) for k in ("FOO", "ZED", TEAMS)},
                              {"FOO": "bar", "ZED": "1", TEAMS: "0"})
@@ -1723,10 +1728,11 @@ class TestAgentSandbox(AgentEnvTest):
             for name in re.findall(r"\{([^{}]*)\}", t):
                 found.add(name)
                 self.assertIn(name, PLACEHOLDERS, "unknown placeholder {%s} in %r" % (name, t))
-            # An absolute path is a "/" run at the start of a value or after "(", "=", or a space
-            # that is not followed by a placeholder. "~/" and "{root}/x" are fine.
-            for m in re.finditer(r"(?:^|(?<=[(\s=,]))/+", t):
-                self.assertTrue(t[m.end():].startswith("{"), "absolute path in policy value %r" % t)
+            # An absolute path is a "/" run, at the start of a value or after "(", "=", "," or a space,
+            # followed by a path segment. "~/", "{root}/x", "//{secrets}/**" and the settings-relative
+            # "Edit(/**)" of section 5.3 are fine.
+            for m in re.finditer(r"(?:^|(?<=[(\s=,]))/+(?=[A-Za-z0-9._-])", t):
+                self.fail("absolute path in policy value %r" % t)
         self.assertTrue(found, "the policy uses no placeholder at all")
         scan = load_privacy_scan()
         for label in ("email address", "personal path", "private IP", "token", "private key"):
@@ -1737,9 +1743,13 @@ class TestAgentSandbox(AgentEnvTest):
         import getpass
         user = getpass.getuser().lower()
         host = socket.gethostname().split(".")[0].lower()
+        bare = re.sub(r"\{[A-Za-z]+\}", " ", text).lower()
+
+        def has_word(word):
+            return len(word) > 2 and re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(word), bare)
         # The values themselves are never printed in a failure message.
-        self.assertFalse(len(user) > 2 and user in text.lower(), "the policy file contains the local user name")
-        self.assertFalse(len(host) > 2 and host in text.lower(), "the policy file contains this machine's name")
+        self.assertFalse(has_word(user), "the policy file contains the local user name")
+        self.assertFalse(has_word(host), "the policy file contains this machine's name")
 
     # 3 ---------------------------------------------------------------------
     def test_sb03_claude_settings_refusals(self):
@@ -1785,11 +1795,25 @@ class TestAgentSandbox(AgentEnvTest):
             self.fresh_settings()
             r = self.claude_settings(env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("claude", (r.stdout + r.stderr).lower(), "no warning naming claude")
+            self.assertTrue(re.search(r"claude.*(not found|not on PATH)", r.stderr, re.I | re.S),
+                            "no warning on stderr that claude was not found: %r" % r.stderr)
             self.assertIn("sandbox", self.settings())
+
+        with self.subTest("control: no such warning when claude is on PATH"):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIsNone(re.search(r"not found|not on PATH", r.stderr, re.I), r.stderr)
 
     # 4 ---------------------------------------------------------------------
     def test_sb04_permissions_and_env(self):
+        with self.subTest("a created file holds exactly the managed keys"):
+            self.fresh_settings()
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = self.settings()
+            self.assertEqual(set(data), {"attribution", "env", "permissions", "sandbox"})
+            self.assertEqual(set(data["env"]), {TEAMS} | set(ENV_TEMPLATE))
         existing = {
             "permissions": {"allow": ["Bash(ls *)"], "deny": ["Read(./private-notes/**)"],
                             "ask": ["Bash(npm publish*)"],
@@ -2166,6 +2190,7 @@ class TestAgentSandbox(AgentEnvTest):
             long_operator = os.path.join(self.world, "o" * 90)
             long_socket = os.path.join(long_operator, "agent-ssh", "agent.sock")
             self.assertGreater(len(long_socket.encode()), 103)
+            os.makedirs(long_operator)   # so the refusal can only come from the length check
             other = os.path.join(self.world, "long-config.json")
             saved = self.config
             self.config = other
@@ -2173,7 +2198,10 @@ class TestAgentSandbox(AgentEnvTest):
             self.config = saved
             r = self.ssh_agent("start", config=other, env=env)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-            self.assertNotIn("invalid choice", r.stdout + r.stderr, "exit 2 came from argparse, not the path check")
+            out = r.stdout + r.stderr
+            self.assertNotIn("invalid choice", out, "exit 2 came from argparse, not the path check")
+            self.assertTrue("103" in out or str(len(long_socket.encode())) in out,
+                            "the refusal does not mention the socket path length: %r" % out)
             self.assertFalse(os.path.lexists(long_socket))
 
     # 19 to 23: the LaunchAgent (spec 0.18 section 5.1.1) --------------------

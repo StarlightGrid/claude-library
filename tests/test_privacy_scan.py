@@ -189,6 +189,20 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertIn(DIGEST_HINT, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(self.digest), "the scan wrote a digest itself")
 
+    def test_ac14e_unreadable_git_identity_and_no_digest_exits_3(self):
+        # Spec 0.18 section 7 fails closed for every private source, not only the denylist.
+        clean = self.repo("clean", "first line\nnothing private here\n")
+        gitconfig = os.path.join(self.home, ".gitconfig")
+        os.chmod(gitconfig, 0)
+        try:
+            r = self.scan(clean)
+        finally:
+            os.chmod(gitconfig, 0o644)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(DIGEST_HINT, r.stdout + r.stderr)
+        self.assert_no_value(r.stdout + r.stderr, "the scan output")
+        self.assertFalse(os.path.exists(self.digest), "the scan wrote a digest itself")
+
     def test_ac14d_readable_sources_work_as_before(self):
         dirty = self.repo("dirty", "first line\nwe met Zorblax Quintavus today\n")
         clean = self.repo("clean", "first line\nnothing private here\n")

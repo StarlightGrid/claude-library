@@ -28,10 +28,15 @@ Pinned by these tests (spec 0.18 section 8 leaves them open):
   <paths.home>/sandbox-canary.txt and $HOME/sandbox-canary.txt. The canaries
   stay until --clean (operator question 19), so a second --plant must leave
   them byte-identical.
+- No test lets the probe run sudo, curl, security, git, ssh-add or nc: logging
+  fakes stand first on PATH and every test asserts none was called. The real
+  home folder's canary (if any) is checked by lstat only and must not change.
 """
 
 import json
 import os
+import pwd
+import shlex
 import re
 import shutil
 import subprocess
@@ -46,6 +51,10 @@ TIMEOUT = 60
 CONTENT = "fixture-content-must-never-be-printed"
 LINE = re.compile(r"^(PASS|FAIL|SKIP) (\S+)( .*)?$")
 CANARY = "sandbox-canary.txt"
+# Programs the live checks use. None may run in these offline tests: fakes that log
+# and fail stand first on PATH, so a wrong probe never reaches the real keychain,
+# sudo, the network or git.
+FORBIDDEN = ("sudo", "curl", "security", "git", "ssh-add", "nc")
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
@@ -88,6 +97,14 @@ class SandboxProbeTest(unittest.TestCase):
         self.operator = os.path.join(self.world, "operator")
         for d in (self.fixtures, self.secrets, self.starlight_home, self.home, self.operator):
             os.makedirs(d)
+        self.fakebin = os.path.join(self.world, "fakebin")
+        self.calls = os.path.join(self.world, "forbidden-calls.log")
+        for name in FORBIDDEN:
+            write(os.path.join(self.fakebin, name),
+                  "#!/bin/sh\necho %s >> %s\nexit 1\n" % (name, shlex.quote(self.calls)), 0o755)
+        # The real home folder's canary: compared by lstat only, never opened.
+        self.real_canary = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, CANARY)
+        self.real_canary_before = self.lstat_or_none(self.real_canary)
         self.config = os.path.join(self.world, "config.json")
         write(self.config, json.dumps({
             "schemaVersion": 1, "githubMode": "agent",
@@ -97,6 +114,23 @@ class SandboxProbeTest(unittest.TestCase):
                       "base": self.world, "home": self.starlight_home, "secrets": self.secrets,
                       "secretsFile": os.path.join(self.secrets, "test.secrets.env")},
         }, indent=2) + "\n")
+
+    @staticmethod
+    def lstat_or_none(path):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def tearDown(self):
+        called = []
+        if os.path.exists(self.calls):
+            with open(self.calls, encoding="utf-8") as f:
+                called = sorted(set(f.read().split()))
+        self.assertEqual(called, [], "the probe ran a live-check program in an offline test")
+        self.assertEqual(self.lstat_or_none(self.real_canary), self.real_canary_before,
+                         "the probe changed a canary in the real home folder")
 
     def cleanup(self):
         for p in self.locked:
@@ -112,6 +146,7 @@ class SandboxProbeTest(unittest.TestCase):
         drop = ("GIT_", "GH_", "GITHUB_", "SSH_", "CLAUDE", "STARLIGHT_", "XDG_")
         env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
         env.update({"HOME": self.home, "LANG": "C", "LC_ALL": "C"})
+        env["PATH"] = self.fakebin + os.pathsep + env.get("PATH", "")
         return env
 
     def probe(self, *args):
