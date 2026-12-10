@@ -490,7 +490,7 @@ class TestAgentEnv(AgentEnvTest):
             path = os.path.join(self.out, "manifest.json")
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
             m = self.manifest()
-            self.assertEqual(sorted(m), ["files", "inputs", "schema"])
+            self.assertEqual(sorted(m), ["files", "inputs", "modes", "schema"])
             self.assertEqual(m["schema"], 1)
             self.assertRegex(m["inputs"], r"^[0-9a-f]{64}$")
             want = {"gitconfig", "allowed_signers"} | {"hooks/" + n for n in os.listdir(hooks)}
@@ -1198,15 +1198,29 @@ class TestAgentEnv(AgentEnvTest):
 
     # Security findings (card 0.13) ------------------------------------------
     def test_security1_generated_file_mode_change_makes_exec_refuse(self):
+        with self.subTest("manifest.json records each generated file's mode"):
+            self.init_ok()
+            m = self.manifest()
+            self.assertIn("modes", m)
+            self.assertEqual(set(m["modes"]), set(m["files"]))
+            for rel, mode in m["modes"].items():
+                self.assertRegex(mode, r"^0[0-7]{3}$", rel)
+                actual = format(stat.S_IMODE(os.stat(os.path.join(self.out, rel)).st_mode), "04o")
+                self.assertEqual(mode, actual, rel)
+            self.assertEqual(m["modes"]["gitconfig"], "0644")
+            self.assertEqual(m["modes"]["hooks/commit-msg"], "0755")
+
         marker = os.path.join(self.world, "ran-after-chmod")
-        for label, rel, change in (("hook made world-writable", "hooks/commit-msg", stat.S_IWOTH),
-                                   ("_chain made world-writable", "hooks/_chain", stat.S_IWOTH),
-                                   ("gitconfig made world-writable", "gitconfig", stat.S_IWOTH | stat.S_IWGRP)):
+        for label, rel, change in (
+                ("hook made world-writable", "hooks/commit-msg", lambda m: m | stat.S_IWOTH),
+                ("_chain made world-writable", "hooks/_chain", lambda m: m | stat.S_IWOTH),
+                ("gitconfig made world-writable", "gitconfig", lambda m: m | stat.S_IWOTH | stat.S_IWGRP),
+                ("hook lost its exec bit", "hooks/commit-msg", lambda m: 0o644)):
             with self.subTest(label):
                 remove_tree(self.out)
                 self.init_ok()
                 path = os.path.realpath(os.path.join(self.out, rel))
-                os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) | change)
+                os.chmod(path, change(stat.S_IMODE(os.stat(path).st_mode)))
                 r = self.exec_("touch", marker)
                 self.assertEqual(r.returncode, 125, label + ": " + r.stdout + r.stderr)
                 self.assertFalse(os.path.exists(marker), label)
@@ -1244,12 +1258,17 @@ class TestAgentEnv(AgentEnvTest):
                     write(os.path.join(elsewhere, "settings.json"), content)
                 link = os.path.join(self.root, ".claude")
                 os.symlink(elsewhere, link)
-                before = (snapshot(elsewhere), os.readlink(link))
-                r = self.claude_settings()
-                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertTrue(os.path.islink(link))
-                self.assertEqual((snapshot(elsewhere), os.readlink(link)), before)
-                os.remove(link)
+                try:
+                    before = (snapshot(elsewhere), os.readlink(link))
+                    r = self.claude_settings()
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertTrue(os.path.islink(link))
+                    self.assertEqual((snapshot(elsewhere), os.readlink(link)), before)
+                finally:
+                    if os.path.islink(link):
+                        os.remove(link)
+                    else:
+                        remove_tree(link)
 
 
 if __name__ == "__main__":
