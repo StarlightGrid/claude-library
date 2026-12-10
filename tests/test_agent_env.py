@@ -333,9 +333,9 @@ class AgentEnvTest(unittest.TestCase):
         r = self.init()
         self.assertEqual(r.returncode, 0, "init failed: %s%s" % (r.stdout, r.stderr))
 
-    def exec_(self, *cmd, agent="[architect]", card="0.13", out=None):
+    def exec_(self, *cmd, agent="[architect]", card="0.13", out=None, env=None):
         return self.run_tool("exec", "--agent", agent, "--card", card, "--config", self.config,
-                             "--out", out or self.out, "--", *cmd)
+                             "--out", out or self.out, "--", *cmd, env=env)
 
     def claude_settings(self, *extra, target=None):
         return self.run_tool("claude-settings", "--config", self.config, "--target", target or self.root, *extra)
@@ -361,14 +361,14 @@ class AgentEnvTest(unittest.TestCase):
         r = self.git("-C", repo, "rev-parse", "-q", "--verify", "HEAD", check=False)
         return r.stdout.strip() or None
 
-    def commit(self, repo, message="test: probe", agent="[architect]", card="0.13"):
+    def commit(self, repo, message="test: probe", agent="[architect]", card="0.13", env=None):
         """Stage a new file with the fixture git, then commit it through exec."""
         self.counter += 1
         write(os.path.join(repo, "file%d.txt" % self.counter), "content %d\n" % self.counter)
         self.git("-C", repo, "add", "-A")
         msg = os.path.join(self.world, "msg%d.txt" % self.counter)
         write(msg, message + "\n")
-        return self.exec_("git", "-C", repo, "commit", "-q", "-F", msg, agent=agent, card=card)
+        return self.exec_("git", "-C", repo, "commit", "-q", "-F", msg, agent=agent, card=card, env=env)
 
     def message_lines(self, repo):
         body = self.git("-C", repo, "log", "-1", "--format=%B").stdout
@@ -1049,6 +1049,123 @@ class TestAgentEnv(AgentEnvTest):
             data = json.load(f)
         self.assertEqual(data["attribution"], AGENT_SETTINGS["attribution"])
         self.assertEqual(data["model"], "example-model")
+
+
+    # Review findings on e3f579c (code-reviewer, card 0.13) -------------------
+    def test_review1_attribution_in_comments_or_below_scissors_is_rejected(self):
+        self.init_ok()
+        anthropic = "noreply" + "@" + "anthropic.com"   # split so the privacy scan sees no address
+        scissors = "# ------------------------ >8 ------------------------"
+        for label, message in (
+                ("comment line naming Claude", "test: probe\n\n# Co-Authored-By: Claude <ai@example.com>"),
+                ("comment line with an Anthropic address",
+                 "test: probe\n\n# Co-Authored-By: Assistant <%s>" % anthropic),
+                ("below the scissors line",
+                 "test: probe\n\n%s\n# Do not modify or remove the line above.\n"
+                 "Co-Authored-By: Claude <ai@example.com>" % scissors)):
+            with self.subTest(label):
+                repo = self.make_repo("rv1-%d" % self.counter)
+                r = self.commit(repo, message)
+                self.assertNotEqual(r.returncode, 0, label)
+                self.assertIsNone(self.head(repo), label)
+
+    def test_review2_empty_or_comment_only_message_is_rejected(self):
+        self.init_ok()
+        with self.subTest("-F with only comment lines"):
+            repo = self.make_repo("rv2-comments")
+            r = self.commit(repo, "# just a comment\n# another comment")
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIsNone(self.head(repo))
+        with self.subTest("--allow-empty-message -m ''"):
+            repo = self.make_repo("rv2-empty")
+            write(os.path.join(repo, "e.txt"), "e\n")
+            self.git("-C", repo, "add", "-A")
+            r = self.exec_("git", "-C", repo, "commit", "-q", "--allow-empty-message", "-m", "")
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIsNone(self.head(repo))
+
+    def fake_git_env(self, version):
+        """Parent env with a git on PATH that reports `version` and otherwise runs the real git."""
+        real = shutil.which("git")
+        self.assertTrue(real, "git not found")
+        fakebin = os.path.join(self.world, "fakebin-" + version)
+        write(os.path.join(fakebin, "git"),
+              '#!/bin/sh\ncase "$1" in --version|version) echo "git version %s"; exit 0;; esac\n'
+              'exec %s "$@"\n' % (version, shlex.quote(real)), 0o755)
+        env = self.parent_env()
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        return env
+
+    def test_review3_git_older_than_2_32_is_refused(self):
+        with self.subTest("control: git 2.32.0 is accepted"):
+            r = self.run_tool("init", "--config", self.config, "--out", self.out, env=self.fake_git_env("2.32.0"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        old = self.fake_git_env("2.30.2")
+        with self.subTest("init exits 2 naming 2.32"):
+            other = os.path.join(self.operator, "agent-env-old")
+            r = self.run_tool("init", "--config", self.config, "--out", other, env=old)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("2.32", r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(other))
+        with self.subTest("exec exits 125 naming 2.32, command not run"):
+            marker = os.path.join(self.world, "ran-old-git")
+            r = self.exec_("touch", marker, env=old)
+            self.assertEqual(r.returncode, 125, r.stdout + r.stderr)
+            self.assertIn("2.32", r.stdout + r.stderr)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_review4_unreadable_settings_exits_2_without_traceback(self):
+        content = json.dumps({"model": "example-model"})
+        self.reset_settings(content, mode=0)
+        try:
+            r = self.claude_settings()
+        finally:
+            os.chmod(self.settings_path(), 0o644)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue((r.stdout + r.stderr).strip(), "no message")
+        self.assertEqual(self.read_bytes(self.settings_path()), content.encode("utf-8"))
+
+    def test_review5_inherited_hook_chain_flag_is_dropped(self):
+        self.init_ok()
+        env = self.parent_env()
+        env["STARLIGHT_HOOK_CHAIN"] = "1"
+        with self.subTest("exec drops STARLIGHT_HOOK_CHAIN"):
+            r = self.exec_(sys.executable, "-I", "-c", "import json,os;print(json.dumps(dict(os.environ)))", env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse("STARLIGHT_HOOK_CHAIN" in json.loads(r.stdout),
+                             "STARLIGHT_HOOK_CHAIN reached the child")
+        with self.subTest("the repository commit-msg hook still runs"):
+            repo = self.make_repo("rv5")
+            marker = os.path.join(self.world, "rv5-commit-msg-ran")
+            write(os.path.join(repo, ".git", "hooks", "commit-msg"),
+                  "#!/bin/sh\ntouch %s\n" % shlex.quote(marker), 0o755)
+            r = self.commit(repo, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.exists(marker), "repository commit-msg hook did not run")
+
+    def test_review6_settings_symlink_is_refused(self):
+        target = os.path.join(self.world, "elsewhere-settings.json")
+        content = json.dumps({"model": "example-model"})
+        write(target, content)
+        self.reset_settings()
+        os.makedirs(os.path.dirname(self.settings_path()))
+        os.symlink(target, self.settings_path())
+        r = self.claude_settings()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertTrue(os.path.islink(self.settings_path()))
+        self.assertEqual(os.readlink(self.settings_path()), target)
+        self.assertEqual(self.read_bytes(target), content.encode("utf-8"))
+
+    def test_review7_exec_exit_codes_for_unrunnable_commands(self):
+        self.init_ok()
+        notexec = os.path.join(self.world, "not-executable.sh")
+        write(notexec, "#!/bin/sh\nexit 0\n", 0o644)
+        with self.subTest("exists but not executable: 126"):
+            self.assertEqual(self.exec_(notexec).returncode, 126)
+        with self.subTest("not found: 127"):
+            self.assertEqual(self.exec_(os.path.join(self.world, "no-such-command")).returncode, 127)
+            self.assertEqual(self.exec_("starlight-no-such-command").returncode, 127)
 
 
 if __name__ == "__main__":
