@@ -1,4 +1,5 @@
-"""Acceptance tests for tools/agent_env.py (specs/0.13-agent-git-env.md, card 0.13).
+"""Acceptance tests for tools/agent_env.py (specs/0.13-agent-git-env.md, card 0.13;
+specs/0.18-agent-sandbox.md, card 0.18).
 
 Run from claude-library/:
 
@@ -22,6 +23,22 @@ spec section 9). Criterion 17 is a manual check by the operator (a live
 Claude session) and has no test here. A few tests named s3_ and s7_ pin rules
 from spec sections 3 and 7 that the criteria rely on.
 
+Card 0.18 (agent sandbox) tests are named sb01_ to sb23_ after the criteria in
+specs/0.18-agent-sandbox.md section 10 (16, 17, 18, 24 and 25 are live checks,
+not tested here). Its criterion 13 changes the 0.13 private-key assertions
+(ac12, ac15, and the shared expectations used by ac01 and ac06) into the .pub
+copy and agent-socket assertions, and the 0.13 settings checks in ac16 compare
+only the parts 0.13 manages. Under 0.18, exec in agent and own modes needs the
+agent-only ssh-agent; the fixture starts one of its own (ssh-agent -D, the
+throwaway keys) at <operator>/agent-ssh/agent.sock when a test runs exec.
+Tests that need a Unix socket skip with the reason "unix sockets blocked
+here; covered by probe A1 and G2" only when binding one fails.
+
+The ssh-agent subcommand is always run with --launch-agents-dir (a folder in
+the temporary world) and --launchctl (a fake that logs its arguments), so no
+test reads or writes the real ~/Library/LaunchAgents or calls the real
+launchctl. Every ssh-agent process a test starts holds only throwaway keys.
+
 If the tool is missing, every test fails in setUp, so a missing tool can
 never pass a test by accident.
 """
@@ -29,11 +46,14 @@ never pass a test by accident.
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
+import time
 import subprocess
 import sys
 import tempfile
@@ -47,6 +67,8 @@ TIMEOUT = 60
 NAME = "Starlight Test Agent"
 EMAIL = "0+starlight-test-agent@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
+# Spec 0.18 criteria 12 and 22: the only allowed reason to skip a socket test.
+SOCKET_SKIP = "unix sockets blocked here; covered by probe A1 and G2"
 
 # Roles in the temporary workspace root. The placeholder exists only there, so
 # a tool that looks roles up next to itself instead of under paths.root
@@ -58,7 +80,7 @@ PLACEHOLDER_ROLE = "[starlight-placeholder-role]"
 REMOVED = [
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
     "EMAIL", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
-    "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK",
+    "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS",
     "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
 ]
 
@@ -160,6 +182,10 @@ def base_environ():
     drop = ("GIT_", "GH_", "GITHUB_", "SSH_", "CLAUDE", "STARLIGHT_", "XDG_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
     env.pop("EMAIL", None)
+    # Card 0.18: the sandbox's proxy variables would add a ProxyCommand (spec 0.18 section 5.4).
+    for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+              "NO_PROXY", "no_proxy"):
+        env.pop(k, None)
     env["LANG"] = env["LC_ALL"] = "C"
     return env
 
@@ -171,7 +197,9 @@ class AgentEnvTest(unittest.TestCase):
 
     def setUp(self):
         require_tool()
-        self.world = os.path.realpath(tempfile.mkdtemp(prefix="agent-env-test-"))
+        # A short prefix: <world>/operator/agent-ssh/agent.sock must stay within
+        # the 103-byte Unix socket path limit on macOS (spec 0.18 section 5.1).
+        self.world = os.path.realpath(tempfile.mkdtemp(prefix="ae-"))
         self.addCleanup(remove_tree, self.world)
         self.root = os.path.join(self.world, "root")
         self.operator = os.path.join(self.world, "operator")
@@ -181,6 +209,13 @@ class AgentEnvTest(unittest.TestCase):
         self.home = os.path.join(self.world, "home")
         self.config = os.path.join(self.world, "config.json")
         self.counter = 0
+        self.starlight_home = os.path.join(self.world, "starlight-home")
+        self.agent_ssh = os.path.join(self.operator, "agent-ssh")
+        self.socket = os.path.join(self.agent_ssh, "agent.sock")
+        self.agent_proc = None
+        # Card 0.18: claude-settings checks `claude --version`. A fake claude
+        # reporting the minimum version keeps the real one out of every test.
+        self.fake_claude_bin = self.fake_claude("2.1.341")
 
         # The world must sit outside every git work tree (spec section 9).
         probe = subprocess.run(["git", "-C", self.world, "rev-parse", "--is-inside-work-tree"],
@@ -251,16 +286,17 @@ class AgentEnvTest(unittest.TestCase):
             if os.path.exists(p):
                 os.chmod(p, mode)
 
-    def write_config(self, mode="agent", name=NAME, email=EMAIL, secrets=None):
+    def write_config(self, mode="agent", name=NAME, email=EMAIL, secrets=None, home=None, base=None,
+                     operator=None):
         cfg = {
             "schemaVersion": 1,
             "githubMode": mode,
             "git": {"authorName": name, "authorEmail": email},
             "paths": {
                 "root": self.root,
-                "operator": self.operator,
-                "base": self.world,
-                "home": os.path.join(self.world, "starlight-home"),
+                "operator": operator or self.operator,
+                "base": base or self.world,
+                "home": home or self.starlight_home,
                 "secrets": secrets or self.secrets,
                 "secretsFile": os.path.join(secrets or self.secrets, "test.secrets.env"),
             },
@@ -311,16 +347,83 @@ class AgentEnvTest(unittest.TestCase):
             TEAMS: "1",
             "STARLIGHT_AGENT": "[security]", "STARLIGHT_CARD": "9.9",
         })
+        env["PATH"] = self.fake_claude_bin + os.pathsep + env.get("PATH", "")
         return env
+
+    def fake_claude(self, version):
+        """A folder holding a `claude` that prints `<version> (Claude Code)` and does nothing else."""
+        fakebin = os.path.join(self.world, "fakeclaude-" + re.sub(r"[^0-9A-Za-z.-]", "_", version))
+        write(os.path.join(fakebin, "claude"),
+              '#!/bin/sh\ncase "$1" in --version|-v) echo "%s (Claude Code)"; exit 0;; esac\nexit 1\n' % version,
+              0o755)
+        return fakebin
+
+    # ----- the agent-only ssh-agent (card 0.18) ------------------------------
+
+    def require_unix_sockets(self):
+        """Skip (never fail) when this process may not bind a Unix socket: inside the sandbox."""
+        probe = os.path.join(self.world, "s.probe")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(probe)
+        except OSError:
+            self.skipTest(SOCKET_SKIP)
+        finally:
+            s.close()
+            if os.path.lexists(probe):
+                os.remove(probe)
+
+    def start_fixture_agent(self, keys=("id_auth", "id_signing")):
+        """The fixture's own agent-only ssh-agent at <operator>/agent-ssh/agent.sock, holding `keys`.
+        Started with the throwaway keys, as the operator would with `ssh-agent start`."""
+        self.require_unix_sockets()
+        self.assertLessEqual(len(self.socket.encode()), 103, "temporary socket path too long for macOS")
+        self.assertFalse(os.path.lexists(self.socket), "fixture: something is already at the socket path")
+        os.makedirs(self.agent_ssh, exist_ok=True)
+        os.chmod(self.agent_ssh, 0o700)
+        env = self.helper_env()
+        self.agent_proc = subprocess.Popen(["ssh-agent", "-D", "-a", self.socket], env=env,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+        self.addCleanup(self.stop_fixture_agent)
+        deadline = time.time() + 10
+        while not os.path.exists(self.socket):
+            if time.time() > deadline or self.agent_proc.poll() is not None:
+                self.fail("fixture ssh-agent did not create its socket")
+            time.sleep(0.05)
+        env["SSH_AUTH_SOCK"] = self.socket
+        for key in keys:
+            subprocess.run(["ssh-add", "-q", os.path.join(self.agent_dir, key)], env=env, check=True,
+                           capture_output=True, timeout=TIMEOUT)
+
+    def stop_fixture_agent(self):
+        if self.agent_proc is not None:
+            if self.agent_proc.poll() is None:
+                self.agent_proc.terminate()
+                try:
+                    self.agent_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.agent_proc.kill()
+                    self.agent_proc.wait()
+            self.agent_proc = None
+        if os.path.lexists(self.socket):
+            os.remove(self.socket)
+
+    def ensure_agent(self):
+        """Exec in agent and own modes needs the agent socket (spec 0.18 section 5.1). Start the
+        fixture agent unless a socket is already there (one the tool's `ssh-agent start` made)."""
+        if not os.path.lexists(self.socket):
+            self.start_fixture_agent()
 
     # ----- running things ----------------------------------------------------
 
-    def run_tool(self, *args, env=None):
+    def run_tool(self, *args, env=None, tool=None):
         """Run the tool in its own process group. On timeout, kill the whole
         group (the tool and every git, sh or hook process under it) and reap
-        it before failing, so a hook loop cannot outlive the test."""
+        it before failing, so a hook loop cannot outlive the test. `tool` runs
+        a copy of agent_env.py instead (card 0.18 criterion 1)."""
         require_tool()
-        proc = subprocess.Popen([sys.executable, TOOL] + list(args), cwd=self.world,
+        proc = subprocess.Popen([sys.executable, tool or TOOL] + list(args), cwd=self.world,
                                 env=env or self.parent_env(), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
@@ -342,7 +445,9 @@ class AgentEnvTest(unittest.TestCase):
         r = self.init()
         self.assertEqual(r.returncode, 0, "init failed: %s%s" % (r.stdout, r.stderr))
 
-    def exec_(self, *cmd, agent="[architect]", card="0.13", out=None, env=None):
+    def exec_(self, *cmd, agent="[architect]", card="0.13", out=None, env=None, agent_up=True):
+        if agent_up:
+            self.ensure_agent()
         return self.run_tool("exec", "--agent", agent, "--card", card, "--config", self.config,
                              "--out", out or self.out, "--", *cmd, env=env)
 
@@ -411,7 +516,8 @@ class AgentEnvTest(unittest.TestCase):
         if mode != "local":
             pins.update({
                 "gpg.format": "ssh", "gpg.ssh.program": "ssh-keygen",
-                "user.signingkey": os.path.join(self.agent_dir, "id_signing"),
+                # Card 0.18 criterion 13: the public copy; git signs through the agent socket.
+                "user.signingkey": os.path.join(self.out, "id_signing.pub"),
                 "gpg.ssh.allowedsignersfile": os.path.join(self.out, "allowed_signers"),
                 "commit.gpgsign": "true", "tag.gpgsign": "true",
             })
@@ -433,9 +539,10 @@ class AgentEnvTest(unittest.TestCase):
         return pins
 
     def expected_ssh_argv(self):
-        return ["ssh", "-F", "/dev/null", "-i", os.path.join(self.agent_dir, "id_auth"),
-                "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-                "-o", "UserKnownHostsFile=" + os.path.join(self.agent_dir, "known_hosts"),
+        # Card 0.18 section 5.1 and criterion 13: the .pub copy and the agent socket, no private key path.
+        return ["ssh", "-F", "/dev/null", "-i", os.path.join(self.out, "id_auth.pub"),
+                "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=" + self.socket,
+                "-o", "UserKnownHostsFile=" + os.path.join(self.out, "known_hosts"),
                 "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
 
 
@@ -451,7 +558,7 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
             expected = sorted({
                 "user.name": NAME, "user.email": EMAIL,
-                "user.signingkey": os.path.join(self.agent_dir, "id_signing"),
+                "user.signingkey": os.path.join(self.out, "id_signing.pub"),   # 0.18 criterion 13
                 "gpg.format": "ssh", "gpg.ssh.program": "ssh-keygen",
                 "gpg.ssh.allowedsignersfile": os.path.join(self.out, "allowed_signers"),
                 "commit.gpgsign": "true",
@@ -493,7 +600,8 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(sorted(m), ["files", "inputs", "modes", "schema"])
             self.assertEqual(m["schema"], 1)
             self.assertRegex(m["inputs"], r"^[0-9a-f]{64}$")
-            want = {"gitconfig", "allowed_signers"} | {"hooks/" + n for n in os.listdir(hooks)}
+            want = ({"gitconfig", "allowed_signers", "id_auth.pub", "id_signing.pub", "known_hosts"}   # 0.18 c7
+                    | {"hooks/" + n for n in os.listdir(hooks)})
             self.assertEqual(set(m["files"]), want)
             for rel, digest in m["files"].items():
                 self.assertEqual(digest, sha256_file(os.path.join(self.out, rel)), rel)
@@ -701,6 +809,7 @@ class TestAgentEnv(AgentEnvTest):
                     "STARLIGHT_AGENT": "[architect]",
                     "STARLIGHT_CARD": "0.13",
                     "HOME": self.home,
+                    "SSH_AUTH_SOCK": self.socket,   # 0.18 criterion 9: the agent socket, not removed
                 }
                 self.assertEqual({k: env.get(k) for k in want}, want)
                 self.assertEqual(self.pins_from(env), self.expected_pins(mode, email=email))
@@ -780,27 +889,24 @@ class TestAgentEnv(AgentEnvTest):
         self.assertEqual(self.signature(repo), "G")
 
     # 12 --------------------------------------------------------------------
+    # Changed by card 0.18 criterion 13: exec still never opens anything under
+    # paths.secrets, and now neither does signing (it goes through the agent socket).
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
     def test_ac12_exec_never_opens_the_secrets_folder(self):
         self.init_ok()
-        with self.subTest("secrets folder mode 000: exec -- true"):
-            os.chmod(self.secrets, 0)
-            try:
+        self.ensure_agent()
+        repo = self.make_repo()
+        os.chmod(self.secrets, 0)
+        try:
+            with self.subTest("secrets folder mode 000: exec -- true"):
                 r = self.exec_("true")
-            finally:
-                os.chmod(self.secrets, 0o700)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-        with self.subTest("no .pub, known_hosts 000: signed commit verifies"):
-            os.remove(os.path.join(self.agent_dir, "id_signing.pub"))
-            known = os.path.join(self.agent_dir, "known_hosts")
-            os.chmod(known, 0)
-            try:
-                repo = self.make_repo()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with self.subTest("secrets folder mode 000: signed commit verifies"):
                 r = self.commit(repo)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(self.signature(repo), "G")
-            finally:
-                os.chmod(known, 0o600)
+        finally:
+            os.chmod(self.secrets, 0o700)
 
     # 13 --------------------------------------------------------------------
     def test_ac13_role_trailers(self):
@@ -895,21 +1001,24 @@ class TestAgentEnv(AgentEnvTest):
         env = self.exec_env()
         argv = shlex.split(env.get("GIT_SSH_COMMAND", ""))
 
+        # Changed by card 0.18 criterion 13: the .pub copy in <out>, the agent
+        # socket and the <out> known_hosts replace the paths under paths.secrets.
         with self.subTest("GIT_SSH_COMMAND options"):
             def pair(flag, value):
                 return any(argv[i] == flag and argv[i + 1] == value for i in range(len(argv) - 1))
             self.assertTrue(pair("-F", "/dev/null"), argv)
-            self.assertTrue(pair("-i", os.path.join(self.agent_dir, "id_auth")), argv)
-            for opt in ("IdentitiesOnly=yes", "IdentityAgent=none", "StrictHostKeyChecking=yes",
-                        "UserKnownHostsFile=" + os.path.join(self.agent_dir, "known_hosts")):
+            self.assertTrue(pair("-i", os.path.join(self.out, "id_auth.pub")), argv)
+            for opt in ("IdentitiesOnly=yes", "IdentityAgent=" + self.socket, "StrictHostKeyChecking=yes",
+                        "UserKnownHostsFile=" + os.path.join(self.out, "known_hosts")):
                 self.assertTrue(pair("-o", opt), opt)
+            self.assertFalse([a for a in argv if self.secrets in a], "a path under paths.secrets")
 
         with self.subTest("ssh -G github.com: only the agent key, nothing from ~/.ssh/config"):
             self.assertEqual(argv[:1], ["ssh"])
             r = self.exec_(*(argv + ["-G", "github.com"]))
             self.assertEqual(r.returncode, 0, r.stderr)
             ids = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith("identityfile ")]
-            self.assertEqual(ids, [os.path.join(self.agent_dir, "id_auth")])
+            self.assertEqual(ids, [os.path.join(self.out, "id_auth.pub")])
             self.assertNotIn("fake_operator_key", r.stdout)
             self.assertNotIn("fakeoperator", r.stdout)
 
@@ -948,6 +1057,12 @@ class TestAgentEnv(AgentEnvTest):
         self.assertEqual(raw, json.dumps(data, indent=2) + "\n", "output is not json.dumps(indent=2) plus newline")
         return data
 
+    def assert_0_13_settings(self, data):
+        """The parts card 0.13 manages. Card 0.18 adds sandbox, permissions and env keys
+        (spec 0.18 criteria 1 and 4), so 0.13 checks compare these parts, not the whole file."""
+        self.assertEqual(data.get("attribution"), AGENT_SETTINGS["attribution"])
+        self.assertEqual(data.get("env", {}).get(TEAMS), "0")
+
     def test_ac16_claude_settings_merge(self):
         path = self.settings_path()
         bak = path + ".bak"
@@ -956,7 +1071,8 @@ class TestAgentEnv(AgentEnvTest):
             self.reset_settings()
             r = self.claude_settings()
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(self.read_settings(), AGENT_SETTINGS)
+            self.assert_0_13_settings(self.read_settings())
+        rendered = self.read_bytes(path).decode("utf-8")   # a fully up-to-date file, for --check below
 
         with self.subTest("a second run changes no byte"):
             before = (self.read_bytes(path), os.stat(path).st_mtime_ns)
@@ -974,9 +1090,12 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(r.returncode, 0, r.stderr)
             data = self.read_settings()
             self.assertEqual([k for k in data if k in original], list(original))
-            for k in ("model", "permissions", "zeta"):
+            for k in ("model", "zeta"):
                 self.assertEqual(data[k], original[k])
-            self.assertEqual(data["env"], {"FOO": "bar", "ZED": "1", TEAMS: "0"})
+            self.assertEqual(data["permissions"]["allow"], original["permissions"]["allow"])
+            self.assertIn("Read(./secrets/**)", data["permissions"]["deny"])
+            self.assertEqual({k: data["env"].get(k) for k in ("FOO", "ZED", TEAMS)},
+                             {"FOO": "bar", "ZED": "1", TEAMS: "0"})
             self.assertEqual(list(data["env"])[:2], ["FOO", "ZED"])
             self.assertEqual(data["attribution"], AGENT_SETTINGS["attribution"])
 
@@ -985,13 +1104,15 @@ class TestAgentEnv(AgentEnvTest):
                                                             "sessionUrl": True}}))
             r = self.claude_settings()
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(self.read_settings(), AGENT_SETTINGS)
+            self.assert_0_13_settings(self.read_settings())
 
         with self.subTest('keeps "attribution": false'):
             self.reset_settings(json.dumps({"attribution": False}))
             r = self.claude_settings()
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(self.read_settings(), {"attribution": False, "env": {TEAMS: "0"}})
+            data = self.read_settings()
+            self.assertIs(data["attribution"], False)
+            self.assertEqual(data["env"][TEAMS], "0")
 
         for label, content in (("invalid JSON", '{"model": '), ("not an object", "[]"),
                                ("env not an object", '{"env": "x"}'),
@@ -1017,7 +1138,7 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertFalse(os.path.exists(path))
 
-        up_to_date = json.dumps(AGENT_SETTINGS, indent=2) + "\n"
+        up_to_date = rendered
         with self.subTest("--check: up to date -> exit 0"):
             self.reset_settings(up_to_date, local=json.dumps({"env": {TEAMS: "0"}}))
             r = self.claude_settings("--check")
@@ -1269,6 +1390,1126 @@ class TestAgentEnv(AgentEnvTest):
                         os.remove(link)
                     else:
                         remove_tree(link)
+
+
+# ----- card 0.18: agent sandbox (specs/0.18-agent-sandbox.md) ---------------
+
+POLICY_REL = "tools/sandbox_policy.json"
+POLICY = os.path.join(LIBRARY, POLICY_REL)
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket")
+LIVENESS_HINT = "ssh-agent start"
+MIN_CLAUDE = "2.1.341"
+
+# Spec 0.18 section 5.2, verbatim: the rendered sandbox object before placeholders are replaced.
+SANDBOX_TEMPLATE = {
+    "enabled": True,
+    "failIfUnavailable": True,
+    "allowUnsandboxedCommands": False,
+    "autoAllowBashIfSandboxed": True,
+    "excludedCommands": [],
+    "filesystem": {
+        "allowWrite": [],
+        "denyWrite": [
+            "{operator}/starlight.config.json", "{operator}/progress.json",
+            "{operator}/agent-env", "{operator}/agent-ssh", "{operator}/privacy-digest.json",
+            "~/Library/LaunchAgents",
+        ],
+        "denyRead": [
+            "{base}", "{secrets}", "{home}",
+            "~/.gitconfig", "~/.config/git", "~/.ssh", "~/.gnupg", "~/.config/gh", "~/.netrc",
+            "~/Library/Keychains", "~/.zsh_history", "~/.bash_history",
+            "~/Documents", "~/Desktop", "~/Downloads", "~/Library/Mail", "~/Library/Messages",
+            "~/Library/Cookies", "~/Library/Safari",
+        ],
+        "allowRead": [],
+    },
+    "network": {
+        "allowedDomains": ["github.com:22", "github.com:443", "ssh.github.com:443", "api.github.com:443"],
+        "deniedDomains": [],
+        "allowUnixSockets": ["{agentSocket}"],
+        "allowAllUnixSockets": False,
+        "allowLocalBinding": False,
+    },
+    "credentials": {
+        "envVars": [
+            {"name": "GITHUB_TOKEN", "mode": "deny"}, {"name": "GH_ENTERPRISE_TOKEN", "mode": "deny"},
+            {"name": "ANTHROPIC_API_KEY", "mode": "deny"}, {"name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny"},
+            {"name": "NPM_TOKEN", "mode": "deny"}, {"name": "NUGET_API_KEY", "mode": "deny"},
+        ],
+    },
+}
+
+# Spec 0.18 section 5.3. Permission rules use //<absolute path>: "//" then the path without its leading "/".
+DENY_TEMPLATE = [
+    "Read(//{secrets}/**)", "Read(//{home}/**)", "Read(//{base}/**)", "Read(~/.gitconfig)",
+    "Read(~/.config/git/**)", "Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/Library/Keychains/**)",
+    "Read(~/.netrc)",
+    "Edit(//{operator}/starlight.config.json)", "Edit(//{operator}/progress.json)",
+    "Edit(//{operator}/agent-env/**)", "Edit(//{operator}/agent-ssh/**)",
+    "Edit(//{operator}/privacy-digest.json)", "Edit(~/Library/LaunchAgents/**)",
+    "Bash(sudo *)", "Bash(su *)", "Bash(security *)", "Bash(gh auth token*)",
+    "Bash(*push --force*)", "Bash(*push -f *)", "Bash(*push --force-with-lease*)", "Bash(*push --mirror*)",
+    "Bash(*push * +*)",
+]
+# Spec 0.18 section 5.3 and 5.7: the always-ask list (push, deletes with no backup).
+ASK_RULES = [
+    "Bash(git push*)", "Bash(git -C * push*)", "Bash(*agent_env.py exec * push*)",
+    "Bash(rm -r*)", "Bash(rm -fr*)", "Bash(rm -Rf*)", "Bash(git clean*)", "Bash(git -C * clean*)",
+    "Bash(git reset --hard*)", "Bash(git -C * reset --hard*)", "Bash(git checkout -- *)",
+    "Bash(git restore*)", "Bash(git -C * restore*)", "Bash(git stash drop*)", "Bash(git stash clear*)",
+    "Bash(git branch -D*)", "Bash(git -C * branch -D*)",
+]
+ALLOW_RULES = ["Edit(/**)"]
+ENV_TEMPLATE = {
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GH_TOKEN": GH_SENTINEL,
+    "NUGET_PACKAGES": "{root}/.cache/nuget", "DOTNET_CLI_HOME": "{root}/.cache/dotnet",
+    "npm_config_cache": "{root}/.cache/npm", "PIP_CACHE_DIR": "{root}/.cache/pip",
+}
+
+
+def load_privacy_scan():
+    """privacy_scan.py's patterns, imported without running it (it has no import-time side effects)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("privacy_scan_for_tests",
+                                                  os.path.join(LIBRARY, "tools", "privacy_scan.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def strings_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from strings_in(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from strings_in(v)
+
+
+class TestAgentSandbox(AgentEnvTest):
+    """Card 0.18 criteria 1 to 15 and 19 to 23 (spec section 10) for agent_env.py. Criterion 13 is the
+    change to ac01, ac06, ac12, ac15 and ac16 above; 14 and 15 are in test_privacy_scan.py and
+    test_sandbox_probe.py."""
+
+    LABEL = "org.starlightgrid.agent-ssh"
+
+    def setUp(self):
+        super().setUp()
+        # Test seams of spec 0.18 section 5.1.1: never the real ~/Library/LaunchAgents or launchctl.
+        self.launch_agents = os.path.join(self.world, "LaunchAgents")
+        os.makedirs(self.launch_agents)
+        self.plist = os.path.join(self.launch_agents, self.LABEL + ".plist")
+        self.launchctl_log = os.path.join(self.world, "launchctl.log")
+        self.not_loaded_flag = os.path.join(self.world, "launchctl-not-loaded")
+        self.launchctl = os.path.join(self.world, "fakebin-launchctl", "launchctl")
+        write(self.launchctl,
+              "#!/bin/sh\n"
+              "{ for a in \"$@\"; do printf '%%s\\t' \"$a\"; done; printf '\\n'; } >> %s\n"
+              "if [ \"$1\" = print ] && [ -e %s ]; then exit 1; fi\n"
+              "exit 0\n" % (shlex.quote(self.launchctl_log), shlex.quote(self.not_loaded_flag)), 0o755)
+        self.uid = os.getuid()
+        self.addCleanup(self.kill_socket_agents)
+
+    def launchctl_calls(self):
+        """Every call to the fake launchctl, as an argument list, in order."""
+        if not os.path.exists(self.launchctl_log):
+            return []
+        with open(self.launchctl_log, encoding="utf-8") as f:
+            return [l.rstrip("\n").split("\t")[:-1] for l in f if l.strip()]
+
+    def clear_launchctl_log(self):
+        if os.path.exists(self.launchctl_log):
+            os.remove(self.launchctl_log)
+
+    def set_loaded(self, loaded):
+        """The fake launchctl's `print` answers 0 (loaded) or 1 (not loaded)."""
+        if loaded and os.path.exists(self.not_loaded_flag):
+            os.remove(self.not_loaded_flag)
+        if not loaded:
+            write(self.not_loaded_flag, "")
+
+    def socket_agent_pids(self, sock=None):
+        """Pids of every process whose command line names the socket (an ssh-agent a test started)."""
+        sock = sock or self.socket
+        r = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True)
+        pids = []
+        for line in r.stdout.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            program = command.split(" ", 1)[0]
+            if sock in command and os.path.basename(program) == "ssh-agent" and pid.isdigit():
+                pids.append(int(pid))
+        return pids
+
+    def kill_socket_agents(self):
+        """Cleanup: end any ssh-agent still serving a socket in this test's world."""
+        for pid in self.socket_agent_pids(self.world):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def fake_bin(self, name, body):
+        """A folder holding one fake program, for putting first on PATH."""
+        d = os.path.join(self.world, "fakebin-" + name)
+        write(os.path.join(d, name), "#!/bin/sh\n" + body, 0o755)
+        return d
+
+    def env_with_path(self, *dirs):
+        env = self.parent_env()
+        env["PATH"] = os.pathsep.join(list(dirs) + [env["PATH"]])
+        return env
+
+    def values(self):
+        return {"root": self.root, "operator": self.operator, "base": self.world, "secrets": self.secrets,
+                "secretsFile": os.path.join(self.secrets, "test.secrets.env"), "home": self.starlight_home,
+                "agentSocket": self.socket}
+
+    def render(self, value):
+        if isinstance(value, str):
+            for k, v in self.values().items():
+                value = value.replace("//{%s}" % k, "//" + v.lstrip("/"))
+                value = value.replace("{%s}" % k, v)
+            return value
+        if isinstance(value, dict):
+            return {k: self.render(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.render(v) for v in value]
+        return value
+
+    def settings_path(self):
+        return os.path.join(self.root, ".claude", "settings.json")
+
+    def local_path(self):
+        return os.path.join(self.root, ".claude", "settings.local.json")
+
+    def read_bytes(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def settings(self):
+        with open(self.settings_path(), encoding="utf-8") as f:
+            return json.load(f)
+
+    def fresh_settings(self, content=None, local=None):
+        remove_tree(os.path.join(self.root, ".claude"))
+        if content is not None:
+            write(self.settings_path(), content)
+        if local is not None:
+            write(self.local_path(), local)
+
+    def claude_settings(self, *extra, env=None):
+        return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, *extra, env=env)
+
+    def ssh_agent(self, action, *extra, config=None, env=None):
+        """`agent_env.py ssh-agent <action>`, always with the two test seams (spec 0.18 section 5.1.1)."""
+        return self.run_tool("ssh-agent", action, "--config", config or self.config,
+                             "--launch-agents-dir", self.launch_agents, "--launchctl", self.launchctl,
+                             *extra, env=env)
+
+    def fingerprint(self, pub):
+        r = subprocess.run(["ssh-keygen", "-lf", pub], env=self.helper_env(), capture_output=True, text=True,
+                           check=True)
+        return r.stdout.split()[1]
+
+    def loaded_fingerprints(self):
+        env = self.helper_env()
+        env["SSH_AUTH_SOCK"] = self.socket
+        r = subprocess.run(["ssh-add", "-l"], env=env, capture_output=True, text=True, timeout=TIMEOUT)
+        return {l.split()[1] for l in r.stdout.splitlines() if len(l.split()) > 1}
+
+    def ssh_argv(self, env):
+        return shlex.split(env.get("GIT_SSH_COMMAND", ""))
+
+    # 1 ---------------------------------------------------------------------
+    def test_sb01_claude_settings_renders_the_sandbox_policy(self):
+        self.fresh_settings()
+        r = self.claude_settings()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sandbox = self.settings().get("sandbox")
+        self.assertIsInstance(sandbox, dict, "no sandbox object in settings.json")
+        with self.subTest("equal to spec section 5.2 with the config's paths"):
+            self.assertEqual(sandbox, self.render(SANDBOX_TEMPLATE))
+        with self.subTest("no placeholder left"):
+            self.assertFalse([t for t in strings_in(sandbox) if re.search(r"\{[A-Za-z]+\}", t)])
+        with self.subTest("the pinned values"):
+            self.assertEqual(sandbox.get("excludedCommands"), [])
+            self.assertEqual(sandbox.get("filesystem", {}).get("allowWrite"), [])
+            self.assertIs(sandbox.get("enabled"), True)
+            self.assertIs(sandbox.get("failIfUnavailable"), True)
+            self.assertIs(sandbox.get("allowUnsandboxedCommands"), False)
+            self.assertIs(sandbox.get("autoAllowBashIfSandboxed"), True)
+            self.assertIn("~/Library/LaunchAgents", sandbox.get("filesystem", {}).get("denyWrite", []))
+            net = sandbox.get("network", {})
+            self.assertIs(net.get("allowAllUnixSockets"), False)
+            self.assertIs(net.get("allowLocalBinding"), False)
+            self.assertEqual(net.get("allowUnixSockets"), [self.socket])
+            self.assertEqual(sorted(net.get("allowedDomains", [])),
+                             sorted(["github.com:22", "github.com:443", "ssh.github.com:443", "api.github.com:443"]))
+
+    def copy_tool_with_policy(self, change):
+        """A copy of agent_env.py next to a copy of sandbox_policy.json in which `change` was applied to
+        the object that holds autoAllowBashIfSandboxed. Returns the copied tool's path."""
+        self.assertTrue(os.path.isfile(POLICY), "%s not found (spec 0.18 section 5.2)" % POLICY_REL)
+        with open(POLICY, encoding="utf-8") as f:
+            policy = json.load(f)
+
+        def find(value):
+            if isinstance(value, dict):
+                if "autoAllowBashIfSandboxed" in value:
+                    return value
+                for v in value.values():
+                    hit = find(v)
+                    if hit is not None:
+                        return hit
+            elif isinstance(value, list):
+                for v in value:
+                    hit = find(v)
+                    if hit is not None:
+                        return hit
+            return None
+        sandbox = find(policy)
+        self.assertIsNotNone(sandbox, "the policy file has no autoAllowBashIfSandboxed key")
+        change(sandbox)
+        tools = os.path.join(self.world, "lib-copy", "tools")
+        remove_tree(os.path.dirname(tools))
+        os.makedirs(tools)
+        shutil.copy2(TOOL, os.path.join(tools, "agent_env.py"))
+        write(os.path.join(tools, os.path.basename(POLICY)), json.dumps(policy, indent=2) + "\n")
+        return os.path.join(tools, "agent_env.py")
+
+    def test_sb01_claude_settings_refuses_auto_allow_with_a_relaxed_policy(self):
+        claude_dir = os.path.join(self.root, ".claude")
+
+        def run(tool):
+            return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, tool=tool)
+
+        with self.subTest("control: an unchanged copy of the policy renders"):
+            self.fresh_settings()
+            r = run(self.copy_tool_with_policy(lambda sb: None))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIs(self.settings().get("sandbox", {}).get("autoAllowBashIfSandboxed"), True)
+
+        def unsandboxed(sb):
+            sb["allowUnsandboxedCommands"] = True
+
+        def no_fail(sb):
+            sb["failIfUnavailable"] = False
+
+        def excluded(sb):
+            sb["excludedCommands"] = ["git *"]
+
+        for label, change in (("allowUnsandboxedCommands true", unsandboxed),
+                              ("failIfUnavailable false", no_fail),
+                              ("excludedCommands not empty", excluded)):
+            with self.subTest("auto-allow with " + label + ": exit 2, nothing written"):
+                self.fresh_settings()
+                r = run(self.copy_tool_with_policy(lambda sb, c=change: (sb.update(autoAllowBashIfSandboxed=True),
+                                                                          c(sb))))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
+
+    # 2 ---------------------------------------------------------------------
+    def test_sb02_policy_file_is_clean(self):
+        self.assertTrue(os.path.isfile(POLICY), "%s not found (spec 0.18 section 5.2)" % POLICY_REL)
+        with open(POLICY, encoding="utf-8") as f:
+            text = f.read()
+        policy = json.loads(text)
+        self.assertIsInstance(policy, dict)
+        found = set()
+        for t in strings_in(policy):
+            for name in re.findall(r"\{([^{}]*)\}", t):
+                found.add(name)
+                self.assertIn(name, PLACEHOLDERS, "unknown placeholder {%s} in %r" % (name, t))
+            # An absolute path is a "/" run at the start of a value or after "(", "=", or a space
+            # that is not followed by a placeholder. "~/" and "{root}/x" are fine.
+            for m in re.finditer(r"(?:^|(?<=[(\s=,]))/+", t):
+                self.assertTrue(t[m.end():].startswith("{"), "absolute path in policy value %r" % t)
+        self.assertTrue(found, "the policy uses no placeholder at all")
+        scan = load_privacy_scan()
+        for label in ("email address", "personal path", "private IP", "token", "private key"):
+            hits = [m.group(0) for m in re.finditer(scan.PATTERNS[label], text)]
+            if label == "email address":
+                hits = [h for h in hits if not scan.ALLOWED_EMAIL.search(h)]
+            self.assertEqual(hits, [], label)
+        import getpass
+        user = getpass.getuser().lower()
+        host = socket.gethostname().split(".")[0].lower()
+        # The values themselves are never printed in a failure message.
+        self.assertFalse(len(user) > 2 and user in text.lower(), "the policy file contains the local user name")
+        self.assertFalse(len(host) > 2 and host in text.lower(), "the policy file contains this machine's name")
+
+    # 3 ---------------------------------------------------------------------
+    def test_sb03_claude_settings_refusals(self):
+        claude_dir = os.path.join(self.root, ".claude")
+        for label, kw in (("paths.secrets inside paths.root", {"secrets": os.path.join(self.root, "secrets")}),
+                          ("paths.home inside paths.root", {"home": os.path.join(self.root, "starlight-home")}),
+                          ("paths.base inside paths.root", {"base": os.path.join(self.root, "base")})):
+            with self.subTest(label):
+                self.fresh_settings()
+                self.write_config(**kw)
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
+        self.write_config()
+
+        def with_claude(version):
+            env = self.parent_env()
+            env["PATH"] = self.fake_claude(version) + os.pathsep + env["PATH"]
+            return env
+
+        for version in ("2.1.340", "2.1.4", "2.0.999", "1.9.500"):
+            with self.subTest("claude below %s refused" % MIN_CLAUDE, version=version):
+                self.fresh_settings()
+                r = self.claude_settings(env=with_claude(version))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
+                self.assertIn(MIN_CLAUDE, r.stdout + r.stderr)
+        for version in (MIN_CLAUDE, "2.1.400", "2.2.0", "3.0.0"):
+            with self.subTest("control: claude accepted", version=version):
+                self.fresh_settings()
+                r = self.claude_settings(env=with_claude(version))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("sandbox", self.settings())
+
+        with self.subTest("claude not on PATH: warns and succeeds"):
+            env = self.parent_env()
+            dirs = [d for d in env["PATH"].split(os.pathsep)
+                    if d and not os.path.exists(os.path.join(d, "claude"))]
+            env["PATH"] = os.pathsep.join(dirs)
+            needed = ("git", "ssh-keygen")
+            if not all(shutil.which(t, path=env["PATH"]) for t in needed):
+                self.skipTest("cannot build a PATH without claude that still has git and ssh-keygen")
+            self.fresh_settings()
+            r = self.claude_settings(env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("claude", (r.stdout + r.stderr).lower(), "no warning naming claude")
+            self.assertIn("sandbox", self.settings())
+
+    # 4 ---------------------------------------------------------------------
+    def test_sb04_permissions_and_env(self):
+        existing = {
+            "permissions": {"allow": ["Bash(ls *)"], "deny": ["Read(./private-notes/**)"],
+                            "ask": ["Bash(npm publish*)"],
+                            "blockReadsOutsideWorkingDirectories": False},
+            "env": {"FOO": "bar", "GH_TOKEN": "something-else", "PIP_CACHE_DIR": "elsewhere"},
+        }
+        self.fresh_settings(json.dumps(existing))
+        r = self.claude_settings()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = self.settings()
+        perms = data.get("permissions", {})
+        with self.subTest("both block* keys true (an existing false replaced)"):
+            self.assertIs(perms.get("blockReadsOutsideWorkingDirectories"), True)
+            self.assertIs(perms.get("blockWritesOutsideWorkingDirectories"), True)
+        with self.subTest("deny: every section 5.3 rule with // absolute paths, plus the existing one"):
+            deny = perms.get("deny", [])
+            for rule in self.render(DENY_TEMPLATE):
+                self.assertIn(rule, deny)
+            self.assertIn("Read(./private-notes/**)", deny)
+            self.assertIn("Read(/%s/**)" % self.secrets, deny)   # "//" + path without its leading "/"
+            self.assertIn("Edit(~/Library/LaunchAgents/**)", deny)
+            self.assertEqual(len(deny), len(set(deny)), "duplicate deny rules")
+        with self.subTest("allow: Edit(/**) added, the existing entry kept"):
+            allow = perms.get("allow", [])
+            for rule in ALLOW_RULES:
+                self.assertIn(rule, allow)
+            self.assertIn("Bash(ls *)", allow)
+            self.assertEqual(len(allow), len(set(allow)), "duplicate allow rules")
+        with self.subTest("ask: every always-ask rule of section 5.3, plus the existing one"):
+            ask = perms.get("ask", [])
+            for rule in ASK_RULES:
+                self.assertIn(rule, ask)
+            self.assertIn("Bash(npm publish*)", ask)
+            self.assertEqual(len(ask), len(set(ask)), "duplicate ask rules")
+        with self.subTest("env: managed keys set, unrelated kept"):
+            env = data.get("env", {})
+            want = self.render(ENV_TEMPLATE)
+            self.assertEqual({k: env.get(k) for k in want}, want)
+            self.assertEqual(env.get("FOO"), "bar")
+            self.assertEqual(env.get(TEAMS), "0")
+        with self.subTest("attribution and the teams guard still set"):
+            self.assertEqual(data.get("attribution"), AGENT_SETTINGS["attribution"])
+
+    # 5 ---------------------------------------------------------------------
+    def test_sb05_merge_safety(self):
+        path = self.settings_path()
+        with self.subTest("an existing sandbox with extra keys is replaced wholesale"):
+            self.fresh_settings(json.dumps({"sandbox": {"enabled": False, "extraKey": 1,
+                                                        "network": {"allowedDomains": ["example.com"]},
+                                                        "filesystem": {"allowWrite": ["/"]}}}))
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.settings().get("sandbox"), self.render(SANDBOX_TEMPLATE))
+
+        for label, content in (("sandbox a string", '{"sandbox": "on"}'), ("sandbox a list", '{"sandbox": []}'),
+                               ("sandbox true", '{"sandbox": true}'),
+                               ("permissions a list", '{"permissions": []}'),
+                               ("permissions a string", '{"permissions": "x"}'),
+                               ("permissions.deny a string", '{"permissions": {"deny": "Read(x)"}}'),
+                               ("permissions.deny an object", '{"permissions": {"deny": {}}}'),
+                               ("permissions.allow a string", '{"permissions": {"allow": "Edit(/**)"}}'),
+                               ("permissions.allow an object", '{"permissions": {"allow": {}}}'),
+                               ("permissions.ask a string", '{"permissions": {"ask": "Bash(git push*)"}}'),
+                               ("permissions.ask null", '{"permissions": {"ask": null}}')):
+            with self.subTest("exit 2, byte-identical: " + label):
+                self.fresh_settings(content)
+                r = self.claude_settings()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(self.read_bytes(path), content.encode("utf-8"))
+                self.assertFalse(os.path.exists(path + ".bak"))
+
+        with self.subTest("a second run changes no byte"):
+            self.fresh_settings()
+            self.assertEqual(self.claude_settings().returncode, 0)
+            before = (self.read_bytes(path), os.stat(path).st_mtime_ns)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(path), os.stat(path).st_mtime_ns), before)
+            self.assertFalse(os.path.exists(path + ".bak"))
+
+        with self.subTest(".bak: written before the first change, kept byte-identical after"):
+            first = json.dumps({"model": "example-model", "sandbox": {"enabled": False}})
+            self.fresh_settings(first)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.read_bytes(path + ".bak"), first.encode("utf-8"))
+            data = self.settings()
+            data["sandbox"]["enabled"] = False
+            write(path, json.dumps(data))
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.read_bytes(path + ".bak"), first.encode("utf-8"))
+            self.assertIs(self.settings()["sandbox"]["enabled"], True)
+
+    # 6 ---------------------------------------------------------------------
+    def test_sb06_check_flags_local_widening(self):
+        self.fresh_settings()
+        self.assertEqual(self.claude_settings().returncode, 0)
+        up_to_date = self.read_bytes(self.settings_path()).decode("utf-8")
+
+        with self.subTest("control: up to date, no local file -> 0"):
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        widening = [
+            ("sandbox.enabled", {"sandbox": {"enabled": True}}),
+            ("sandbox.network.allowedDomains", {"sandbox": {"network": {"allowedDomains": ["example.com"]}}}),
+            ("sandbox.filesystem.allowWrite", {"sandbox": {"filesystem": {"allowWrite": [self.world]}}}),
+            ("permissions.additionalDirectories", {"permissions": {"additionalDirectories": [self.world]}}),
+            ("blockReadsOutsideWorkingDirectories false",
+             {"permissions": {"blockReadsOutsideWorkingDirectories": False}}),
+            ("blockWritesOutsideWorkingDirectories false",
+             {"permissions": {"blockWritesOutsideWorkingDirectories": False}}),
+            ("permissions.allow Bash(git push*)", {"permissions": {"allow": ["Bash(git push*)"]}}),
+            ("permissions.allow Bash", {"permissions": {"allow": ["Bash"]}}),
+            ("permissions.allow Bash(rm -rf *) after another entry",
+             {"permissions": {"allow": ["Read(./docs/**)", "Bash(rm -rf *)"]}}),
+        ] + [("managed env " + k, {"env": {k: "local-value"}}) for k in ENV_TEMPLATE]
+        for label, local in widening:
+            with self.subTest("--check exits 1: " + label):
+                text = json.dumps(local)
+                self.fresh_settings(up_to_date, local=text)
+                r = self.claude_settings("--check")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.read_bytes(self.settings_path()), up_to_date.encode("utf-8"))
+                self.assertEqual(self.read_bytes(self.local_path()), text.encode("utf-8"))
+
+        for label, local in (("unrelated key", {"model": "example-model"}),
+                             ("unrelated env key", {"env": {"FOO": "1"}})):
+            with self.subTest("--check exits 0: " + label):
+                self.fresh_settings(up_to_date, local=json.dumps(local))
+                r = self.claude_settings("--check")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # 7 ---------------------------------------------------------------------
+    def test_sb07_init_copies_the_public_files(self):
+        self.init_ok()
+        names = ("id_auth.pub", "id_signing.pub", "known_hosts")
+        with self.subTest("copied, 0644, same bytes, in the manifest"):
+            files = self.manifest()["files"]
+            for n in names:
+                dst = os.path.join(self.out, n)
+                self.assertTrue(os.path.isfile(dst), n)
+                self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o644, n)
+                self.assertEqual(self.read_bytes(dst), self.read_bytes(os.path.join(self.agent_dir, n)), n)
+                self.assertEqual(files.get(n), sha256_file(dst), n)
+
+        with self.subTest("a changed source .pub makes init --check exit 1"):
+            for key in ("id_auth", "id_signing"):
+                os.remove(os.path.join(self.agent_dir, key))
+                os.remove(os.path.join(self.agent_dir, key + ".pub"))
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test-key-comment",
+                                "-f", os.path.join(self.agent_dir, key)],
+                               env=self.helper_env(), check=True, capture_output=True)
+                before = snapshot(self.out)
+                r = self.init("--check")
+                self.assertEqual(r.returncode, 1, "%s: %s%s" % (key, r.stdout, r.stderr))
+                self.assertEqual(snapshot(self.out), before)
+                self.init_ok()
+
+        with self.subTest("init opens no private key (private keys mode 000)"):
+            privates = [os.path.join(self.agent_dir, k) for k in ("id_auth", "id_signing")]
+            remove_tree(self.out)
+            for p in privates:
+                os.chmod(p, 0)
+            try:
+                r = self.init()
+            finally:
+                for p in privates:
+                    os.chmod(p, 0o600)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # 8 ---------------------------------------------------------------------
+    def test_sb08_no_secrets_path_in_the_agent_environment(self):
+        self.init_ok()
+        with self.subTest("no generated file contains paths.secrets"):
+            for dirpath, _, filenames in os.walk(self.out):
+                for n in filenames:
+                    p = os.path.join(dirpath, n)
+                    self.assertNotIn(self.secrets.encode(), self.read_bytes(p), os.path.relpath(p, self.out))
+        with self.subTest("no exec variable contains paths.secrets"):
+            env = self.exec_env()
+            self.assertEqual(sorted(k for k, v in env.items() if self.secrets in v), [])
+        with self.subTest("gitconfig user.signingKey is the .pub copy"):
+            items = dict(self.gitconfig_items(os.path.join(self.out, "gitconfig")))
+            self.assertEqual(items.get("user.signingkey"), os.path.join(self.out, "id_signing.pub"))
+
+    # 9 ---------------------------------------------------------------------
+    def test_sb09_ssh_command_and_agent_socket(self):
+        self.init_ok()
+        env = self.exec_env()   # the parent sets SSH_AUTH_SOCK to another socket
+        argv = self.ssh_argv(env)
+
+        def pair(flag, value):
+            return any(argv[i] == flag and argv[i + 1] == value for i in range(len(argv) - 1))
+        self.assertEqual(argv[:1], ["ssh"])
+        self.assertTrue(pair("-F", "/dev/null"), argv)
+        self.assertTrue(pair("-i", os.path.join(self.out, "id_auth.pub")), argv)
+        for opt in ("IdentitiesOnly=yes", "IdentityAgent=" + self.socket,
+                    "UserKnownHostsFile=" + os.path.join(self.out, "known_hosts"),
+                    "StrictHostKeyChecking=yes", "BatchMode=yes"):
+            self.assertTrue(pair("-o", opt), "%s missing from %s" % (opt, argv))
+        self.assertEqual(env.get("SSH_AUTH_SOCK"), self.socket)
+
+    # 10 --------------------------------------------------------------------
+    def test_sb10_proxy_command_only_for_a_local_socks_url(self):
+        self.init_ok()
+        marker = os.path.join(self.world, "proxy-shell-ran")
+        good = (("ALL_PROXY", "socks5h://localhost:4321", "localhost:4321"),
+                ("all_proxy", "socks5h://localhost:4321", "localhost:4321"),
+                ("ALL_PROXY", "socks5://127.0.0.1:4321", "127.0.0.1:4321"),
+                ("all_proxy", "socks5://127.0.0.1:4321", "127.0.0.1:4321"))
+        for var, value, hostport in good:
+            with self.subTest("ProxyCommand added", var=var, value=value):
+                parent = self.parent_env()
+                parent[var] = value
+                argv = self.ssh_argv(self.exec_env(env=parent))
+                self.assertEqual(argv[-2:], ["-o", "ProxyCommand=/usr/bin/nc -X 5 -x %s %%h %%p" % hostport])
+                self.assertEqual(argv[:-2], self.expected_ssh_argv())
+
+        bad = [None, "http://localhost:4321", "https://127.0.0.1:4321", "socks5://example.com:4321",
+               "socks5h://192.0.2.1:4321", "socks5://localhost", "socks5h://localhost:",
+               "socks5h://localhost:4321;touch %s" % marker, "socks5://localhost:4321 $(touch %s)" % marker,
+               "socks5://127.0.0.1:4321`touch %s`" % marker, "socks5h://localhost:43a1"]
+        for value in bad:
+            with self.subTest("no ProxyCommand", value=value):
+                parent = self.parent_env()
+                if value is not None:
+                    parent["ALL_PROXY"] = value
+                argv = self.ssh_argv(self.exec_env(env=parent))
+                self.assertFalse([a for a in argv if "ProxyCommand" in a or "nc" == a], argv)
+                self.assertEqual(argv, self.expected_ssh_argv())
+                self.assertFalse(os.path.exists(marker))
+
+    # 11 --------------------------------------------------------------------
+    def test_sb11_exec_checks_the_agent_is_alive(self):
+        self.init_ok()
+        marker = os.path.join(self.world, "ran-without-agent")
+        self.require_unix_sockets()
+
+        def refused(label):
+            r = self.exec_("touch", marker, agent_up=False)
+            self.assertEqual(r.returncode, 125, "%s: %s%s" % (label, r.stdout, r.stderr))
+            self.assertIn(LIVENESS_HINT, r.stdout + r.stderr, label)
+            self.assertFalse(os.path.exists(marker), "%s: the command ran" % label)
+
+        with self.subTest("agent mode, socket missing"):
+            refused("socket missing")
+        with self.subTest("own mode, socket missing"):
+            self.write_config(mode="own")
+            self.init_ok()
+            try:
+                refused("own mode, socket missing")
+            finally:
+                self.write_config()
+                self.init_ok()
+        with self.subTest("agent mode, a file (not an agent) at the socket path"):
+            os.makedirs(self.agent_ssh, exist_ok=True)
+            write(self.socket, "not a socket\n")
+            try:
+                refused("not a socket")
+            finally:
+                os.remove(self.socket)
+        for label, keys in (("agent answers but holds only id_auth", ("id_auth",)),
+                            ("agent answers but holds only id_signing", ("id_signing",))):
+            with self.subTest(label):
+                self.start_fixture_agent(keys=keys)
+                try:
+                    refused(label)
+                finally:
+                    self.stop_fixture_agent()
+        with self.subTest("both keys loaded: the command runs"):
+            self.start_fixture_agent()
+            try:
+                r = self.exec_("touch", marker, agent_up=False)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(os.path.exists(marker))
+            finally:
+                self.stop_fixture_agent()
+                if os.path.exists(marker):
+                    os.remove(marker)
+        with self.subTest("local mode never checks"):
+            self.write_config(mode="local", email="local@example.invalid")
+            self.init_ok()
+            r = self.exec_("touch", marker, agent_up=False)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(os.path.exists(marker))
+
+    # 12 --------------------------------------------------------------------
+    def stop_tool_agent(self):
+        """Cleanup: stop through the tool. kill_socket_agents (setUp) ends anything left over."""
+        self.ssh_agent("stop")
+
+    def logging_bin(self, name, then):
+        """A folder holding a fake `name` that logs its arguments (one call per line, tab after each
+        argument) and then runs `then`. Returns (folder, log path)."""
+        log = os.path.join(self.world, name + ".log")
+        body = ("{ for a in \"$@\"; do printf '%%s\\t' \"$a\"; done; printf '\\n'; } >> %s\n%s\n"
+                % (shlex.quote(log), then))
+        return self.fake_bin(name, body), log
+
+    def read_log(self, log):
+        if not os.path.exists(log):
+            return []
+        with open(log, encoding="utf-8") as f:
+            return [l.rstrip("\n").split("\t")[:-1] for l in f if l.strip()]
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
+    def test_sb12_ssh_agent_start_stop_status_without_the_launch_agent(self):
+        self.require_unix_sockets()
+        self.init_ok()
+        self.addCleanup(self.stop_tool_agent)
+        self.assertEqual(os.listdir(self.launch_agents), [], "fixture: the LaunchAgent folder is not empty")
+        real_ssh_add = shutil.which("ssh-add", path=base_environ().get("PATH", ""))
+        self.assertTrue(real_ssh_add, "fixture: ssh-add not found")
+        fakebin, add_log = self.logging_bin("ssh-add", 'exec %s "$@"' % shlex.quote(real_ssh_add))
+        env = self.env_with_path(fakebin)
+        want = {self.fingerprint(os.path.join(self.agent_dir, k + ".pub")) for k in ("id_auth", "id_signing")}
+
+        with self.subTest("start: 0700 folder, socket, both keys loaded"):
+            r = self.ssh_agent("start", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(stat.S_IMODE(os.stat(self.agent_ssh).st_mode), 0o700)
+            self.assertTrue(stat.S_ISSOCK(os.stat(self.socket).st_mode), "no socket at agent-ssh/agent.sock")
+            self.assertTrue(want <= self.loaded_fingerprints(), "both agent keys are not loaded")
+
+        with self.subTest("keys loaded with no lifetime: ssh-add from PATH, never -t"):
+            calls = self.read_log(add_log)
+            loaded = {os.path.basename(a) for c in calls for a in c
+                      if a in (os.path.join(self.agent_dir, "id_auth"), os.path.join(self.agent_dir, "id_signing"))}
+            self.assertEqual(loaded, {"id_auth", "id_signing"},
+                             "start did not run the ssh-add on PATH with both agent keys")
+            for c in calls:
+                self.assertFalse([a for a in c if re.match(r"-[A-Za-z]*t", a)], "ssh-add called with -t: %r" % c)
+
+        with self.subTest("status exits 0"):
+            r = self.ssh_agent("status", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        running = "`ssh-agent start` left no socket at agent-ssh/agent.sock"
+        with self.subTest("second start while running: exit 0, nothing changes"):
+            self.assertTrue(os.path.exists(self.socket), running)
+            before = (os.stat(self.socket).st_ino, snapshot(self.agent_ssh), self.socket_agent_pids())
+            r = self.ssh_agent("start", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((os.stat(self.socket).st_ino, snapshot(self.agent_ssh), self.socket_agent_pids()),
+                             before)
+
+        with self.subTest("signed commit verifies with the private keys at mode 000"):
+            self.assertTrue(os.path.exists(self.socket), running)
+            privates = [os.path.join(self.agent_dir, k) for k in ("id_auth", "id_signing")]
+            for p in privates:
+                os.chmod(p, 0)
+            try:
+                repo = self.make_repo()
+                r = self.commit(repo)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.signature(repo), "G")
+            finally:
+                for p in privates:
+                    os.chmod(p, 0o600)
+
+        with self.subTest("stop removes the socket; status exits 1"):
+            r = self.ssh_agent("stop", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(self.socket))
+            r = self.ssh_agent("status", env=env)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+        with self.subTest("no launchctl bootstrap or bootout without the LaunchAgent"):
+            self.assertEqual([c for c in self.launchctl_calls() if c[:1] in (["bootstrap"], ["bootout"])], [])
+
+        with self.subTest("socket path over 103 bytes: exit 2"):
+            long_operator = os.path.join(self.world, "o" * 90)
+            long_socket = os.path.join(long_operator, "agent-ssh", "agent.sock")
+            self.assertGreater(len(long_socket.encode()), 103)
+            other = os.path.join(self.world, "long-config.json")
+            saved = self.config
+            self.config = other
+            self.write_config(operator=long_operator)
+            self.config = saved
+            r = self.ssh_agent("start", config=other, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertNotIn("invalid choice", r.stdout + r.stderr, "exit 2 came from argparse, not the path check")
+            self.assertFalse(os.path.lexists(long_socket))
+
+    # 19 to 23: the LaunchAgent (spec 0.18 section 5.1.1) --------------------
+
+    def use_operator_in_root(self):
+        """As on the workshop: <operator> inside <root>, so "no path under paths.root except the socket and
+        its folder" means something. A short name keeps the socket within 103 bytes."""
+        self.operator = os.path.join(self.root, "o")
+        self.agent_ssh = os.path.join(self.operator, "agent-ssh")
+        self.socket = os.path.join(self.agent_ssh, "agent.sock")
+        os.makedirs(self.operator, exist_ok=True)
+        self.assertLessEqual(len(self.socket.encode()), 103, "fixture: temporary socket path too long")
+        self.write_config()
+
+    def install(self, *extra, env=None):
+        return self.ssh_agent("install", *extra, env=env)
+
+    def install_ok(self):
+        """Install from scratch (print reports not loaded), then let print report loaded; log cleared."""
+        self.set_loaded(False)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, "ssh-agent install failed: %s%s" % (r.stdout, r.stderr))
+        self.set_loaded(True)
+        self.clear_launchctl_log()
+
+    def read_plist(self):
+        with open(self.plist, "rb") as f:
+            return plistlib.load(f)
+
+    def start_stop_calls(self):
+        return [c for c in self.launchctl_calls() if c[:1] in (["bootstrap"], ["bootout"])]
+
+    def bootout_call(self):
+        return ["bootout", "gui/%d/%s" % (self.uid, self.LABEL)]
+
+    def bootstrap_call(self):
+        return ["bootstrap", "gui/%d" % self.uid, self.plist]
+
+    def script_commands(self, script):
+        """The script's simple commands as token lists (split per line, then at ; & | && || < > { } ( )),
+        with $S and ${S} replaced by the value the script assigns to S. Returns (commands, all tokens)."""
+        commands, assigned = [], {}
+        for line in script.splitlines():
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            current = []
+            for tok in lex:
+                if tok in ("{", "}") or (tok and set(tok) <= set("();<>|&")):
+                    if current:
+                        commands.append(current)
+                    current = []
+                else:
+                    current.append(tok)
+            if current:
+                commands.append(current)
+        for c in commands:
+            if len(c) == 1:
+                m = re.match(r"^([A-Za-z_]\w*)=(.*)$", c[0])
+                if m:
+                    assigned[m.group(1)] = m.group(2)
+
+        def expand(tok):
+            return re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: assigned.get(m.group(1), m.group(0)), tok)
+        commands = [[expand(t) for t in c] for c in commands]
+        return commands, [t for c in commands for t in c]
+
+    def program(self, command):
+        """(leading NAME=value assignments as a dict, the rest of the command)."""
+        env, i = {}, 0
+        while i < len(command) and re.match(r"^[A-Za-z_]\w*=", command[i]):
+            k, _, v = command[i].partition("=")
+            env[k] = v
+            i += 1
+        return env, command[i:]
+
+    def test_sb19_ssh_agent_install_writes_the_launch_agent(self):
+        self.use_operator_in_root()
+        self.set_loaded(False)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.isfile(self.plist), "no %s.plist in --launch-agents-dir" % self.LABEL)
+        self.assertEqual(os.listdir(self.launch_agents), [self.LABEL + ".plist"])
+        self.assertEqual(stat.S_IMODE(os.stat(self.plist).st_mode), 0o644)
+        plist = self.read_plist()
+
+        with self.subTest("plist keys"):
+            self.assertEqual(plist.get("Label"), self.LABEL)
+            args = plist.get("ProgramArguments")
+            self.assertIsInstance(args, list)
+            self.assertEqual(args[0:2], ["/bin/sh", "-c"])
+            self.assertEqual(len(args), 3, "ProgramArguments is /bin/sh, -c and one script")
+            self.assertIs(plist.get("RunAtLoad"), True)
+            self.assertIs(plist.get("KeepAlive"), True)
+            self.assertEqual(plist.get("ThrottleInterval"), 10)
+            self.assertEqual(plist.get("StandardOutPath"), "/dev/null")
+            self.assertEqual(plist.get("StandardErrorPath"), "/dev/null")
+            self.assertEqual(plist.get("EnvironmentVariables"), {"PATH": "/usr/bin:/bin"})
+
+        script = plist["ProgramArguments"][2]
+        commands, tokens = self.script_commands(script)
+        auth = os.path.join(self.secrets, "agent", "id_auth")
+        signing = os.path.join(self.secrets, "agent", "id_signing")
+
+        with self.subTest("ssh-agent line: /usr/bin/ssh-agent -D -a <socket>"):
+            agents = [self.program(c)[1] for c in commands if self.program(c)[1][:1] == ["/usr/bin/ssh-agent"]]
+            self.assertEqual(agents, [["/usr/bin/ssh-agent", "-D", "-a", self.socket]])
+
+        with self.subTest("ssh-add line: /usr/bin/ssh-add -q <secrets>/agent/id_auth <secrets>/agent/id_signing"):
+            adds = [self.program(c) for c in commands if self.program(c)[1][:1] == ["/usr/bin/ssh-add"]]
+            self.assertEqual([a[1] for a in adds], [["/usr/bin/ssh-add", "-q", auth, signing]])
+            self.assertEqual(adds[0][0].get("SSH_AUTH_SOCK"), self.socket)
+
+        with self.subTest("no -t, no com.openssh.ssh-agent"):
+            self.assertNotIn("-t", tokens, "a key lifetime in the login script")
+            self.assertNotIn("com.openssh.ssh-agent", script)
+
+        with self.subTest("no other socket, nothing else from the workshop root"):
+            allowed = {self.socket, self.agent_ssh}
+            for t in tokens:
+                for piece in re.split(r"[=:]", t):
+                    if piece.endswith(".sock"):
+                        self.assertIn(piece, allowed, "another socket in the script")
+                    if piece == self.root or piece.startswith(self.root + os.sep):
+                        self.assertIn(piece, allowed, "a path under paths.root other than the socket and folder")
+
+        with self.subTest("launchctl: bootout, then bootstrap gui/<uid> <plist>"):
+            calls = self.launchctl_calls()
+            self.assertIn(self.bootout_call(), calls)
+            self.assertIn(self.bootstrap_call(), calls)
+            self.assertLess(calls.index(self.bootout_call()), calls.index(self.bootstrap_call()))
+
+    def test_sb20_launch_agent_idempotence_and_checks(self):
+        self.install_ok()
+        before = (self.read_bytes(self.plist), os.stat(self.plist).st_mtime_ns)
+
+        with self.subTest("second install, unchanged and loaded: no write, no bootout or bootstrap"):
+            r = self.install()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(self.plist), os.stat(self.plist).st_mtime_ns), before)
+            self.assertEqual(self.start_stop_calls(), [])
+
+        with self.subTest("install --check: up to date -> 0"):
+            r = self.install("--check")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        with self.subTest("install --check: print reports not loaded -> 1, nothing written"):
+            self.set_loaded(False)
+            self.clear_launchctl_log()
+            try:
+                r = self.install("--check")
+            finally:
+                self.set_loaded(True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(self.plist), os.stat(self.plist).st_mtime_ns), before)
+            self.assertEqual(self.start_stop_calls(), [])
+
+        with self.subTest("install --check: plist edited -> 1, nothing written"):
+            data = self.read_plist()
+            data["ThrottleInterval"] = 11
+            with open(self.plist, "wb") as f:
+                plistlib.dump(data, f)
+            edited = self.read_bytes(self.plist)
+            self.clear_launchctl_log()
+            r = self.install("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.read_bytes(self.plist), edited)
+            self.assertEqual(self.start_stop_calls(), [])
+            os.remove(self.plist)
+            self.install_ok()
+
+        with self.subTest("install --check: plist missing -> 1, nothing written"):
+            os.remove(self.plist)
+            self.clear_launchctl_log()
+            r = self.install("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(self.plist))
+            self.assertEqual(self.start_stop_calls(), [])
+
+        with self.subTest("install: plist path is a symlink -> 2, nothing written"):
+            target = os.path.join(self.world, "elsewhere.plist")
+            write(target, "not touched\n")
+            if os.path.lexists(self.plist):
+                os.remove(self.plist)
+            os.symlink(target, self.plist)
+            self.clear_launchctl_log()
+            r = self.install()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertTrue(os.path.islink(self.plist))
+            self.assertEqual(os.readlink(self.plist), target)
+            self.assertEqual(self.read_bytes(target), b"not touched\n")
+            self.assertEqual(self.start_stop_calls(), [])
+            os.remove(self.plist)
+
+        with self.subTest("uninstall --check: 1 while the plist exists"):
+            self.install_ok()
+            r = self.ssh_agent("uninstall", "--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertTrue(os.path.isfile(self.plist))
+            self.assertEqual(self.start_stop_calls(), [])
+
+        with self.subTest("uninstall: bootout, plist removed"):
+            r = self.ssh_agent("uninstall")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(self.bootout_call(), self.launchctl_calls())
+            self.assertFalse(os.path.lexists(self.plist))
+
+        with self.subTest("uninstall --check: 0 after; second uninstall: 0"):
+            r = self.ssh_agent("uninstall", "--check")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = self.ssh_agent("uninstall")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(self.plist))
+
+    def test_sb21_install_and_start_refuse_a_key_with_a_passphrase(self):
+        for key in ("id_auth", "id_signing"):
+            with self.subTest(key=key):
+                path = os.path.join(self.agent_dir, key)
+                saved = {p: self.read_bytes(p) for p in (path, path + ".pub")}
+                for p in saved:
+                    os.remove(p)
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "fixture-passphrase-not-a-secret",
+                                "-C", "test-key-comment", "-f", path],
+                               env=self.helper_env(), check=True, capture_output=True)
+                try:
+                    self.init_ok()
+                    self.clear_launchctl_log()
+                    for action in ("install", "start"):
+                        r = self.ssh_agent(action)
+                        out = r.stdout + r.stderr
+                        self.assertEqual(r.returncode, 2, "%s: %s" % (action, out))
+                        self.assertNotIn("invalid choice", out, "exit 2 came from argparse")
+                        self.assertIn(key.split("_", 1)[1], out.lower(), "%s does not name the key's role" % action)
+                        self.assertNotIn(self.agent_dir, out, "%s names the key by path" % action)
+                        self.assertNotIn("fixture-passphrase-not-a-secret", out)
+                        self.assertFalse(os.path.lexists(self.plist), "%s wrote a plist" % action)
+                        self.assertEqual(self.launchctl_calls(), [], "%s called launchctl" % action)
+                        self.assertFalse(os.path.lexists(self.socket), "%s left a socket" % action)
+                        self.assertEqual(self.socket_agent_pids(), [], "%s left an ssh-agent running" % action)
+                finally:
+                    for p, data in saved.items():
+                        with open(p, "wb") as f:
+                            f.write(data)
+                    os.chmod(path, 0o600)
+
+    def wait_for(self, condition, seconds=15):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if condition():
+                return True
+            time.sleep(0.1)
+        return condition()
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
+    def test_sb22_the_login_script_works(self):
+        self.require_unix_sockets()
+        self.use_operator_in_root()
+        self.set_loaded(False)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, "ssh-agent install failed: %s%s" % (r.stdout, r.stderr))
+        script = self.read_plist()["ProgramArguments"][2]
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.home, "LANG": "C", "LC_ALL": "C"}
+        want = {self.fingerprint(os.path.join(self.agent_dir, k + ".pub")) for k in ("id_auth", "id_signing")}
+
+        def end_group(proc):
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+        with self.subTest("the script brings up the socket with both keys"):
+            proc = subprocess.Popen(["/bin/sh", "-c", script], env=env, cwd=self.world, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.addCleanup(end_group, proc)
+            up = self.wait_for(lambda: proc.poll() is not None or (os.path.exists(self.socket)
+                                                                     and want <= self.loaded_fingerprints()))
+            self.assertTrue(up and proc.poll() is None, "the script exited or did not load both keys")
+            self.assertTrue(want <= self.loaded_fingerprints())
+
+        with self.subTest("killing the script's ssh-agent ends the script"):
+            pids = self.socket_agent_pids()
+            self.assertEqual(len(pids), 1, "expected one ssh-agent on the socket")
+            os.kill(pids[0], signal.SIGTERM)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.fail("the script kept running after its ssh-agent ended")
+
+        with self.subTest("a key unreadable: the script exits 1 and leaves no agent running"):
+            signing = os.path.join(self.agent_dir, "id_signing")
+            os.chmod(signing, 0)
+            try:
+                proc = subprocess.Popen(["/bin/sh", "-c", script], env=env, cwd=self.world,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+                self.addCleanup(end_group, proc)
+                try:
+                    code = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    code = None
+                self.assertEqual(code, 1)
+                self.assertTrue(self.wait_for(lambda: self.socket_agent_pids() == [], 5),
+                                "an ssh-agent is still running on the socket")
+            finally:
+                os.chmod(signing, 0o600)
+
+    def test_sb23_start_and_stop_use_launchctl_when_installed(self):
+        self.install_ok()
+        fakebin, spawn_log = self.logging_bin("ssh-agent", "exit 1")
+        env = self.env_with_path(fakebin)
+
+        with self.subTest("start, not loaded: launchctl bootstrap, no ssh-agent spawned"):
+            self.set_loaded(False)
+            self.clear_launchctl_log()
+            # The exit code is not pinned: spec 0.18 section 5.1 does not say whether start waits for the socket.
+            self.ssh_agent("start", env=env)
+            self.assertIn(self.bootstrap_call(), self.launchctl_calls())
+            self.assertEqual(self.read_log(spawn_log), [], "start ran ssh-agent itself")
+            self.assertEqual(self.socket_agent_pids(), [], "start ran ssh-agent itself")
+
+        with self.subTest("start, loaded: no bootstrap, no ssh-agent spawned"):
+            self.set_loaded(True)
+            self.clear_launchctl_log()
+            self.ssh_agent("start", env=env)
+            self.assertNotIn("bootstrap", [c[0] for c in self.launchctl_calls() if c])
+            self.assertEqual(self.read_log(spawn_log), [], "start ran ssh-agent itself")
+            self.assertEqual(self.socket_agent_pids(), [], "start ran ssh-agent itself")
+
+        with self.subTest("stop: launchctl bootout, the plist stays"):
+            self.clear_launchctl_log()
+            r = self.ssh_agent("stop", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(self.bootout_call(), self.launchctl_calls())
+            self.assertTrue(os.path.isfile(self.plist), "stop removed the plist (that is uninstall)")
+            self.assertEqual(self.read_log(spawn_log), [])
 
 
 if __name__ == "__main__":
