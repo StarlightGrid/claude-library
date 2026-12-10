@@ -393,10 +393,10 @@ class AgentEnvTest(unittest.TestCase):
     def write_manifest(self, data):
         write(os.path.join(self.out, "manifest.json"), json.dumps(data))
 
-    def expected_pins(self, mode="agent"):
+    def expected_pins(self, mode="agent", email=EMAIL):
         pins = {
-            "user.name": NAME, "user.email": EMAIL, "author.name": NAME, "author.email": EMAIL,
-            "committer.name": NAME, "committer.email": EMAIL, "credential.helper": "",
+            "user.name": NAME, "user.email": email, "author.name": NAME, "author.email": email,
+            "committer.name": NAME, "committer.email": email, "credential.helper": "",
             "core.hookspath": os.path.join(self.out, "hooks"),
         }
         if mode != "local":
@@ -561,7 +561,7 @@ class TestAgentEnv(AgentEnvTest):
         env = self.exec_env()
         with self.subTest("GIT_SSH_COMMAND is false; no signing pins"):
             self.assertEqual(env.get("GIT_SSH_COMMAND"), "false")
-            self.assertEqual(self.pins_from(env), self.expected_pins("local"))
+            self.assertEqual(self.pins_from(env), self.expected_pins("local", email="local@example.invalid"))
 
         with self.subTest("an unsigned commit with trailers still works"):
             repo = self.make_repo()
@@ -693,7 +693,7 @@ class TestAgentEnv(AgentEnvTest):
                     "HOME": self.home,
                 }
                 self.assertEqual({k: env.get(k) for k in want}, want)
-                self.assertEqual(self.pins_from(env), self.expected_pins(mode))
+                self.assertEqual(self.pins_from(env), self.expected_pins(mode, email=email))
                 self.assertEqual(shlex.split(env["GIT_SSH_COMMAND"]), self.expected_ssh_argv())
         with self.subTest("--card none"):
             self.assertEqual(self.exec_env(card="none").get("STARLIGHT_CARD"), "none")
