@@ -23,10 +23,10 @@ spec section 9). Criterion 17 is a manual check by the operator (a live
 Claude session) and has no test here. A few tests named s3_ and s7_ pin rules
 from spec sections 3 and 7 that the criteria rely on.
 
-Card 0.18 (agent sandbox) tests are named sb01_ to sb28_ after the criteria in
+Card 0.18 (agent sandbox) tests are named sb01_ to sb30_ after the criteria in
 specs/0.18-agent-sandbox.md section 10 (16, 17, 18, 24 and 25 are live checks,
-not tested here; 26 to 28 and the changes to 1, 3 and 6 come from the spec's
-amendment of 2026-12-10). Its criterion 13 changes the 0.13 private-key assertions
+not tested here; 26 to 30 and the changes to 1, 3 and 6 come from the spec's
+two amendments of 2026-12-10). Its criterion 13 changes the 0.13 private-key assertions
 (ac12, ac15, and the shared expectations used by ac01 and ac06) into the .pub
 copy and agent-socket assertions, and the 0.13 settings checks in ac16 compare
 only the parts 0.13 manages. Under 0.18, exec in agent and own modes needs the
@@ -1499,7 +1499,7 @@ def strings_in(value):
 
 
 class TestAgentSandbox(AgentEnvTest):
-    """Card 0.18 criteria 1 to 15, 19 to 23 and 26 to 28 (spec section 10) for agent_env.py. Criterion 13 is the
+    """Card 0.18 criteria 1 to 15, 19 to 23 and 26 to 30 (spec section 10) for agent_env.py. Criterion 13 is the
     change to ac01, ac06, ac12, ac15 and ac16 above; 14 and 15 are in test_privacy_scan.py and
     test_sandbox_probe.py."""
 
@@ -1979,6 +1979,12 @@ class TestAgentSandbox(AgentEnvTest):
             ("permissions.allow NotebookEdit(~/n.ipynb)", "permissions.allow", allow("NotebookEdit(~/n.ipynb)")),
             ("permissions.allow WebFetch(domain:example.com)", "permissions.allow",
              allow("WebFetch(domain:example.com)")),
+            # Second amendment, 2026-12-10: Read outside the root, a bare Read, a bare WebFetch.
+            ("permissions.allow Read(//<outside root>/**)", "permissions.allow",
+             allow("Read(/%s/**)" % os.path.join(self.world, "elsewhere"))),
+            ("permissions.allow Read(~/x)", "permissions.allow", allow("Read(~/x)")),
+            ("permissions.allow Read", "permissions.allow", allow("Read")),
+            ("permissions.allow WebFetch", "permissions.allow", allow("WebFetch")),
         ]
 
     def assert_names(self, out, filename, key):
@@ -2046,6 +2052,9 @@ class TestAgentSandbox(AgentEnvTest):
         for label, local in (("unrelated key", {"model": "example-model"}),
                              ("unrelated env key", {"env": {"FOO": "1"}}),
                              ("Edit(/src/**) in permissions.allow", {"permissions": {"allow": ["Edit(/src/**)"]}}),
+                             ("Read(/src/**) in permissions.allow", {"permissions": {"allow": ["Read(/src/**)"]}}),
+                             ("Edit(//<root>/src/**) in permissions.allow",
+                              {"permissions": {"allow": ["Edit(/%s/src/**)" % self.root]}}),
                              ("defaultMode acceptEdits", {"permissions": {"defaultMode": "acceptEdits"}})):
             for extra in ((), ("--check",)):
                 with self.subTest("%s exits 0: %s" % ("--check" if extra else "a run", label)):
@@ -2694,6 +2703,8 @@ class TestAgentSandbox(AgentEnvTest):
         def allow(rule):
             return lambda d: d.setdefault("permissions", {}).setdefault("allow", []).append(rule)
         for label, add in (("Edit(/src/**) in permissions.allow", allow("Edit(/src/**)")),
+                           ("Read(/src/**) in permissions.allow", allow("Read(/src/**)")),
+                           ("Edit(//<root>/src/**) in permissions.allow", allow("Edit(/%s/src/**)" % self.root)),
                            ("Read(./docs/**) in permissions.allow", allow("Read(./docs/**)")),
                            ("defaultMode acceptEdits", perm("defaultMode", "acceptEdits"))):
             for extra in ((), ("--check",)):
@@ -2750,7 +2761,8 @@ class TestAgentSandbox(AgentEnvTest):
 
     def test_sb28_paths_ssh_cannot_take_are_refused(self):
         marker = os.path.join(self.world, "ran-with-a-bad-path")
-        for label, name in (("a space", "op x"), ("a %", "op%x")):
+        for label, name in (("a space", "op x"), ("a %", "op%x"), ("a single quote", "op'x"),
+                            ("a double quote", 'op"x'), ("a tab", "op\tx")):
             operator = os.path.join(self.world, name)
             os.makedirs(operator)
             config = self.config_with_operator(operator)
@@ -2766,7 +2778,10 @@ class TestAgentSandbox(AgentEnvTest):
                 out = r.stdout + r.stderr
                 self.assertEqual(r.returncode, code, "%s: %s" % (action, out))
                 self.assertNotIn("invalid choice", out, "%s: exit came from argparse, not the path check" % action)
-                self.assertIn("space or %", out, "%s: the refusal does not say why" % action)
+                # A tab may also be caught by the config check for control characters (spec 0.13).
+                reasons = ("space or %", "control character") if "\t" in name else ("space or %",)
+                self.assertTrue(any(x in out for x in reasons),
+                                "%s: the refusal does not say why: %r" % (action, out))
                 self.assertTrue(any(k in out for k in keys),
                                 "%s: the message names none of %s" % (action, ", ".join(keys)))
                 self.assertNotIn(operator, out, "%s: the message prints the path's value" % action)
@@ -2794,6 +2809,134 @@ class TestAgentSandbox(AgentEnvTest):
                     self.assertEqual(self.start_stop_calls(), [], "launchctl bootstrap or bootout was called")
                     self.assertEqual(self.socket_agent_pids(sock), [], "an ssh-agent was started")
 
+
+    # 29 and 30: the second amendment of 2026-12-10 ---------------------------
+
+    def ps_logging_bin(self):
+        """A fake `ps` first on PATH: it logs its arguments and whether COLUMNS is set (one call per
+        line), then runs the real ps with the same arguments. Returns (folder, log path)."""
+        real_ps = shutil.which("ps", path=base_environ().get("PATH", ""))
+        self.assertTrue(real_ps, "fixture: ps not found")
+        log = os.path.join(self.world, "ps.log")
+        body = ("{ for a in \"$@\"; do printf '%%s\\t' \"$a\"; done; "
+                "if [ \"${COLUMNS+set}\" = set ]; then printf 'COLUMNS=set\\t'; else printf 'COLUMNS=unset\\t'; fi; "
+                "printf '\\n'; } >> %s\nexec %s \"$@\"\n" % (shlex.quote(log), shlex.quote(real_ps)))
+        return self.fake_bin("ps", body), log
+
+    def start_process(self, argv, block_term=False):
+        """A process the test owns, in its own session; killed (SIGKILL) and reaped in cleanup.
+        block_term blocks SIGTERM in the child (inherited across exec), so SIGTERM never ends it."""
+        pre = (lambda: signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})) if block_term else None
+        proc = subprocess.Popen(argv, env=self.helper_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=pre)
+
+        def end():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        self.addCleanup(end)
+        return proc
+
+    def test_sb29_stop_checks_the_pid_before_killing(self):
+        self.require_unix_sockets()
+        self.init_ok()
+        self.addCleanup(self.stop_tool_agent)
+        self.assertEqual(os.listdir(self.launch_agents), [], "fixture: the LaunchAgent folder is not empty")
+        fakebin, ps_log = self.ps_logging_bin()
+        env = self.env_with_path(fakebin)
+        env["COLUMNS"] = "20"
+        pid_file = os.path.join(self.agent_ssh, "agent.pid")
+
+        def check_ps_calls(label):
+            calls = self.read_log(ps_log)
+            self.assertTrue(calls, "%s: stop did not run ps from PATH" % label)
+            for c in calls:
+                self.assertTrue([a for a in c if a == "-ww" or (re.match(r"^-[A-Za-z]*ww", a) and "=" not in a)],
+                                "%s: ps called without -ww: %r" % (label, c))
+                self.assertIn("COLUMNS=unset", c, "%s: ps ran with COLUMNS set: %r" % (label, c))
+
+        def refused(label, proc, pid_text):
+            if os.path.exists(ps_log):
+                os.remove(ps_log)
+            r = self.ssh_agent("stop", env=env)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, "%s: %s" % (label, out))
+            self.assertNotIn("unusable", out.lower(), "%s: the message says the keys are unusable" % label)
+            self.assertTrue(os.path.isfile(pid_file), "%s: the pid file was removed" % label)
+            self.assertEqual(self.read_bytes(pid_file), pid_text, "%s: the pid file changed" % label)
+            self.assertTrue(os.path.lexists(self.socket), "%s: the socket was removed" % label)
+            self.assertIsNone(proc.poll(), "%s: the process was ended" % label)
+            check_ps_calls(label)
+
+        with self.subTest("pid file names a live process that is not the agent (sleep): exit 1, all kept"):
+            os.makedirs(self.agent_ssh)
+            os.chmod(self.agent_ssh, 0o700)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(self.socket)
+            proc = self.start_process(["sleep", "600"])
+            pid_text = b"%d\n" % proc.pid
+            write(pid_file, pid_text.decode(), 0o600)
+            try:
+                refused("sleep", proc, pid_text)
+            finally:
+                listener.close()
+                proc.kill()
+                proc.wait()
+                for p in (pid_file, self.socket):
+                    if os.path.lexists(p):
+                        os.remove(p)
+
+        with self.subTest("the agent ignores SIGTERM: exit 1, all kept"):
+            os.makedirs(self.agent_ssh, exist_ok=True)
+            proc = self.start_process(["ssh-agent", "-D", "-a", self.socket], block_term=True)
+            self.assertTrue(self.wait_for(lambda: os.path.exists(self.socket) or proc.poll() is not None, 10)
+                            and proc.poll() is None, "fixture: ssh-agent did not create its socket")
+            os.kill(proc.pid, signal.SIGTERM)    # the fixture itself must survive SIGTERM, or the case is void
+            time.sleep(1)
+            self.assertIsNone(proc.poll(), "fixture: this ssh-agent ends on SIGTERM even with it blocked")
+            pid_text = b"%d\n" % proc.pid
+            write(pid_file, pid_text.decode(), 0o600)
+            try:
+                refused("trapped SIGTERM", proc, pid_text)
+            finally:
+                proc.kill()
+                proc.wait()
+                for p in (pid_file, self.socket):
+                    if os.path.lexists(p):
+                        os.remove(p)
+
+        with self.subTest("the agent started by start is stopped: exit 0, pid file and socket removed"):
+            r = self.ssh_agent("start", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            pids = self.socket_agent_pids()
+            self.assertEqual(len(pids), 1, "fixture: expected one ssh-agent on the socket after start")
+            if os.path.exists(ps_log):
+                os.remove(ps_log)
+            r = self.ssh_agent("stop", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(os.path.lexists(pid_file), "the pid file is still there")
+            self.assertFalse(os.path.lexists(self.socket), "the socket is still there")
+            self.assertTrue(self.wait_for(lambda: self.socket_agent_pids() == [], 5), "the ssh-agent still runs")
+            check_ps_calls("matching agent")
+
+    def test_sb30_start_needs_the_public_copies(self):
+        self.init_ok()
+        self.install_ok()
+        for name in ("id_auth.pub", "id_signing.pub"):
+            with self.subTest(missing=name):
+                os.remove(os.path.join(self.out, name))
+                self.set_loaded(False)
+                self.clear_launchctl_log()
+                try:
+                    r = self.ssh_agent("start")
+                    out = r.stdout + r.stderr
+                    self.assertEqual(r.returncode, 2, out)
+                    self.assertNotIn("invalid choice", out, "exit 2 came from argparse")
+                    self.assertIn(INIT_HINT, out)
+                    self.assertEqual(self.launchctl_calls(), [], "start called launchctl")
+                finally:
+                    self.init_ok()
 
 if __name__ == "__main__":
     unittest.main()
