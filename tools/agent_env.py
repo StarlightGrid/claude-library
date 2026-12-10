@@ -12,8 +12,9 @@ the operator's own Git configuration, SSH configuration, or gh login.
     python3 claude-library/tools/agent_env.py ssh-agent start|stop|status             # operator only
 
 init writes the generated files (gitconfig, allowed_signers, hooks/, gh/, manifest.json) to
-<paths.operator>/agent-env, and copies the public files id_auth.pub, id_signing.pub and known_hosts
-there from <paths.secrets>/agent (none in local mode). It never opens a private key. --check writes
+<paths.operator>/agent-env, copies the public files id_auth.pub, id_signing.pub and known_hosts
+there from <paths.secrets>/agent (none in local mode), and copies git_guard.py, the operator's guard
+(spec 0.18 section 5.4.1). It never opens a private key. --check writes
 nothing and exits 1 when something would change.
 
 claude-settings renders sandbox_policy.json (next to this file) with the paths from the config and
@@ -23,12 +24,17 @@ off (0.13); permissions.disableBypassPermissionsMode is "disable". Everything el
 refuses (exit 2, nothing written; --check exits 1) a policy that auto-allows Bash without a closed
 sandbox or has guard keys that are not booleans, a secrets, home or base folder inside the root or
 the root inside one of them, Claude Code older than 2.1.341, and a widening entry in settings.json or
-settings.local.json (for example a Bash allow rule, or an Edit rule outside the root).
+settings.local.json (for example a Bash allow rule, or an Edit rule outside the root). The policy's
+{repo} entries are repeated for every direct subfolder of the root whose .git is a real folder; a .git
+that is a symlink or a file, and a .git or HEAD entry at the root (any letter case) other than the
+empty placeholder pair, are refused (spec 0.18 section 5.4.1).
 
 exec runs the command (never through a shell) with the agent environment and returns its exit code.
 It never writes and never opens anything under paths.secrets: ssh and git signing use the .pub copies
-through the agent-only ssh-agent at <paths.operator>/agent-ssh/agent.sock. When ALL_PROXY is a local
-SOCKS5 URL (inside the sandbox), ssh goes through that proxy. It exits 125 if init was never run, the
+through the agent-only ssh-agent at <paths.operator>/agent-ssh/agent.sock. Inside the sandbox ssh goes
+through the sandbox's proxy: when SRT_SSH_PROXY_COMMAND is set, a fixed ProxyCommand that evaluates
+it by name (its value, which holds the proxy login, is never copied); otherwise, when ALL_PROXY is a
+local SOCKS5 URL, nc through that proxy. It exits 125 if init was never run, the
 generated files are stale ("run agent_env.py init"), the agent socket lacks a key ("run agent_env.py
 ssh-agent start"), or the role, card, or config is invalid; like env(1), 126 when the command is
 found but cannot be run and 127 when it is not found. init and exec refuse paths that ssh -o cannot
@@ -59,6 +65,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,13 +79,20 @@ NOREPLY = "@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
 AGENT_HINT = "run agent_env.py ssh-agent start"
 POLICY = os.path.join(HERE, "sandbox_policy.json")
-PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket")
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "repo")
 MIN_CLAUDE = (2, 1, 341)
 PUBLIC_FILES = ("id_auth.pub", "id_signing.pub", "known_hosts")     # copied from <secrets>/agent by init
 LABEL = "org.starlightgrid.agent-ssh"
 MAX_SOCKET = 103                    # bytes in a Unix socket path on macOS
 GUARD_KEYS = ("enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCommands", "failIfUnavailable")
 LOCAL_PROXY = re.compile(r"socks5h?://(localhost|127\.0\.0\.1):([0-9]{1,5})")
+# The sandbox runtime's own SSH proxy (spec 0.18 section 5.4, third amendment): a fixed literal that
+# names the variable. Its value holds the proxy credential and never appears in an argument or a file.
+SRT_PROXY = "SRT_SSH_PROXY_COMMAND"
+SRT_PROXY_COMMAND = ("ProxyCommand=/bin/sh -c 'eval \"${SRT_SSH_PROXY_COMMAND:?not inside the sandbox}\"' "
+                     "sh '%h' %p")
+GUARD = "git_guard.py"              # copied by init next to the generated files (spec 0.18 5.4.1 part 2)
+ROOT_NAMES = (".git", "head")       # root entry test, compared after str.casefold()
 TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 # Not a credential. With a token variable set, gh never falls back to the operator's keychain login;
 # GitHub rejects this value, so gh calls under exec fail instead of acting as the operator.
@@ -365,6 +379,16 @@ def public_files(c):
     return files
 
 
+def guard_copy():
+    """The bytes of git_guard.py next to this file, which init copies to <out> for the operator to run
+    (spec 0.18 section 5.4.1 part 2)."""
+    try:
+        with open(os.path.join(HERE, GUARD), "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise ToolError("cannot read %s next to agent_env.py (%s)" % (GUARD, e.strerror))
+
+
 def allowed_signers(c, signing_pub):
     """From the public signing key (CEO decision 1)."""
     parts = signing_pub.decode("utf-8").split("\n", 1)[0].split()
@@ -437,9 +461,12 @@ def ssh_command(c, base):
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=" + c["socket"],
             "-o", "UserKnownHostsFile=" + public_copy(c, "known_hosts"),
             "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
-    proxy = local_proxy(base)
-    if proxy:
-        argv += ["-o", "ProxyCommand=/usr/bin/nc -X 5 -x %s %%h %%p" % proxy]
+    if (base.get(SRT_PROXY) or "").strip():
+        argv += ["-o", SRT_PROXY_COMMAND]           # the variable by name; its value stays in the env
+    else:
+        proxy = local_proxy(base)
+        if proxy:
+            argv += ["-o", "ProxyCommand=/usr/bin/nc -X 5 -x %s %%h %%p" % proxy]
     return " ".join(shlex.quote(a) for a in argv)
 
 
@@ -545,6 +572,7 @@ def cmd_init(args):
                             % os.path.join(c["out"], rel).rstrip(os.sep))
 
     files = static_files(c)
+    files[GUARD] = guard_copy()
     if signing(c):
         files.update(public_files(c))
         files["allowed_signers"] = allowed_signers(c, files["id_signing.pub"])
@@ -612,7 +640,9 @@ def check_fresh(c):
         raise Stale("manifest.json has an unknown shape")
     if m.get("inputs") != inputs_digest(c):
         raise Stale("the config changed since init")
-    if set(m["files"]) != expected_names(c) or not isinstance(m.get("modes"), dict) \
+    # The guard copy is the operator's tool, not part of the agent environment: exec checks it against
+    # the manifest when listed, and a manifest from before the guard existed is still accepted.
+    if set(m["files"]) - {GUARD} != expected_names(c) or not isinstance(m.get("modes"), dict) \
             or set(m["modes"]) != set(m["files"]):
         raise Stale("manifest.json does not list exactly the generated files")
     expected = static_files(c)
@@ -745,13 +775,25 @@ def load_policy(path):
 PLACEHOLDER = re.compile(r"(//)?\{([^{}]*)\}")
 
 
-def render(value, values):
+def render(value, values, repos=()):
     """Replaces each {name} in every string value; //{name} becomes // and the path without its
-    leading slash (a permission rule's absolute path). Unknown or malformed placeholders: exit 2."""
+    leading slash (a permission rule's absolute path). The {repo} entries of a list are repeated once
+    per repository, all of them for the first repository, then for the next (spec 0.18 5.4.1 part 1),
+    at the place of the first one. Unknown or malformed placeholders: exit 2."""
     if isinstance(value, dict):
-        return {k: render(v, values) for k, v in value.items()}
+        return {k: render(v, values, repos) for k, v in value.items()}
     if isinstance(value, list):
-        return [render(v, values) for v in value]
+        out, per_repo, at = [], [], None
+        for v in value:
+            if isinstance(v, str) and "{repo}" in v:
+                if at is None:
+                    at = len(out)
+                per_repo.append(v)
+            else:
+                out.append(render(v, values, repos))
+        if per_repo:
+            out[at:at] = [render(v.replace("{repo}", r), values) for r in repos for v in per_repo]
+        return out
     if not isinstance(value, str):
         return value
     if "{" in PLACEHOLDER.sub("", value) or "}" in PLACEHOLDER.sub("", value):
@@ -763,6 +805,57 @@ def render(value, values):
         v = values[m.group(2)]
         return "//" + v.lstrip("/") if m.group(1) else v
     return PLACEHOLDER.sub(sub, value)
+
+
+def root_entry(root):
+    """The root entry test (spec 0.18 5.4.1 part 1, the same as git_guard.py's): None when <root> holds
+    no .git or HEAD entry, or exactly the empty placeholder pair (an empty real .git folder and an empty
+    regular HEAD file, both listed under exactly those names); otherwise a reason naming the entry, never
+    a path. lstat finds any type, a dangling symlink included; the listing scan, after casefold, finds
+    the names in another letter case on a case-sensitive volume."""
+    try:
+        names = os.listdir(root)
+        found = {}
+        for n in (".git", "HEAD"):
+            try:
+                found[n] = os.lstat(os.path.join(root, n))
+            except FileNotFoundError:
+                found[n] = None
+    except OSError as e:
+        return "cannot check the root (%s)" % type(e).__name__
+    hits = sorted(n for n in names if n.casefold() in ROOT_NAMES)
+    present = [n for n, st in found.items() if st is not None]
+    if not hits and not present:
+        return None
+    git, head = found[".git"], found["HEAD"]
+    if hits == [".git", "HEAD"] and git is not None and head is not None and stat.S_ISDIR(git.st_mode) \
+            and stat.S_ISREG(head.st_mode) and head.st_size == 0:
+        try:
+            if os.listdir(os.path.join(root, ".git")) == []:
+                return None
+        except OSError:
+            pass
+    return "%s exists" % " and ".join(sorted(set(hits) | set(present)))
+
+
+def repositories(root):
+    """Every direct subfolder of root whose .git is a real folder, sorted, as absolute paths. A .git
+    that is a symlink or a file may be planted: exit 2 (spec 0.18 5.4.1 part 1)."""
+    repos = []
+    for name in sorted(os.listdir(root)):
+        folder = os.path.join(root, name)
+        try:
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                continue
+            git = os.lstat(os.path.join(folder, ".git"))
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise ToolError("%s: cannot check .git (%s); nothing written" % (name, type(e).__name__))
+        if not stat.S_ISDIR(git.st_mode):
+            raise ToolError("%s: .git is not a folder; it may be planted; nothing written" % name)
+        repos.append(folder)
+    return repos
 
 
 def check_claude_version():
@@ -946,7 +1039,14 @@ def cmd_claude_settings(args):
             raise ToolError("paths.%s is inside paths.root, where agents can write; nothing written" % key)
         if inside(c["root"], values[key]):
             raise ToolError("paths.root is inside (or equal to) paths.%s; nothing written" % key)
-    policy = render(load_policy(POLICY), values)
+    reason = root_entry(c["root"])
+    if reason:
+        raise ToolError("the workshop root: %s; it may be planted, and the deny entry would hide it; nothing "
+                        "written (spec 0.18 5.4.1)" % reason)
+    repos = repositories(c["root"])
+    if not repos:
+        info("warning: no repository under paths.root; the {repo} deny entries are left out")
+    policy = render(load_policy(POLICY), values, repos)
     check_claude_version()
     target = args.target or c["root"]
     folder = os.path.join(os.path.abspath(target), ".claude")

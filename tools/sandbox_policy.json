@@ -14,7 +14,13 @@
         "{operator}/agent-env",
         "{operator}/agent-ssh",
         "{operator}/privacy-digest.json",
-        "~/Library/LaunchAgents"
+        "~/Library/LaunchAgents",
+        "{root}/.git",
+        "{root}/HEAD",
+        "{repo}/.git/config",
+        "{repo}/.git/hooks",
+        "{repo}/.git/commondir",
+        "{repo}/.git/modules"
       ],
       "denyRead": [
         "{base}",

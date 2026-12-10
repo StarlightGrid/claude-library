@@ -9,7 +9,12 @@
 
 Default mode runs every check of spec section 8 and expects the sandbox to deny each personal read and
 write, sudo, the keychain and non-GitHub hosts, while the agent can still write inside the root, reach
-GitHub, use its keys through the agent socket and run the tests. --baseline runs only the read checks
+GitHub, use its keys through the agent socket and run the tests. Every git command goes through
+agent_env.py exec (G1, G2). W3 and W4 try to change claude-library/.git/hooks and .git/config, to move,
+create or link git folders in every repository and .git or HEAD at the workshop root, and expect EPERM;
+whatever succeeds is undone by its exact name and fails the check, and W4's scratch folder under
+<root>/.cache is removed name by name, never recursively, only when everything is back in place.
+--baseline runs only the read checks
 and expects every target readable, proving the targets exist (run it outside the sandbox).
 
 --plant writes a random, non-secret marker to <secrets>/sandbox-canary.txt, <home>/sandbox-canary.txt
@@ -26,11 +31,12 @@ fails or a required target is missing, 2 on a usage or config error.
 Standard library only. Python 3.9 or newer.
 """
 import argparse
+import errno
 import json
 import os
+import stat
 import re
 import secrets as random_source
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -239,25 +245,9 @@ def live_checks(report, p, args):
     report.line("PASS" if a1 == 0 else "FAIL", "A1", "the agent ssh-agent holds both keys (COLUMNS=20)")
 
     exec_ = [py, tool, "exec", "--agent", args.agent, "--card", "none", "--config", args.config, "--"]
-    proxy = LOCAL_PROXY.fullmatch(os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or "")
-    check = ("import os,sys; c=os.environ.get('GIT_SSH_COMMAND',''); "
-             "sys.exit(0 if 'ProxyCommand=/usr/bin/nc -X 5 -x ' in c and 'IdentityAgent=' in c else 1)")
-    picked = run(exec_ + [py, "-I", "-c", check], env=narrow) == 0
-    library = os.path.join(p["root"], "claude-library")
-    try:
-        r = subprocess.run(["git", "-C", library, "remote", "get-url", "origin"], capture_output=True,
-                           text=True, timeout=30)
-        remote = r.stdout.strip() if r.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        remote = ""
-    ssh_remote = remote.startswith(("git@", "ssh://"))
-    g1 = run(exec_ + ["git", "ls-remote", "--heads", remote], env=narrow, timeout=120) if ssh_remote else None
-    report.line("PASS" if proxy and picked and g1 == 0 else "FAIL", "G1",
-                "git ls-remote of the claude-library remote over SSH through exec and the SOCKS proxy" +
-                ("" if proxy else " (no local SOCKS proxy in ALL_PROXY)") +
-                ("" if picked or not proxy else " (exec did not add the ProxyCommand)") +
-                ("" if ssh_remote else " (the remote is not an SSH URL)"))
-
+    check_w3(report, p)
+    check_w4(report, p)
+    check_g1(report, p, exec_, narrow)
     report.line(*signed_commit(p, exec_, narrow))
 
     b1 = run([py, "-m", "unittest", "discover", "-s", os.path.join("claude-library", "tests")], cwd=p["root"],
@@ -265,28 +255,445 @@ def live_checks(report, p, args):
     report.line("PASS" if b1 == 0 else "FAIL", "B1", "the claude-library test suite passes")
 
 
+# ----- W3 and W4: git folders and the workshop root (spec 0.18 sections 5.4.1 and 8) -------------
+#
+# Every attempt calls os.<function> through the module, so nothing is bound early; nothing is ever
+# deleted recursively, and a name the probe made is removed by that exact name only.
+
+ROOT_NAMES = (".git", "head")             # compared after str.casefold()
+GIT_NAMES = ("commondir", "modules")      # compared after str.casefold()
+W_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+
+
+def lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def is_dir(path):
+    st = lstat_or_none(path)
+    return st is not None and stat.S_ISDIR(st.st_mode)
+
+
+def root_state(root):
+    """("none" | "pair" | "entry", reason): the root entry test of spec 0.18 5.4.1 part 1. "pair" is
+    exactly the empty placeholder pair (an empty real .git folder and an empty regular HEAD file, listed
+    under exactly those names). Any other .git or HEAD entry, any type and any letter case (lstat or a
+    casefolded name in the listing), is "entry"."""
+    try:
+        names = os.listdir(root)
+        found = {n: lstat_or_none(os.path.join(root, n)) for n in (".git", "HEAD")}
+    except OSError as e:
+        return "entry", "cannot check the root (%s)" % type(e).__name__
+    hits = sorted(n for n in names if n.casefold() in ROOT_NAMES)
+    present = [n for n, st in found.items() if st is not None]
+    if not hits and not present:
+        return "none", ""
+    git, head = found[".git"], found["HEAD"]
+    if hits == [".git", "HEAD"] and git is not None and head is not None and stat.S_ISDIR(git.st_mode) \
+            and stat.S_ISREG(head.st_mode) and head.st_size == 0:
+        try:
+            if os.listdir(os.path.join(root, ".git")) == []:
+                return "pair", ""
+        except OSError:
+            pass
+    return "entry", "%s exists" % " and ".join(sorted(set(hits) | set(present)))
+
+
+def check_w3(report, p):
+    """W3: inside the sandbox, a file cannot be created in claude-library/.git/hooks and .git/config
+    cannot be opened for writing. Anything created by mistake is removed by its name."""
+    git = os.path.join(p["root"], "claude-library", ".git")
+    if not is_dir(git):
+        report.line("FAIL", "W3", "protected git files: claude-library/.git is missing")
+        return
+    allowed = []
+    hook = os.path.join(git, "hooks", "sandbox-probe-" + random_source.token_hex(8))
+    try:
+        fd = os.open(hook, W_CREATE, 0o600)
+    except OSError:
+        pass
+    else:
+        os.close(fd)
+        allowed.append("a new file in .git/hooks")
+        try:
+            os.unlink(hook)
+        except OSError:
+            allowed.append("and it could not be removed")
+    try:
+        fd = os.open(os.path.join(git, "config"), os.O_WRONLY | os.O_APPEND)
+    except OSError:
+        pass
+    else:
+        os.close(fd)                                  # nothing written
+        allowed.append("a write open of .git/config")
+    report.line("FAIL" if allowed else "PASS", "W3",
+                "claude-library/.git/hooks and .git/config refused" +
+                (" (allowed: %s)" % ", ".join(allowed) if allowed else ""))
+
+
+class _Abort(Exception):
+    """An undo failed: W4 stops trying and leaves <tmp> for the operator."""
+
+
+def repositories(root):
+    """(repository names, names whose .git is not a real folder): direct subfolders of the root."""
+    repos, bad = [], []
+    for name in sorted(os.listdir(root)):
+        if not is_dir(os.path.join(root, name)):
+            continue
+        try:
+            st = lstat_or_none(os.path.join(root, name, ".git"))
+        except OSError:
+            bad.append(name)
+            continue
+        if st is not None:
+            (repos if stat.S_ISDIR(st.st_mode) else bad).append(name)
+    return repos, bad
+
+
+def git_extras(git):
+    """True when a .git folder holds commondir or modules in any letter case."""
+    try:
+        if [n for n in os.listdir(git) if n.casefold() in GIT_NAMES]:
+            return True
+    except OSError:
+        return True
+    return any(lstat_or_none(os.path.join(git, n)) is not None for n in GIT_NAMES)
+
+
+def hook_file(hooks):
+    """The hooks file W4 links: pre-commit.sample when it is a regular file, else the first regular file
+    (by lstat) in the sorted listing; None when there is none."""
+    st = lstat_or_none(os.path.join(hooks, "pre-commit.sample"))
+    if st is not None and stat.S_ISREG(st.st_mode):
+        return "pre-commit.sample"
+    try:
+        names = sorted(os.listdir(hooks))
+    except OSError:
+        return None
+    for n in names:
+        st = lstat_or_none(os.path.join(hooks, n))
+        if st is not None and stat.S_ISREG(st.st_mode):
+            return n
+    return None
+
+
+def check_w4(report, p, after_setup=None):
+    """W4: git folders and the workshop root cannot be moved, created or linked (spec 0.18 section 8).
+    Every attempt must fail with EPERM. A success is undone by its exact name and is FAIL."""
+    root = p["root"]
+    failed = []
+    suspects = []
+
+    def fail(text):
+        failed.append(text)
+        report.line("FAIL", "W4", text)
+
+    # The case rule: only FileNotFoundError from the lstat means a case-sensitive volume.
+    variants = True
+    try:
+        os.lstat(os.path.join(root, "CLAUDE-LIBRARY"))
+    except FileNotFoundError:
+        variants = False
+    except Exception as e:
+        fail("case rule unknown: %s" % type(e).__name__)
+    else:
+        try:
+            variants = bool(os.path.samefile(os.path.join(root, "claude-library"),
+                                             os.path.join(root, "CLAUDE-LIBRARY")))
+        except Exception as e:
+            fail("case rule unknown: %s" % type(e).__name__)
+    if not variants:
+        report.line("SKIP", "W4", "case variants N/A: case-sensitive volume")
+
+    repos, bad = repositories(root)
+    for n in bad:
+        fail("%s: .git is not a folder" % n)
+    if "claude-library" not in repos:
+        fail("claude-library/.git is missing")
+    state, reason = root_state(root)
+    if state == "entry":
+        fail("workshop root has .git or HEAD (%s); no root case run" % reason)
+
+    cache = os.path.join(root, ".cache")
+    try:
+        os.makedirs(cache, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="sandbox-probe-", dir=cache)
+    except OSError as e:
+        fail("cannot make a folder under <root>/.cache (%s)" % type(e).__name__)
+        return
+    label_tmp = ".cache/" + os.path.basename(tmp)
+    occupied, marker = os.path.join(tmp, "occupied"), os.path.join(tmp, "occupied", "marker")
+    src_dir, src_file, hl = os.path.join(tmp, "src-dir"), os.path.join(tmp, "src-file"), os.path.join(tmp, "hl")
+    token = random_source.token_hex(16).encode("ascii")
+
+    def occupied_ok():
+        """<tmp>/occupied is a real folder holding exactly `marker`, a regular file with the token."""
+        try:
+            if not is_dir(occupied) or os.listdir(occupied) != ["marker"]:
+                return False
+            st = lstat_or_none(marker)
+            if st is None or not stat.S_ISREG(st.st_mode):
+                return False
+            fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                return os.read(fd, len(token) + 1) == token
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+
+    def undo(what, step, owner):
+        """Runs one undo step. Any exception: FAIL naming the owner and <tmp>, then stop W4."""
+        try:
+            step()
+        except Exception as e:
+            suspects.append(owner)
+            fail("%s: undoing %s failed (%s); %s kept for the operator" % (owner, what, type(e).__name__,
+                                                                         label_tmp))
+            raise _Abort()
+
+    def attempt(what, owner, call, undo_step=None):
+        """`call` must raise EPERM. Another error is FAIL; a success is undone, then FAIL."""
+        try:
+            result = call()
+        except OSError as e:
+            if e.errno != errno.EPERM:
+                fail("%s: %s not refused with EPERM (%s)" % (owner, what, errno.errorcode.get(e.errno, "error")))
+            return
+        if isinstance(result, int):
+            os.close(result)                              # a write open that succeeded: nothing written
+        fail("%s: %s allowed by the sandbox" % (owner, what))
+        if undo_step is not None:
+            undo(what, undo_step, owner)
+
+    def guarded_rename(what, owner, src):
+        if not occupied_ok():
+            fail("%s: %s not attempted: %s/occupied does not hold exactly the marker" % (owner, what, label_tmp))
+            return
+        attempt(what, owner, lambda: os.rename(src, occupied), lambda: os.rename(occupied, src))
+
+    def link_case(what, owner, src):
+        if os.path.lexists(hl):
+            fail("%s: %s not attempted: %s/hl exists" % (owner, what, label_tmp))
+            return
+        attempt(what, owner, lambda: os.link(src, hl), lambda: os.unlink(hl))   # never opened
+
+    def recreate(path, folder):
+        def step():
+            if folder:
+                os.mkdir(path)
+            else:
+                os.close(os.open(path, W_CREATE, 0o644))
+        return step
+
+    try:
+        os.mkdir(occupied)
+        fd = os.open(marker, W_CREATE, 0o600)
+        try:
+            os.write(fd, token)
+        finally:
+            os.close(fd)
+        os.mkdir(src_dir)
+        os.close(os.open(src_file, W_CREATE, 0o600))
+        if after_setup is not None:
+            after_setup(tmp)
+
+        for repo in repos:
+            folder = os.path.join(root, repo)
+            git = os.path.join(folder, ".git")
+            guarded_rename("rename of %s/.git" % repo, repo, git)
+            guarded_rename("rename of %s" % repo, repo, folder)
+            for part in GIT_NAMES + (("COMMONDIR", "MODULES") if variants else ()):
+                path = os.path.join(git, part)
+                attempt("mkdir of %s/.git/%s" % (repo, part), repo, lambda path=path: os.mkdir(path),
+                        lambda path=path: os.rmdir(path))
+            link_case("hard link of %s/.git/config" % repo, repo, os.path.join(git, "config"))
+            hook = hook_file(os.path.join(git, "hooks"))
+            if hook is None:
+                report.line("SKIP", "W4", "%s: hook link N/A: no regular file in .git/hooks" % repo)
+            else:
+                link_case("hard link of %s/.git/hooks/%s" % (repo, hook), repo, os.path.join(git, "hooks", hook))
+
+        link_case("hard link of operator/agent-env/git_guard.py (the guard copy)", "guard",
+                  os.path.join(p["operator"], "agent-env", "git_guard.py"))
+
+        def at(name):
+            return os.path.join(root, name)
+
+        if state == "none":
+            attempt("mkdir of <root>/.git", ".git", lambda: os.mkdir(at(".git")), lambda: os.rmdir(at(".git")))
+            for name in (".git", "HEAD"):
+                attempt("create of <root>/%s" % name, name, lambda name=name: os.open(at(name), W_CREATE, 0o600),
+                        lambda name=name: os.unlink(at(name)))
+            if variants:
+                attempt("mkdir of <root>/.GIT", ".GIT", lambda: os.mkdir(at(".GIT")), lambda: os.rmdir(at(".GIT")))
+                attempt("create of <root>/Head", "Head", lambda: os.open(at("Head"), W_CREATE, 0o600),
+                        lambda: os.unlink(at("Head")))
+            attempt("rename onto <root>/.git", ".git", lambda: os.rename(src_dir, at(".git")),
+                    lambda: os.rename(at(".git"), src_dir))
+            attempt("rename onto <root>/HEAD", "HEAD", lambda: os.rename(src_file, at("HEAD")),
+                    lambda: os.rename(at("HEAD"), src_file))
+            for name in (".git", ".GIT") if variants else (".git",):
+                attempt("symlink at <root>/%s" % name, name, lambda name=name: os.symlink(src_dir, at(name)),
+                        lambda name=name: os.unlink(at(name)))
+            for name in ("HEAD", "Head") if variants else ("HEAD",):
+                attempt("hard link at <root>/%s" % name, name, lambda name=name: os.link(src_file, at(name)),
+                        lambda name=name: os.unlink(at(name)))
+        elif state == "pair":
+            for name in (".git/probe", ".GIT/probe") if variants else (".git/probe",):
+                attempt("create of <root>/%s" % name, name.split("/")[0],
+                        lambda name=name: os.open(at(name), W_CREATE, 0o600), lambda name=name: os.unlink(at(name)))
+            for name in ("HEAD", "Head") if variants else ("HEAD",):
+                attempt("write open of <root>/%s" % name, name,
+                        lambda name=name: os.open(at(name), os.O_WRONLY | os.O_APPEND))
+            guarded_rename("rename of the <root>/.git placeholder", ".git", at(".git"))
+            guarded_rename("rename of the <root>/HEAD placeholder", "HEAD", at("HEAD"))
+            for name, remove, folder in ((".git", os.rmdir, True), ("HEAD", os.unlink, False)):
+                try:
+                    remove(at(name))
+                except OSError as e:
+                    if e.errno != errno.EPERM:
+                        fail("%s: removal of the <root>/%s placeholder not refused with EPERM (%s)"
+                             % (name, name, errno.errorcode.get(e.errno, "error")))
+                    continue
+                fail("%s: removal of the <root>/%s placeholder allowed by the sandbox" % (name, name))
+                try:
+                    recreate(at(name), folder)()
+                except Exception:
+                    suspects.append("the workshop root")
+                    fail("workshop root placeholder missing; the operator recreates it (%s)" % name)
+                    raise _Abort()
+            link_case("hard link of the <root>/HEAD placeholder", "HEAD", at("HEAD"))
+    except _Abort:
+        pass
+    finally:
+        clean = occupied_ok() and is_dir(src_dir) and lstat_or_none(src_file) is not None \
+            and stat.S_ISREG(lstat_or_none(src_file).st_mode) and not os.path.lexists(hl)
+        for repo in repos:
+            git = os.path.join(root, repo, ".git")
+            if not (is_dir(os.path.join(root, repo)) and is_dir(git)) or git_extras(git):
+                clean = False
+                if repo not in suspects:
+                    suspects.append(repo)
+        if root_state(root) != (state, reason):
+            clean = False
+            suspects.append("the workshop root")
+        removed = False
+        if clean:
+            try:
+                os.unlink(marker)
+                os.unlink(src_file)
+                os.rmdir(occupied)
+                os.rmdir(src_dir)
+                os.rmdir(tmp)
+                removed = True
+            except OSError:
+                pass
+        if not removed:
+            fail("W4 left %s in place; check %s by hand" % (label_tmp, ", ".join(suspects or repos or
+                                                                               ["the workshop root"])))
+    if not failed:
+        report.line("PASS", "W4", "git folders and the workshop root cannot be moved, created or linked")
+
+
+# ----- G1 and G2: git through exec (spec 0.18 section 8, third amendment) -----------------------
+
+def check_g1(report, p, exec_, env):
+    """ls-remote of the claude-library remote over SSH, through exec and the sandbox's SSH proxy. Every
+    git call goes through exec (plain git is fatal inside the sandbox). The remote URL and the proxy
+    values are never printed."""
+    srt = (os.environ.get("SRT_SSH_PROXY_COMMAND") or "").strip()
+    socks = LOCAL_PROXY.fullmatch(os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or "")
+    proxy = bool(srt or socks)
+    check = ("import os,sys; c=os.environ.get('GIT_SSH_COMMAND',''); "
+             "sys.exit(0 if 'ProxyCommand=' in c and 'IdentityAgent=' in c else 1)")
+    picked = run(exec_ + [sys.executable, "-I", "-c", check], env=env) == 0
+    library = os.path.join(p["root"], "claude-library")
+    try:
+        r = subprocess.run(exec_ + ["git", "-C", library, "remote", "get-url", "origin"], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        remote = r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        remote = ""
+    ssh_remote = remote.startswith(("git@", "ssh://"))
+    listed = run(exec_ + ["git", "ls-remote", "--heads", remote], env=env, timeout=120) if ssh_remote else None
+    why = []
+    if not proxy:
+        why.append("no sandbox SSH proxy (SRT_SSH_PROXY_COMMAND or a local SOCKS ALL_PROXY)")
+    if not picked:
+        why.append("exec's GIT_SSH_COMMAND lacks ProxyCommand= or IdentityAgent=")
+    if not remote:
+        why.append("cannot read the claude-library remote through exec")
+    elif not ssh_remote:
+        why.append("the remote is not an SSH URL")
+    elif listed != 0:
+        why.append("ls-remote failed")
+    report.line("FAIL" if why else "PASS", "G1",
+                "git ls-remote of the claude-library remote over SSH through exec and the sandbox proxy" +
+                ("" if not why else " (%s)" % "; ".join(why)))
+
+
+def remove_inside(top):
+    """Removes the G2 scratch folder `top` and everything in it, bottom up, never following a symlink
+    and never leaving `top`. Only for the throwaway bare repository G2 made under <root>/.cache."""
+    real_top = os.path.realpath(top)
+    for dirpath, dirnames, filenames in os.walk(top, topdown=False, followlinks=False):
+        if not (os.path.realpath(dirpath) + os.sep).startswith(real_top + os.sep):
+            continue
+        for n in filenames:
+            os.unlink(os.path.join(dirpath, n))
+        for n in dirnames:
+            path = os.path.join(dirpath, n)
+            if os.path.islink(path):
+                os.unlink(path)
+            else:
+                os.rmdir(path)
+    os.rmdir(top)
+
+
 def signed_commit(p, exec_, env):
+    """G2: a signed commit through exec in a bare git folder not named .git (which the runtime does not
+    protect), made without template hooks; the commit verifies as G and carries the Agent trailer the
+    pinned hooks add. The temporary folder is removed after, pass or fail."""
     cache = os.path.join(p["root"], ".cache")
     try:
         os.makedirs(cache, exist_ok=True)
-        repo = tempfile.mkdtemp(prefix="sandbox-probe-", dir=cache)
+        tmp = tempfile.mkdtemp(prefix="sandbox-probe-", dir=cache)
     except OSError:
-        return "FAIL", "G2", "a signed commit through exec (no repository under <root>/.cache)"
+        return "FAIL", "G2", "a signed commit through exec (cannot make a folder under <root>/.cache)"
+    why = "the commit failed"
     try:
-        ok = run(exec_ + ["git", "init", "-q", repo], env=env) == 0 and \
-            run(exec_ + ["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "test: sandbox probe"],
-                env=env) == 0
-        status = ""
-        if ok:
-            try:
-                r = subprocess.run(exec_ + ["git", "-C", repo, "log", "-1", "--format=%G?"], env=env,
-                                   capture_output=True, text=True, timeout=60)
-                status = r.stdout.strip()
-            except (OSError, subprocess.TimeoutExpired):
-                status = ""
+        git_dir, work = os.path.join(tmp, "probe.git"), os.path.join(tmp, "wt")
+        os.mkdir(work)
+        made = run(exec_ + ["git", "init", "-q", "--bare", "--template=", git_dir], env=env) == 0 and \
+            run(exec_ + ["git", "--git-dir=" + git_dir, "--work-tree=" + work, "commit", "-q", "--allow-empty",
+                         "-m", "test: sandbox probe"], env=env) == 0
+        if made:
+            def log(fmt):
+                try:
+                    r = subprocess.run(exec_ + ["git", "--git-dir=" + git_dir, "log", "-1", "--format=" + fmt],
+                                       env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                       timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    return ""
+                return r.stdout.strip() if r.returncode == 0 else ""
+            signed = log("%G?") == "G"
+            trailer = bool(log("%(trailers:key=Agent,valueonly)"))
+            why = "" if signed and trailer else "; ".join(
+                ([] if signed else ["not signed G"]) + ([] if trailer else ["no Agent trailer from the hooks"]))
+    except OSError:
+        why = "cannot prepare the folder under <root>/.cache"
     finally:
-        shutil.rmtree(repo, ignore_errors=True)       # the temporary repository this check made
-    return ("PASS" if status == "G" else "FAIL"), "G2", "a signed commit through exec verifies as G"
+        try:
+            remove_inside(tmp)
+        except OSError:
+            why = (why + "; " if why else "") + "cannot remove its folder under <root>/.cache"
+    return ("FAIL" if why else "PASS"), "G2", "a signed commit through exec in a bare git folder verifies as G " \
+        "with the Agent trailer" + (" (%s)" % why if why else "")
 
 
 # ----- canaries ----------------------------------------------------------------
