@@ -19,6 +19,6 @@
 #          Agent: names the agent role that made the commit
 #          BREAKING CHANGE: marks a change that needs a major version
 #
-# Never include: AI attribution trailers (Co-Authored-By for an AI,
-# Claude-Session), "Generated with" lines, emojis, or personal names
+# Never include: AI attribution lines (a Co-Authored-By line for an AI,
+# a session link), "Generated with" lines, emojis, or personal names
 # and email addresses.

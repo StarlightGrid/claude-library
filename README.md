@@ -11,6 +11,7 @@ The source of truth for the agent, skill, command, and hook definitions used by 
 | `routing/matrix.json` | The routing matrix: which agents a card is dispatched to, by signal (Charter 3.2.7). `ROUTING.md` is generated from it |
 | `tools/routing.py` | Renders and checks `ROUTING.md`, and applies the matrix to a card: `routing.py route feature frontend docs` |
 | `tools/sync_agents.py` | Copies the profiles into a `.claude/agents/` folder for Claude Code, mapping each tier to a model and leaving out any agent you switched off. Run it after changing a profile |
+| `tools/agent_env.py` | Gives each agent its own Git and GitHub identity (card 0.13). `init` writes the generated settings, `exec` runs a command with them, and `claude-settings` turns Claude Code attribution and agent teams off. Setup steps are in `PLAYBOOK.md`, section 1 |
 | `.gitmessage` | The commit message template every commit follows (Charter 2.11.7). The agents' git environment uses it, and you can too: `git config commit.template <path>` |
 
 ## Org chart

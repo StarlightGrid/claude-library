@@ -8,7 +8,10 @@
 2. **Read the plan.** For a card that went through `[architect]`, that is the card's `SPEC.md`. Build what it says. If it is wrong, say so in your handoff note instead of building something else.
 3. **Read your profile** and the handoff notes of the stages before you. Do only your stage's work.
 4. **Know where things are.** The workspace root holds one folder per repository plus `operator/` (per-operator state, never committed). Your settings come from `operator/starlight.config.json`. Never hard-code a path, name, or address that is in that file (Charter 2.13.1).
-5. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). The only exception is the signing-key path in section 5, which you pass to git and never open.
+5. **Never read or write** the secrets folder or the `home` folder (paths in `starlight.config.json`). `agent_env.py` passes the key paths to git and ssh (section 5). You never open them yourself.
+6. **Operator setup** (the operator or the orchestrator only; agents never run these). Git 2.32 or newer is required: `init` and `exec` refuse older git.
+   - Run `python3 claude-library/tools/agent_env.py init` once after setup, and again after any change to `starlight.config.json` or after rotating the signing key. `init --check` reports what would change and writes nothing; exit 1 means something would change.
+   - Run `python3 claude-library/tools/agent_env.py claude-settings` on the same occasions. It sets Claude Code's commit and PR attribution off and agent teams off in `<paths.root>/.claude/settings.json`, keeps every other setting, and also applies to your own sessions started in that folder. `claude-settings --check` reports without writing.
 
 ## 2. How a card moves
 
@@ -42,32 +45,28 @@ Next: [<role>]
 
 Every commit, every time:
 
-1. **Scan the repository:** `python3 claude-library/tools/privacy_scan.py <repo> --history`. Do not commit if it fails.
-2. **Write the message** from `claude-library/.gitmessage`: `<type>(<scope>): <summary>`, lowercase imperative, at most 72 characters, a body that says why, and the trailers `Card: <id>` and `Agent: [<role>]`. Never add AI attribution (`Co-Authored-By` for an AI, `Claude-Session`, "Generated with"), emojis, or personal names and addresses (Charter 2.11.7).
-3. **Scan the message:** write it to a file in `operator/` and run `privacy_scan.py --message <file>`. Delete the file after committing. Run every command in this section from the workspace root.
-4. **Commit as the agent, signed.** Until the agents' git environment exists (roadmap 0.13), pass the identity and the signing key on the command line, read from `starlight.config.json`. Never change any git configuration:
+1. **Scan the repository, outside `exec`:** `python3 claude-library/tools/privacy_scan.py <repo> --history`. Do not commit if it fails. Run it outside `exec`: the scan needs the operator's own git name and email to find leaks, and inside the agent environment it would see the agent's instead.
+2. **Write the message** from `claude-library/.gitmessage`: `<type>(<scope>): <summary>`, lowercase imperative, at most 72 characters, a body that says why, and the trailers `Card: <id>` and `Agent: [<role>]`. Never add AI attribution (`Co-Authored-By` for an AI, session links, "Generated with"), emojis, or personal names and addresses (Charter 2.11.7).
+3. **Scan the message, outside `exec`:** write it to a file in `operator/` and run `privacy_scan.py --message <file>`. Delete the file after committing. Run every command in this section from the workspace root.
+4. **Commit through the agent environment:**
 
 ```sh
-CFG=operator/starlight.config.json
-NAME=$(python3 -c "import json;print(json.load(open('$CFG'))['git']['authorName'])")
-EMAIL=$(python3 -c "import json;print(json.load(open('$CFG'))['git']['authorEmail'])")
-KEY=$(python3 -c "import json;print(json.load(open('$CFG'))['paths']['secrets'])")/agent/id_signing
-git -C <repo> -c user.name="$NAME" -c user.email="$EMAIL" \
-    -c gpg.format=ssh -c user.signingkey="$KEY" -c commit.gpgsign=true \
-    commit -F "$PWD/operator/<message-file>"   # absolute: git -C resolves paths inside <repo>
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> commit -F "$PWD/operator/<message-file>"
 ```
 
-**If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, keeping your `Agent:` trailer, and records the commit on the card.
+   The author, the committer, the signature, and the hooks come from `agent_env.py`, so the commit is the agent's, signed. Use the absolute message path (`$PWD/...`), because `git -C` changes folder. `--card` takes the card id or `none`. The commit-msg hook adds the `Card` and `Agent` trailers if they are missing, and rejects a wrong one. Never change any git configuration.
+
+   If `exec` exits 125 with "run agent_env.py init", stop and report it as blocked (section 9). Only the operator or the orchestrator can run `init` (section 1, item 6).
+
+**If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, with your role as `--agent`, so the `Agent` trailer is yours, and records the commit on the card.
 
 ## 6. Pushing (only with the operator's approval)
 
-Push with the agent's own SSH key, never the operator's login:
-
 ```sh
-A=$(python3 -c "import json;print(json.load(open('operator/starlight.config.json'))['paths']['secrets'])")/agent
-GIT_SSH_COMMAND="ssh -i $A/id_auth -o IdentitiesOnly=yes -o UserKnownHostsFile=$A/known_hosts -o StrictHostKeyChecking=yes" \
-    git -C <repo> push origin <branch>
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin <branch>
 ```
+
+This uses the agent's own SSH key. It never uses the operator's login, ssh-agent, or `gh` login.
 
 Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
 
@@ -91,4 +90,4 @@ Everything you commit is public forever. No real names, email addresses, persona
 
 ## 10. Keeping this true
 
-This playbook describes how work is actually done. When the routine changes, for example when roadmap 0.13 gives agents their own git environment, the card that changes it also updates this file. `[technical-writer]` checks it against the Charter before each release.
+This playbook describes how work is actually done. When the routine changes, the card that changes it also updates this file. `[technical-writer]` checks it against the Charter before each release.
