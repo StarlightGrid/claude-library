@@ -345,6 +345,11 @@ class FixtureLibrary(unittest.TestCase):
             "   - keep scratch files in your session scratchpad."))
         self.assertClean(self.lint())
 
+    def test_b08_two_shell_rule_items_fail(self):
+        # Exactly one Shell rule item: a second one, even a complete one, is a problem.
+        self.playbook = playbook(section4_extra=SHELL_ITEM + "\n" + SHELL_ITEM.replace("8. ", "9. ", 1))
+        self.assertProblem(self.lint(), "PLAYBOOK.md")
+
     # (e) malformed profiles are reported, never a crash
 
     def test_e01_profile_without_front_matter_is_a_problem(self):
