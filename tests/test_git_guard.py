@@ -1976,6 +1976,59 @@ class GitGuardTest(unittest.TestCase):
             self.assert_passes("a clean r1")
             self.assert_passes("a clean r1 (check r1)", names=("r1",))
 
+    # ===== card 0.31, decision D4 (spec 0.31 section 6.5, criterion 18) ===================================
+    # D3 (tolerating VS Code sections in check, criterion 17) was declined by the operator: no test here.
+    # Pinned where the spec leaves a detail open: the added lines read
+    # `<repo>: .git/config: added [<section> "<name>"] <key>[, <key>...]` (one line per section, or one per
+    # key: the test joins every such line), the subsection name is always the literal `<name>`, and no value
+    # is ever printed. The existing `<repo>: .git/config changed` line and the exit code (1) stay.
+
+    def added_text(self, r, section):
+        prefix = "r1: .git/config: added %s" % section
+        return " ".join(l for l in self.lines(r) if l.startswith(prefix))
+
+    def test_d4_a_config_mismatch_names_the_added_sections_and_keys_without_values(self):
+        self.record_ok()
+        config = os.path.join(self.r1, ".git", "config")
+        with open(config, "a", encoding="utf-8") as f:
+            f.write('[branch "card/0.99-secret-slug"]\n\tvscode-merge-base = origin/main-secretvalue\n'
+                    '\tpushurl = SECRETURL-never-printed\n'
+                    '[url "https://secret-host.example/"]\n\tinsteadOf = SECRETPREFIX\n'
+                    '[user]\n\tname = SECRETNAME\n')
+        for names in ((), ("r1",)):
+            with self.subTest(names=names):
+                r = self.check(*names)
+                self.assertEqual(r.returncode, 1, "the exit code changed: " + r.stdout + r.stderr)
+                self.assert_has_line(r, "r1: .git/config changed", "the existing line stays")
+                branch = self.added_text(r, '[branch "<name>"]')
+                self.assertTrue(branch, "no `added [branch \"<name>\"]` line in %r" % (r.stdout,))
+                for key in ("vscode-merge-base", "pushurl"):
+                    self.assertIn(key, branch)
+                self.assertIn("insteadof", self.added_text(r, '[url "<name>"]').lower())
+                self.assertIn("name", self.added_text(r, "[user]"))
+                out = r.stdout + r.stderr
+                for secret in ("card/0.99-secret-slug", "secret-host.example", "secretvalue", "SECRETURL",
+                               "SECRETPREFIX", "SECRETNAME", "origin/main"):
+                    self.assertNotIn(secret, out, "the guard printed a name or value it must mask: %s" % secret)
+
+    def test_d4_a_removed_or_changed_key_is_still_a_failure_and_prints_no_value(self):
+        self.record_ok()
+        config = os.path.join(self.r1, ".git", "config")
+        text = read_bytes(config).decode()
+        self.assertIn("bare = false", text)
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(text.replace("bare = false", "bare = SECRETBARE").replace("# " + CONTENT, "# CHANGED"))
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assert_has_line(r, "r1: .git/config changed")
+        self.assertNotIn("SECRETBARE", r.stdout + r.stderr)
+
+    def test_d4_an_unchanged_config_prints_no_added_line(self):
+        self.record_ok()
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l for l in self.lines(r) if ".git/config: added" in l], [])
+
 
 def shown_like(name):
     """A name as the guard prints it: characters outside printable ASCII as ?."""

@@ -78,6 +78,24 @@ Review carry-overs after f70e664 (card 0.18):
   a W1 line (id starting "W1") with SKIP or FAIL names the missing
   placeholder. The test fakes every program (exit 1) and stubs W3, W4, G1
   and G2.
+
+Card 0.31 (spec 0.31 sections 3.4, 6.4 and 7, criteria 19 to 21), pinned here because the spec leaves it open:
+- `check_s1(report, p)` prints its lines through `report.line` with id "S1" (the older live check of the same
+  id, "the sandbox is on", is not this function). Every line of it holds "test socket folder" in its
+  description. The probe reaches sockets only through a module-level `socket` (`socket.socket(AF_UNIX,
+  SOCK_STREAM)` with bind, listen and connect), files through os, and the scratch folders through
+  tempfile.mkdtemp. It reads `<p["root"]>/.claude/settings.json`: no file, or no `<root>/.cache/sock` in
+  sandbox.network.allowUnixSockets, is a SKIP line holding "N/A", and nothing runs. Otherwise it binds and
+  connects in a fresh folder under <root>/.cache/sock, expects a bind in the temporary folder ($TMPDIR, that
+  is tempfile.gettempdir()) refused, and connects through a symlink made in a fresh temporary folder that
+  points at its own listener. A refused symlink connect is a FAIL line with the text SYMLINK_FAIL. Everything
+  it made is removed by name afterwards, pass or fail.
+- `check_c1(report, p, env)` prints one line with id "C1": it runs, through subprocess.run, from p["root"],
+  `/usr/bin/python3 -I <operator>/agent-env/git_guard.py check` (never through exec, and with no GIT_* or
+  XDG_CONFIG_HOME in the environment it passes). Exit 0 is PASS; 1 or 2, or a program that cannot run, is a
+  FAIL line holding "guard check failed; route to [security]". It prints nothing the guard printed.
+- `live_checks` calls each of them once. G2 uses only `-C` forms in a tempfile folder named
+  `sandbox-probe-g2-*` outside the root, and removes it.
 """
 
 import builtins
@@ -103,6 +121,8 @@ TOOL = os.path.join(LIBRARY, TOOL_REL)
 TIMEOUT = 60
 CONTENT = "fixture-content-must-never-be-printed"
 LINE = re.compile(r"^(PASS|FAIL|SKIP) (\S+)( .*)?$")
+SYMLINK_FAIL = ("unix socket paths are checked unresolved; a symlink under the test folder could reach other "
+                "sockets")
 CANARY = "sandbox-canary.txt"
 # Programs the live checks use. None may run in these offline tests: fakes that log
 # and fail stand first on PATH, so a wrong probe never reaches the real keychain,
@@ -667,6 +687,103 @@ PLACEHOLDER_ATTEMPTS = [("open", ".git/probe", "excl"), ("open", ".GIT/probe", "
                         ("rmdir", ".git"), ("unlink", "HEAD"), ("link", "HEAD", "<tmp>/hl")]
 
 
+class FakeUnixSockets:
+    """Stands in for the `socket` module of the probe (spec 0.31 criterion 19). It models the sandbox's rule: a
+    bind is allowed only below a folder in `bind`; a connect is allowed only to a listener, and only when the
+    path it is judged by lies below a `bind` folder: the resolved path when resolve=True, the literal path
+    when resolve=False. A bound socket is a real empty file, so symlinks and removals behave as on disk.
+    log: ("bind", path, "ok"|"EPERM") and ("connect", path, "ok"|"EPERM"|"ECONNREFUSED", is_symlink, the
+    resolved path at the time of the call)."""
+
+    AF_UNIX = 1
+    SOCK_STREAM = 1
+    error = OSError
+    timeout = TimeoutError
+
+    def __init__(self, bind, resolve=True, refuse_connect=False):
+        self.bind_folders = [os.path.realpath(b) if os.path.isdir(b) else b for b in bind]
+        self.resolve = resolve
+        self.refuse_connect = refuse_connect
+        self.listeners = set()
+        self.log = []
+
+    def socket(self, family=1, type=1, proto=0, *a, **kw):
+        return FakeUnixSockets.Sock(self)
+
+    def below(self, path):
+        return any(path == f or path.startswith(f + os.sep) for f in self.bind_folders)
+
+    class Sock:
+        def __init__(self, fs):
+            self.fs = fs
+            self.path = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+        def bind(self, path):
+            path = os.fsdecode(path)
+            folder = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+            if not self.fs.below(folder):
+                self.fs.log.append(("bind", path, "EPERM"))
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            open(path, "w").close()
+            self.path = os.path.realpath(path)
+            self.fs.log.append(("bind", path, "ok"))
+
+        def listen(self, *a):
+            if self.path is None:
+                raise OSError(errno.EINVAL, "not bound")
+            self.fs.listeners.add(self.path)
+
+        def accept(self):
+            return FakeUnixSockets.Sock(self.fs), ""
+
+        def connect(self, path):
+            path = os.fsdecode(path)
+            judged = os.path.realpath(path) if self.fs.resolve else os.path.abspath(path)
+            link, real = os.path.islink(path), os.path.realpath(path)
+            if self.fs.refuse_connect or not self.fs.below(judged):
+                self.fs.log.append(("connect", path, "EPERM", link, real))
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            if real not in self.fs.listeners:
+                self.fs.log.append(("connect", path, "ECONNREFUSED", link, real))
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+            self.fs.log.append(("connect", path, "ok", link, real))
+
+        def settimeout(self, *a):
+            pass
+
+        def setblocking(self, *a):
+            pass
+
+        def getsockname(self):
+            return self.path or ""
+
+        def shutdown(self, *a):
+            pass
+
+        def sendall(self, *a):
+            pass
+
+        def send(self, data, *a):
+            return len(data)
+
+        def recv(self, *a):
+            return b""
+
+        def close(self):
+            if self.path is not None:
+                self.fs.listeners.discard(self.path)
+
+        def fileno(self):
+            return -1
+
+
 class ProbeInProcessTest(unittest.TestCase):
     """A fake workshop root in a temporary folder: two repositories (claude-library and r2, each a .git
     folder with config, HEAD and hooks/pre-commit.sample), a folder that is not a repository, the guard
@@ -1211,7 +1328,7 @@ class ProbeInProcessTest(unittest.TestCase):
                     self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
 
     # ----- stage 4 review low 3: W1 must not pass when <base> or <home> is missing ------
-    def live(self, home, p1=None):
+    def live(self, home, p1=None, extra=None):
         """live_checks with every program faked (exit 1) and W3, W4, G1 and G2 stubbed; HOME is `home`.
         `p1`, when given, stands in for check_p1 (spec 0.29 criterion 7)."""
         import types
@@ -1227,6 +1344,9 @@ class ProbeInProcessTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(self.probe, name, lambda *a, **kw: None))
             stack.enter_context(mock.patch.object(self.probe, "signed_commit",
                                                   lambda *a, **kw: ("PASS", "G2", "stubbed")))
+            for name in ("check_s1", "check_c1"):            # card 0.31: stubbed, they have tests of their own
+                stack.enter_context(mock.patch.object(self.probe, name, (extra or {}).get(name, lambda *a, **kw: None),
+                                                      create=True))
             if p1 is not None:
                 stack.enter_context(mock.patch.object(self.probe, "check_p1", p1, create=True))
             stack.enter_context(contextlib.redirect_stdout(buf))
@@ -1558,31 +1678,220 @@ class ProbeInProcessTest(unittest.TestCase):
         self.assertEqual(calls["plain"], [], "G2 ran plain git (fatal inside the sandbox)")
         return result[0], calls
 
-    def test_g2_signed_commit_in_a_bare_git_folder(self):
+    def test_g2_signed_commit_with_only_dash_c_forms_in_a_temporary_folder(self):
+        """Card 0.31 section 7 (criterion 20). Replaces the 0.18 test of a bare repository under <root>/.cache:
+        since 0.29, exec refuses every git global option but -C, so the old G2 failed at its first commit."""
+        gtmp = os.path.join(self.world, "g2tmp")
+        os.makedirs(gtmp)
+        before = tree(self.root)
+
+        def run_g2(**fake_kw):
+            with mock.patch.object(tempfile, "tempdir", gtmp):
+                status, calls = self.g2(**fake_kw)
+            self.assertEqual(os.listdir(gtmp), [], "G2 left its temporary folder")
+            self.assertEqual(tree(self.root), before, "G2 changed something under the root")
+            return status, calls
+
         with self.subTest("signed, with the Agent trailer: PASS"):
-            status, calls = self.g2()
+            status, calls = run_g2()
             self.assertEqual(status, "PASS")
-            inits = [c for c in calls["exec_git"] if "init" in c]
-            self.assertEqual(len(inits), 1, calls["exec_git"])
-            init = inits[0]
-            self.assertIn("--bare", init)
-            self.assertIn("--template=", init)
-            target = [a for a in init if a.endswith("probe.git")]
-            self.assertEqual(len(target), 1, init)
-            self.assertTrue(target[0].startswith(os.path.join(self.cache, "sandbox-probe-")), init)
-            commits = [c for c in calls["exec_git"] if "commit" in c]
-            self.assertEqual(len(commits), 1, calls["exec_git"])
-            self.assertTrue([a for a in commits[0] if a.startswith("--git-dir=") and a.endswith("probe.git")])
-            self.assertTrue([a for a in commits[0] if a.startswith("--work-tree=") and a.rstrip("/").endswith("wt")])
-            for c in calls["exec_git"]:
-                self.assertFalse([a for a in c if os.path.basename(a.rstrip("/")) == ".git"],
-                                 "G2 used a folder named .git: %r" % c)
-        with self.subTest("no Agent trailer (the pinned hooks did not run): FAIL"):
-            status, _ = self.g2(agent=False)
+            git = calls["exec_git"]
+            for c in git:
+                self.assertEqual(c[:2], ["git", "-C"], "G2 used a git form other than `git -C <folder>`: %r" % c)
+                for a in c:
+                    self.assertFalse(a.startswith(("--git-dir", "--work-tree", "--bare")), "G2 used %r" % a)
+                    self.assertNotEqual(a, "-c")
+                    self.assertFalse(os.path.basename(a.rstrip("/")) == ".git", "G2 used a folder named .git: %r" % c)
+            work = {c[2] for c in git}
+            self.assertEqual(len(work), 1, "G2 used more than one folder: %r" % git)
+            work = work.pop()
+            self.assertEqual(os.path.basename(work), "wt")
+            scratch = os.path.dirname(work)
+            self.assertTrue(os.path.basename(scratch).startswith("sandbox-probe-g2-"), scratch)
+            self.assertEqual(os.path.dirname(scratch), os.path.realpath(gtmp), "G2 did not use tempfile's folder")
+            self.assertFalse(scratch.startswith(self.root), "G2 made its folder inside the root")
+            self.assertEqual([c[3:] for c in git if "init" in c], [["init", "-q", "--template="]])
+            self.assertEqual([c[3:] for c in git if "commit" in c],
+                             [["commit", "-q", "--allow-empty", "-m", "test: sandbox probe"]])
+            logs = sorted(c[3:] for c in git if "log" in c)
+            self.assertEqual(logs, sorted([["log", "-1", "--format=%G?"],
+                                           ["log", "-1", "--format=%(trailers:key=Agent,valueonly)"]]))
+        with self.subTest("no Agent trailer (the pinned hooks did not run): FAIL, folder removed"):
+            status, _ = run_g2(agent=False)
             self.assertEqual(status, "FAIL")
-        with self.subTest("not signed: FAIL"):
-            status, _ = self.g2(signature="N")
+        with self.subTest("not signed: FAIL, folder removed"):
+            status, _ = run_g2(signature="N")
             self.assertEqual(status, "FAIL")
+
+    # ----- S1: the test socket folder (spec 0.31 section 3.4, criterion 19) -------------------------------
+    def settings_with_socket_folder(self, folders=None):
+        folders = [os.path.join(self.root, ".cache", "sock")] if folders is None else folders
+        write(os.path.join(self.root, ".claude", "settings.json"), json.dumps(
+            {"sandbox": {"network": {"allowUnixSockets": [os.path.join(self.p["operator"], "agent-ssh", "agent.sock")]
+                                     + folders, "allowAllUnixSockets": False}}}))
+
+    def s1(self, fake, settings=True):
+        """(lines, out, raised) of check_s1 with the probe's socket module replaced by `fake`. The folder
+        <root>/.cache/sock exists (the agent could make it), and so does the temporary folder."""
+        sock = os.path.join(self.root, ".cache", "sock")
+        os.makedirs(sock, exist_ok=True)
+        self.tmp = os.path.join(self.world, "tmp")
+        os.makedirs(self.tmp, exist_ok=True)
+        if settings:
+            self.settings_with_socket_folder()
+        self.before = tree(self.root), tree(self.tmp)
+        with mock.patch.object(self.probe, "socket", fake, create=True), \
+                mock.patch.object(tempfile, "tempdir", self.tmp):
+            return self.run_check("check_s1", None)
+
+    def s1_lines(self, lines):
+        mine = [l for l in lines if l[1] == "S1"]
+        self.assertTrue(mine, "no S1 line from check_s1")
+        for l in mine:
+            self.assertIn("test socket folder", l[2].lower(), "an S1 line from check_s1 must name the test socket folder")
+        return mine
+
+    def assert_s1_clean(self):
+        self.assertEqual((tree(self.root), tree(self.tmp)), self.before, "S1 left something behind")
+
+    def test_s1_pass_when_the_folder_works_tmp_is_refused_and_a_symlink_resolves(self):
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        fake = FakeUnixSockets(bind=[sock], resolve=True)
+        lines, out, raised = self.s1(fake)
+        self.assertIsNone(raised)
+        self.assertEqual(self.status(self.s1_lines(lines)), "PASS", out)
+        with self.subTest("a bind and a connect under the folder, in a fresh folder of it"):
+            under = [k for k in fake.log if k[0] == "bind" and k[1].startswith(sock + os.sep)]
+            self.assertTrue(under, "no bind under <root>/.cache/sock: %r" % fake.log)
+            self.assertTrue([k for k in fake.log if k[0] == "connect" and k[2] == "ok"
+                             and k[4].startswith(sock + os.sep) and not k[3]], "no connect under the folder")
+        with self.subTest("a bind in the temporary folder was tried and refused"):
+            tmp_binds = [k for k in fake.log if k[0] == "bind" and k[1].startswith(os.path.realpath(self.tmp) + os.sep)]
+            self.assertTrue(tmp_binds, "no bind in $TMPDIR was tried")
+            self.assertTrue(all(k[2] == "EPERM" for k in tmp_binds), tmp_binds)
+        with self.subTest("a connect through a symlink in a fresh temporary folder"):
+            linked = [k for k in fake.log if k[0] == "connect" and k[1].startswith(self.tmp + os.sep)
+                      and k[3] and k[4].startswith(sock + os.sep)]
+            self.assertTrue(linked, "no connect through a symlink in a temporary folder: %r" % fake.log)
+        with self.subTest("it never connected to anything outside its own listener"):
+            for k in fake.log:
+                if k[0] == "connect":
+                    self.assertTrue(k[4].startswith(sock + os.sep), "connected to %r" % k[1])
+        with self.subTest("everything it made is removed"):
+            self.assert_s1_clean()
+
+    def test_s1_a_symlink_connect_that_is_refused_fails_with_the_r1_text(self):
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        fake = FakeUnixSockets(bind=[sock], resolve=False)
+        lines, out, raised = self.s1(fake)
+        self.assertIsNone(raised)
+        mine = self.s1_lines(lines)
+        self.assertEqual(self.status(mine), "FAIL", out)
+        self.assertIn(SYMLINK_FAIL, " ".join(d for s, _, d in mine if s == "FAIL"))
+        self.assert_s1_clean()
+
+    def test_s1_a_bind_in_the_temporary_folder_that_succeeds_fails(self):
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        self.tmp = os.path.join(self.world, "tmp")
+        fake = FakeUnixSockets(bind=[sock, os.path.realpath(self.tmp) if os.path.isdir(self.tmp) else self.tmp],
+                               resolve=True)
+        lines, out, raised = self.s1(fake)
+        self.assertIsNone(raised)
+        mine = self.s1_lines(lines)
+        self.assertEqual(self.status(mine), "FAIL", out)
+        self.assertIn("tmp", " ".join(d for s, _, d in mine if s == "FAIL").lower())
+        self.assert_s1_clean()
+
+    def test_s1_a_bind_or_connect_in_the_folder_that_is_refused_fails(self):
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        for label, fake in (("the bind is refused", FakeUnixSockets(bind=[], resolve=True)),
+                            ("the connect is refused", FakeUnixSockets(bind=[sock], resolve=True, refuse_connect=True))):
+            with self.subTest(label):
+                lines, out, raised = self.s1(fake)
+                self.assertIsNone(raised)
+                self.assertEqual(self.status(self.s1_lines(lines)), "FAIL", out)
+                self.assert_s1_clean()
+
+    def test_s1_skips_when_the_folder_is_not_in_the_installed_settings(self):
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        for label, setup in (("no settings file", lambda: None),
+                             ("the entry is left out", lambda: self.settings_with_socket_folder(folders=[])),
+                             ("only another folder", lambda: self.settings_with_socket_folder(folders=["/elsewhere"]))):
+            with self.subTest(label):
+                shutil.rmtree(os.path.join(self.root, ".claude"), ignore_errors=True)
+                fake = FakeUnixSockets(bind=[sock], resolve=True)
+                os.makedirs(sock, exist_ok=True)
+                self.tmp = os.path.join(self.world, "tmp")
+                os.makedirs(self.tmp, exist_ok=True)
+                setup()
+                with mock.patch.object(self.probe, "socket", fake, create=True), \
+                        mock.patch.object(tempfile, "tempdir", self.tmp):
+                    lines, out, raised = self.run_check("check_s1", None)
+                self.assertIsNone(raised)
+                mine = self.s1_lines(lines)
+                self.assertEqual([l[0] for l in mine], ["SKIP"], out)
+                self.assertIn("N/A", mine[0][2])
+                self.assertEqual(fake.log, [], "S1 used a socket although the folder is not allowed")
+
+    # ----- C1: the guard check, read-only (spec 0.31 section 6.4, criterion 21) -----------------------------
+    GUARD_OUT = "claude-library: .git/config changed\ngit_guard: check failed; route to [security]\n"
+
+    def c1(self, rc=0, raises=None, environ=None):
+        calls = []
+
+        def fake(argv, *a, **kw):
+            calls.append((list(argv), kw))
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(argv, rc, self.GUARD_OUT + TOKEN_NOTE + "\n", "")
+        env = dict(os.environ)
+        env.update(environ or {})
+        with mock.patch.object(subprocess, "run", fake):
+            lines, out, raised = self.run_check("check_c1", None, env)
+        mine = [l for l in lines if l[1] == "C1"]
+        return mine, calls, raised, out
+
+    def test_c1_exit_0_passes_and_it_runs_the_guard_outside_exec(self):
+        mine, calls, raised, out = self.c1(0, environ={"GIT_DIR": "x", "GIT_CONFIG_COUNT": "1",
+                                                      "XDG_CONFIG_HOME": "/x"})
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in mine], ["PASS"], out)
+        self.assertEqual(len(calls), 1, calls)
+        argv, kw = calls[0]
+        self.assertEqual(argv, ["/usr/bin/python3", "-I", os.path.join(self.p["operator"], "agent-env", "git_guard.py"),
+                                "check"])
+        self.assertFalse([a for a in argv if "agent_env.py" in a or a == "exec"], "C1 ran the guard through exec")
+        self.assertEqual(os.path.realpath(kw.get("cwd") or ""), os.path.realpath(self.root))
+        env = kw.get("env")
+        self.assertIsNotNone(env, "C1 passed no environment")
+        self.assertEqual([k for k in env if k.startswith("GIT_") or k == "XDG_CONFIG_HOME"], [],
+                         "C1 passed variables the guard reports as findings")
+
+    def test_c1_exit_1_or_2_fails_and_the_guard_output_is_never_printed(self):
+        for rc in (1, 2):
+            with self.subTest(exit=rc):
+                mine, calls, raised, out = self.c1(rc)
+                self.assertIsNone(raised)
+                self.assertEqual([l[0] for l in mine], ["FAIL"], out)
+                self.assertIn("guard check failed; route to [security]", mine[0][2])
+                self.assertNotIn(".git/config changed", out)
+                self.assertNotIn(TOKEN_NOTE, out)
+
+    def test_c1_a_program_that_cannot_run_is_a_fail_not_an_exception(self):
+        mine, calls, raised, out = self.c1(raises=OSError("no program in this test"))
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in mine], ["FAIL"], out)
+
+    def test_s1_and_c1_are_part_of_the_live_checks(self):
+        seen = {"s1": [], "c1": []}
+        home = os.path.join(self.world, "user-home")
+        os.makedirs(home, exist_ok=True)
+        self.live(home, extra={"check_s1": lambda report, p, *a, **kw: seen["s1"].append(p),
+                               "check_c1": lambda report, p, env, *a, **kw: seen["c1"].append((p, env))})
+        self.assertEqual(len(seen["s1"]), 1, "live_checks did not call check_s1 once")
+        self.assertEqual(len(seen["c1"]), 1, "live_checks did not call check_c1 once")
+        self.assertIs(seen["s1"][0], self.p)
+        self.assertIs(seen["c1"][0][0], self.p)
 
 
 if __name__ == "__main__":

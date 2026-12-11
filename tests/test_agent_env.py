@@ -82,6 +82,10 @@ LIBRARY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL_REL = "tools/agent_env.py"
 TOOL = os.path.join(LIBRARY, TOOL_REL)
 TIMEOUT = 60
+# Card 0.31 (spec 0.31 section 3.2): the workspace folder above claude-library, and the one folder under
+# it that a socket test may use: <workspace>/.cache/sock (the sandbox allows Unix sockets there only).
+WORKSPACE = os.path.dirname(LIBRARY)
+SOCK_FOLDER = os.path.join(WORKSPACE, ".cache", "sock")
 
 NAME = "Starlight Test Agent"
 EMAIL = "0+starlight-test-agent@users.noreply.github.com"
@@ -388,18 +392,68 @@ class AgentEnvTest(unittest.TestCase):
 
     # ----- the agent-only ssh-agent (card 0.18) ------------------------------
 
-    def require_unix_sockets(self):
-        """Skip (never fail) when this process may not bind a Unix socket: inside the sandbox."""
-        probe = os.path.join(self.world, "s.probe")
+    def bind_ok(self, folder):
+        """True when this process may bind a Unix socket in `folder` (the probe socket is removed again)."""
+        probe = os.path.join(folder, "s.probe")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.bind(probe)
         except OSError:
-            self.skipTest(SOCKET_SKIP)
+            return False
         finally:
             s.close()
             if os.path.lexists(probe):
                 os.remove(probe)
+        return True
+
+    def require_unix_sockets(self):
+        """Skip (never fail) when this process may not bind a Unix socket. Card 0.31 (spec 3.2): first try
+        the test world; if that fails, try <workspace>/.cache/sock (the one folder the sandbox allows), and
+        then the operator folder of this test (so agent-ssh/agent.sock and the default <out>) moves there.
+        Socket tests never bind anywhere else."""
+        if getattr(self, "sockets_ready", False):
+            return
+        if self.bind_ok(self.world):
+            self.sockets_ready = True
+            return
+        folder = SOCK_FOLDER
+        made_folder = not os.path.isdir(folder)
+        moved = None
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            moved = tempfile.mkdtemp(prefix="", dir=folder)     # 8 random characters
+            usable = self.bind_ok(moved)
+        except OSError:
+            usable = False
+        if not usable:
+            if moved is not None and os.path.isdir(moved):
+                os.rmdir(moved)
+            if made_folder and os.path.isdir(folder) and not os.listdir(folder):
+                os.rmdir(folder)
+            self.skipTest(SOCKET_SKIP)
+        self.move_operator(os.path.realpath(moved))
+        self.sockets_ready = True
+
+    def move_operator(self, new):
+        """Points paths.operator (and so <out>, agent-ssh and the socket) at `new`. Anything init made in
+        the old operator folder is made again, because the generated files hold the <out> path."""
+        had_init = os.path.exists(os.path.join(self.out, "manifest.json"))
+        remove_tree(self.operator)
+        self.operator = new
+        self.out = os.path.join(new, "agent-env")
+        self.agent_ssh = os.path.join(new, "agent-ssh")
+        self.socket = os.path.join(self.agent_ssh, "agent.sock")
+        with open(self.config, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["paths"]["operator"] = new
+        write(self.config, json.dumps(cfg, indent=2) + "\n")
+        self.addCleanup(self.remove_sock_operator, new)
+        if had_init:
+            self.init_ok()
+
+    def remove_sock_operator(self, path):
+        remove_tree(path)
+        self.assertFalse(os.path.lexists(path), "the socket operator folder was not removed")
 
     def start_fixture_agent(self, keys=("id_auth", "id_signing")):
         """The fixture's own agent-only ssh-agent at <operator>/agent-ssh/agent.sock, holding `keys`.
@@ -479,7 +533,15 @@ class AgentEnvTest(unittest.TestCase):
         return self.run_tool("exec", "--agent", agent, "--card", card, "--config", self.config,
                              "--out", out or self.out, "--", *cmd, env=env)
 
+    def ensure_init(self):
+        """Card 0.31 (spec 4.4): claude-settings refuses without a matching <out>/operator_hook.py, as the
+        operator runs init first. The result is not checked: a test of a refusal may have a config init
+        refuses too."""
+        if not os.path.exists(os.path.join(self.out, "manifest.json")):
+            self.init()
+
     def claude_settings(self, *extra, target=None):
+        self.ensure_init()
         return self.run_tool("claude-settings", "--config", self.config, "--target", target or self.root, *extra)
 
     def exec_env(self, **kw):
@@ -630,6 +692,7 @@ class TestAgentEnv(AgentEnvTest):
             self.assertRegex(m["inputs"], r"^[0-9a-f]{64}$")
             want = ({"gitconfig", "allowed_signers", "id_auth.pub", "id_signing.pub", "known_hosts"}   # 0.18 c7
                     | {"git_guard.py"}                                                                  # 0.18 c37
+                    | {"operator_hook.py", "sync_agents.py"}                                            # 0.31 c6
                     | {"hooks/" + n for n in os.listdir(hooks)})
             self.assertEqual(set(m["files"]), want)
             for rel, digest in m["files"].items():
@@ -1427,7 +1490,8 @@ class TestAgentEnv(AgentEnvTest):
 
 POLICY_REL = "tools/sandbox_policy.json"
 POLICY = os.path.join(LIBRARY, POLICY_REL)
-PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "repo")
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "testSockets", "repo")
+MAX_SOCKET = 103                # bytes in a Unix socket path on macOS
 LIVENESS_HINT = "ssh-agent start"
 MIN_CLAUDE = "2.1.341"
 
@@ -1460,7 +1524,7 @@ SANDBOX_TEMPLATE = {
     "network": {
         "allowedDomains": ["github.com:22", "github.com:443", "ssh.github.com:443", "api.github.com:443"],
         "deniedDomains": [],
-        "allowUnixSockets": ["{agentSocket}"],
+        "allowUnixSockets": ["{agentSocket}", "{testSockets}"],     # spec 0.31 section 3.1
         "allowAllUnixSockets": False,
         "allowLocalBinding": False,
     },
@@ -1478,7 +1542,7 @@ ROOT_DENY = ["{root}/.git", "{root}/HEAD"]
 REPO_DENY = ["{repo}/.git/config", "{repo}/.git/hooks", "{repo}/.git/commondir", "{repo}/.git/modules"]
 
 # Spec 0.18 section 5.3. Permission rules use //<absolute path>: "//" then the path without its leading "/".
-DENY_TEMPLATE = [
+DENY_OLD = [
     "Read(//{secrets}/**)", "Read(//{home}/**)", "Read(//{base}/**)", "Read(~/.gitconfig)",
     "Read(~/.config/git/**)", "Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/Library/Keychains/**)",
     "Read(~/.netrc)",
@@ -1489,6 +1553,14 @@ DENY_TEMPLATE = [
     "Bash(*push --force*)", "Bash(*push -f *)", "Bash(*push --force-with-lease*)", "Bash(*push --mirror*)",
     "Bash(*push * +*)",
 ]
+# Spec 0.31 section 4.4: a tightening. No agent may write a profile or switch the VS Code setting back on.
+DENY_NEW = ["Edit(//{root}/.claude/agents/**)", "Edit(//{root}/.vscode/**)"]
+DENY_TEMPLATE = DENY_OLD + DENY_NEW
+# Spec 0.31 section 4.4: the one managed hook. The command is an absolute interpreter path, so the policy
+# check of sb02 (no absolute path in a policy value) lets exactly this value through.
+HOOK_COMMAND = "/usr/bin/python3 -I {operator}/agent-env/operator_hook.py --hook"
+HOOK_TEMPLATE = {"PostToolUse": [{"matcher": "Bash",
+                                  "hooks": [{"type": "command", "command": HOOK_COMMAND, "timeout": 120}]}]}
 # Spec 0.18 section 5.3 and 5.7: the always-ask list (push, deletes with no backup), as split by
 # spec 0.29 section 6.1: only `exec --push-gate` (a push to main, a branch deletion) asks.
 RETIRED_ASK = "Bash(*agent_env.py exec * push*)"
@@ -1763,7 +1835,7 @@ class TestAgentSandbox(AgentEnvTest):
     def values(self):
         return {"root": self.root, "operator": self.operator, "base": self.base, "secrets": self.secrets,
                 "secretsFile": os.path.join(self.secrets, "test.secrets.env"), "home": self.starlight_home,
-                "agentSocket": self.socket}
+                "agentSocket": self.socket, "testSockets": os.path.join(self.root, ".cache", "sock")}
 
     def repo_paths(self):
         """Spec 0.18 5.4.1 part 1: every direct subfolder of the root whose .git is a real folder, sorted."""
@@ -1783,6 +1855,8 @@ class TestAgentSandbox(AgentEnvTest):
             for v in value:
                 if isinstance(v, str) and "{repo}" in v:
                     out += [self.render(v.replace("{repo}", r)) for r in self.repo_paths()]
+                elif v == "{testSockets}" and len(self.values()["testSockets"].encode()) + 30 > MAX_SOCKET:
+                    continue        # spec 0.31 section 3.1: left out when the fixture socket would not fit
                 else:
                     out.append(self.render(v))
             return out
@@ -1817,6 +1891,7 @@ class TestAgentSandbox(AgentEnvTest):
             write(self.local_path(), local)
 
     def claude_settings(self, *extra, env=None):
+        self.ensure_init()
         return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, *extra, env=env)
 
     def ssh_agent(self, action, *extra, config=None, env=None):
@@ -1861,7 +1936,7 @@ class TestAgentSandbox(AgentEnvTest):
             net = sandbox.get("network", {})
             self.assertIs(net.get("allowAllUnixSockets"), False)
             self.assertIs(net.get("allowLocalBinding"), False)
-            self.assertEqual(net.get("allowUnixSockets"), [self.socket])
+            self.assertEqual(net.get("allowUnixSockets"), self.render(["{agentSocket}", "{testSockets}"]))
             self.assertEqual(sorted(net.get("allowedDomains", [])),
                              sorted(["github.com:22", "github.com:443", "ssh.github.com:443", "api.github.com:443"]))
 
@@ -1900,6 +1975,7 @@ class TestAgentSandbox(AgentEnvTest):
         claude_dir = os.path.join(self.root, ".claude")
 
         def run(tool):
+            self.ensure_init()
             return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, tool=tool)
 
         with self.subTest("control: an unchanged copy of the policy renders"):
@@ -1933,6 +2009,7 @@ class TestAgentSandbox(AgentEnvTest):
         claude_dir = os.path.join(self.root, ".claude")
 
         def run(tool):
+            self.ensure_init()
             return self.run_tool("claude-settings", "--config", self.config, "--target", self.root, tool=tool)
 
         with self.subTest("control: an unchanged copy of the policy renders"):
@@ -1966,6 +2043,8 @@ class TestAgentSandbox(AgentEnvTest):
             # An absolute path is a "/" run, at the start of a value or after "(", "=", "," or a space,
             # followed by a path segment. "~/", "{root}/x", "//{secrets}/**" and the settings-relative
             # "Edit(/**)" of section 5.3 are fine.
+            if t == HOOK_COMMAND:
+                continue        # spec 0.31 section 4.4: the managed hook command names the system python
             for m in re.finditer(r"(?:^|(?<=[(\s=,]))/+(?=[A-Za-z0-9._-])", t):
                 self.fail("absolute path in policy value %r" % t)
         self.assertTrue(found, "the policy uses no placeholder at all")
@@ -2068,7 +2147,7 @@ class TestAgentSandbox(AgentEnvTest):
             r = self.claude_settings()
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             data = self.settings()
-            self.assertEqual(set(data), {"attribution", "env", "permissions", "sandbox"})
+            self.assertEqual(set(data), {"attribution", "env", "permissions", "sandbox", "hooks"})   # 0.31 4.4
             self.assertEqual(set(data["env"]), {TEAMS} | set(ENV_TEMPLATE))
         existing = {
             # Card 0.18 criterion 26: a Bash allow entry in the shared file is refused, so a Read one here.
@@ -3445,8 +3524,9 @@ class TestAgentSandbox(AgentEnvTest):
             tools = os.path.join(self.world, "lib-copy", "tools")
             remove_tree(os.path.dirname(tools))
             os.makedirs(tools)
-            for n in ("agent_env.py", "sandbox_policy.json"):
-                shutil.copy2(os.path.join(LIBRARY, "tools", n), os.path.join(tools, n))
+            for n in ("agent_env.py", "sandbox_policy.json", "operator_hook.py", "sync_agents.py"):
+                if os.path.exists(os.path.join(LIBRARY, "tools", n)):       # operator_hook.py: card 0.31
+                    shutil.copy2(os.path.join(LIBRARY, "tools", n), os.path.join(tools, n))
             write(os.path.join(tools, "git_guard.py"), self.read_bytes(guard).decode("utf-8") + "\n# changed\n")
             before = snapshot(self.out)
             r = self.run_tool("init", "--config", self.config, "--out", self.out, "--check",
@@ -3465,6 +3545,7 @@ class TestAgentSandbox(AgentEnvTest):
 
         def run(fakes=None):
             if fakes:
+                self.ensure_init()
                 return self.run_tool("claude-settings", "--config", self.config, "--target", self.root,
                                      tool=self.listing_tool(fakes))
             return self.claude_settings()
@@ -4018,6 +4099,516 @@ class TestPushGateThroughExec(PushGateBase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIsNone(self.remote_head("refs/heads/" + b))
             self.assertEqual(self.remote_head("refs/heads/main"), c4)
+
+
+# ----- card 0.31: agent-runnable checks (specs/0.31-agent-runnable-checks.md, criteria 1 to 11) ---------------
+#
+# Pinned here where the spec leaves a detail open:
+# - claude-settings prints the "too long" line (criterion 2) to stdout or stderr; the test reads both.
+# - The managed hook entry is found by its command string (spec 4.4); the test does not care whether it sits
+#   in its own matcher group, only that it appears once, with matcher "Bash", type "command", timeout 120.
+# - The operator folder of a socket test moves to <workspace>/.cache/sock only through the fixture's
+#   require_unix_sockets (criterion 10). SOCK_FOLDER is a module global so the fixture's own test can point it
+#   at a temporary folder; no other test in this file touches <workspace>/.cache.
+
+SWITCH_REFUSED = "agent_env: switch refused:"
+TOO_LONG = re.compile(r"claude-settings: test socket folder path too long \(\d+ bytes\); "
+                      r"socket tests will skip")
+
+
+def short_dir(test, prefix="ar-"):
+    """A short, real temporary folder outside every repository. /tmp first (macOS tmp folders are long
+    enough to push <root>/.cache/sock past the 73-byte limit of spec 0.31 section 3.1); inside the sandbox
+    /tmp is not writable and $TMPDIR is already short."""
+    for base in ("/tmp", None):
+        try:
+            path = os.path.realpath(tempfile.mkdtemp(prefix=prefix, dir=base))
+        except OSError:
+            continue
+        test.addCleanup(remove_tree, path)
+        return path
+    test.fail("no temporary folder")
+
+
+class SettingsChecksBase(AgentEnvTest):
+    """claude-settings helpers for the 0.31 criteria. The sandbox suite's own helpers live in
+    TestAgentSandbox, which this file does not subclass (it would run all of that class again)."""
+
+    def settings_file(self, root=None):
+        return os.path.join(root or self.root, ".claude", "settings.json")
+
+    def settings_data(self, root=None):
+        with open(self.settings_file(root), encoding="utf-8") as f:
+            return json.load(f)
+
+    def set_root(self, root):
+        with open(self.config, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["paths"]["root"] = root
+        write(self.config, json.dumps(cfg, indent=2) + "\n")
+        self.root = root
+        os.makedirs(root, exist_ok=True)
+
+    def run_settings(self, *extra, root=None):
+        return self.run_tool("claude-settings", "--config", self.config, "--target", root or self.root, *extra)
+
+    def hook_command(self):
+        return "/usr/bin/python3 -I %s/agent-env/operator_hook.py --hook" % self.operator
+
+    def handlers(self, data, event="PostToolUse"):
+        """[(matcher, handler)] of every handler of `event`."""
+        out = []
+        for group in (data.get("hooks") or {}).get(event, []):
+            for h in group.get("hooks", []):
+                out.append((group.get("matcher"), h))
+        return out
+
+    def read_raw(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+
+class TestSettingsChecks(SettingsChecksBase):
+    """Spec 0.31 criteria 1 to 5: the policy, the rendering, the deny rules and the managed hook."""
+
+    # 1 ---------------------------------------------------------------------
+    def test_rc01_policy_lists_the_test_socket_folder(self):
+        self.assertTrue(os.path.isfile(POLICY), POLICY_REL)
+        with open(POLICY, encoding="utf-8") as f:
+            net = json.load(f)["sandbox"]["network"]
+        with self.subTest("the policy: agent socket, then the test folder; no blanket allow"):
+            self.assertEqual(net.get("allowUnixSockets"), ["{agentSocket}", "{testSockets}"])
+            self.assertIs(net.get("allowAllUnixSockets"), False)
+        with self.subTest("PLACEHOLDERS in agent_env.py holds testSockets"):
+            self.assertIn("testSockets", load_agent_env().PLACEHOLDERS)
+        with self.subTest("rendered: [<agent socket>, <root>/.cache/sock], nothing else in the network block"):
+            self.set_root(os.path.join(short_dir(self), "root"))
+            self.init_ok()
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rendered = self.settings_data()["sandbox"]["network"]
+            self.assertEqual(rendered["allowUnixSockets"], [self.socket, os.path.join(self.root, ".cache", "sock")])
+            self.assertIs(rendered["allowAllUnixSockets"], False)
+            self.assertIs(rendered["allowLocalBinding"], False)
+            self.assertNotIn("test socket folder path too long", r.stdout + r.stderr)
+
+    # 2 ---------------------------------------------------------------------
+    def test_rc02_a_root_too_long_for_the_fixture_socket_leaves_the_entry_out(self):
+        base = short_dir(self)
+        # <root>/.cache/sock is len(root) + 12 bytes; the fixture socket adds 30: 73 fits, 74 does not.
+        for folder_len, fits in ((73, True), (74, False), (90, False)):
+            with self.subTest(folder_bytes=folder_len):
+                pad = folder_len - 12 - len(base) - 1
+                if pad < 1:
+                    self.skipTest("temporary folder too long to build a root of that length")
+                root = os.path.join(base, "r" * pad)
+                self.assertEqual(len(os.path.join(root, ".cache", "sock").encode()), folder_len)
+                self.set_root(root)
+                remove_tree(self.out)
+                remove_tree(os.path.join(root, ".claude"))
+                self.init_ok()
+                r = self.run_settings()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                socks = self.settings_data()["sandbox"]["network"]["allowUnixSockets"]
+                said = TOO_LONG.search(r.stdout + r.stderr)
+                if fits:
+                    self.assertEqual(socks, [self.socket, os.path.join(root, ".cache", "sock")])
+                    self.assertIsNone(said, "the too-long line was printed for a root that fits")
+                else:
+                    self.assertEqual(socks, [self.socket], "the entry was not left out")
+                    self.assertIsNotNone(said, "no 'test socket folder path too long' line: %r"
+                                         % (r.stdout + r.stderr))
+
+    # 3 ---------------------------------------------------------------------
+    def test_rc03_edit_denies_for_the_agent_profiles_and_the_vscode_folder(self):
+        self.init_ok()
+        r = self.run_settings()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        deny = self.settings_data()["permissions"]["deny"]
+        ask = self.settings_data()["permissions"]["ask"]
+        slash = self.root.lstrip("/")
+        with self.subTest("the two new deny rules, with // absolute paths"):
+            self.assertIn("Edit(//%s/.claude/agents/**)" % slash, deny)
+            self.assertIn("Edit(//%s/.vscode/**)" % slash, deny)
+        with self.subTest("every earlier deny rule is still there, unchanged"):
+            for rule in DENY_OLD:
+                want = (rule.replace("{secrets}", self.secrets.lstrip("/")).replace("{home}", self.starlight_home.lstrip("/"))
+                        .replace("{base}", self.base.lstrip("/")).replace("{operator}", self.operator.lstrip("/")))
+                self.assertIn(want, deny)
+        with self.subTest("every ask rule is unchanged"):
+            for rule in ASK_RULES:
+                self.assertIn(rule, ask)
+        with self.subTest("the policy file's deny list is the earlier rules plus the two"):
+            with open(POLICY, encoding="utf-8") as f:
+                self.assertEqual(sorted(json.load(f)["permissions"]["deny"]), sorted(DENY_TEMPLATE))
+
+    # 4 ---------------------------------------------------------------------
+    def test_rc04_the_managed_hook(self):
+        self.init_ok()
+        managed = {"type": "command", "command": self.hook_command(), "timeout": 120}
+        own = {"type": "command", "command": "/usr/local/bin/operators-own-hook", "timeout": 5}
+        path = self.settings_file()
+
+        def fresh(content):
+            remove_tree(os.path.join(self.root, ".claude"))
+            write(path, json.dumps(content))
+
+        def managed_found():
+            return [(m, h) for m, h in self.handlers(self.settings_data()) if h.get("command") == managed["command"]]
+
+        with self.subTest("a created file holds the managed hook, with the rendered command"):
+            remove_tree(os.path.join(self.root, ".claude"))
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(managed_found(), [("Bash", managed)])
+        with self.subTest("an operator hook is kept, in the same event and in another"):
+            fresh({"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [own]}],
+                             "PreToolUse": [{"matcher": "Bash", "hooks": [own]}]}})
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = self.settings_data()
+            self.assertIn(("Edit", own), self.handlers(data))
+            self.assertEqual(self.handlers(data, "PreToolUse"), [("Bash", own)])
+            self.assertEqual([h for _, h in managed_found()], [managed])
+        with self.subTest("a second run changes no byte"):
+            before = (self.read_raw(path), os.stat(path).st_mtime_ns)
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_raw(path), os.stat(path).st_mtime_ns), before)
+            self.assertEqual(self.run_settings("--check").returncode, 0)
+        with self.subTest("a managed entry that differs is replaced, not duplicated; --check says 1 first"):
+            data = self.settings_data()
+            data["hooks"]["PostToolUse"] = [{"matcher": "*", "hooks": [dict(managed, timeout=5)]},
+                                            {"matcher": "Edit", "hooks": [own]}]
+            write(path, json.dumps(data, indent=2) + "\n")
+            before = self.read_raw(path)
+            r = self.run_settings("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.read_raw(path), before, "--check wrote")
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(managed_found(), [("Bash", managed)])
+            self.assertIn(("Edit", own), self.handlers(self.settings_data()))
+            self.assertEqual(self.run_settings("--check").returncode, 0)
+        with self.subTest("a missing managed entry: --check exits 1 and writes nothing"):
+            data = self.settings_data()
+            del data["hooks"]
+            write(path, json.dumps(data, indent=2) + "\n")
+            before = self.read_raw(path)
+            r = self.run_settings("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.read_raw(path), before)
+
+    # 5 ---------------------------------------------------------------------
+    def test_rc05_claude_settings_refuses_without_the_installed_hook_copy(self):
+        claude_dir = os.path.join(self.root, ".claude")
+        hook = os.path.join(self.out, "operator_hook.py")
+
+        def missing():
+            if os.path.exists(hook):
+                os.remove(hook)
+
+        cases = [
+            ("the copy is missing", missing),
+            ("the copy differs from the manifest", lambda: write(hook, "# changed after init\n")),
+            ("init never ran", lambda: remove_tree(self.out)),
+        ]
+        for label, damage in cases:
+            with self.subTest(label):
+                remove_tree(self.out)
+                remove_tree(claude_dir)
+                self.init_ok()
+                damage()
+                r = self.run_settings()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(claude_dir), "something was written")
+                self.assertIn(INIT_HINT, r.stdout + r.stderr)
+        with self.subTest("control: after init the same run works"):
+            remove_tree(self.out)
+            self.init_ok()
+            r = self.run_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class ExecInProcess(PushGateBase):
+    """Spec 0.31 criteria 6 to 9: exec run in process with os.execvpe and the agent liveness faked, so the
+    tests need no socket and no network."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod = load_agent_env()
+
+    def run_exec(self, *cmd, card="0.31", agent="[architect]"):
+        """(exit code, stderr, execvpe mock) of `exec -- cmd`."""
+        argv = ["exec", "--agent", agent, "--card", card, "--config", self.config, "--out", self.out, "--"]
+        argv += list(cmd)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.parent_env(), clear=True), \
+                mock.patch.object(self.mod, "agent_alive", return_value=True), \
+                mock.patch.object(self.mod.os, "execvpe") as ex, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = self.mod.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, err.getvalue(), ex
+
+    def read_raw(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+
+class TestExecChecks(ExecInProcess):
+
+    # 6 ---------------------------------------------------------------------
+    def test_rc06_init_copies_the_hook_and_sync_agents(self):
+        for name in ("operator_hook.py", "sync_agents.py"):
+            src = os.path.join(LIBRARY, "tools", name)
+            self.assertTrue(os.path.isfile(src), "tools/%s not found (spec 0.31 section 4.2)" % name)
+            dst = os.path.join(self.out, name)
+            with self.subTest(name):
+                self.assertTrue(os.path.isfile(dst), "<out>/%s missing" % name)
+                self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o644)
+                self.assertEqual(self.read_raw(dst), self.read_raw(src))
+                self.assertEqual(self.manifest()["files"].get(name), sha256_file(dst))
+                self.assertEqual(self.manifest()["modes"].get(name), "0644")
+        with self.subTest("init --check exits 0 right after, and a second init changes no byte"):
+            self.assertEqual(self.init("--check").returncode, 0)
+            before = snapshot(self.out)
+            self.init_ok()
+            self.assertEqual(snapshot(self.out), before)
+        with self.subTest("exec stays fresh with both files present"):
+            code, err, ex = self.run_exec("git", "-C", self.repo, "status")
+            self.assertEqual(ex.call_count, 1, "exit %r: %s" % (code, err))
+        with self.subTest("exec refuses when a copy is edited after init"):
+            with open(os.path.join(self.out, "operator_hook.py"), "a", encoding="utf-8") as f:
+                f.write("# edited\n")
+            code, err, ex = self.run_exec("git", "-C", self.repo, "status")
+            self.assertEqual((code, ex.call_count), (125, 0), err)
+
+    # 7 ---------------------------------------------------------------------
+    def checkout(self, branch):
+        self.git("-C", self.repo, "checkout", "-q", branch)
+
+    def assert_switch_refused(self, label, *cmd):
+        code, err, ex = self.run_exec(*cmd)
+        self.assertEqual(ex.call_count, 0, "%s: execvpe was called; the switch was not refused" % label)
+        self.assertEqual(code, 125, "%s: exit %r, stderr %r" % (label, code, err))
+        self.assertTrue([l for l in err.splitlines() if l.startswith(SWITCH_REFUSED)],
+                        "%s: no %r line in %r" % (label, SWITCH_REFUSED, err))
+        for part in ("local main is behind this branch", "fetch origin main:main", "switch -c"):
+            self.assertIn(part, err, "%s: the message lacks %r" % (label, part))
+
+    def assert_passes(self, label, *cmd):
+        code, err, ex = self.run_exec(*cmd)
+        self.assertEqual(ex.call_count, 1, "%s: refused (exit %r): %s" % (label, code, err))
+        self.assertEqual(ex.call_args[0][1], list(cmd), label)
+
+    def test_rc07_switch_to_a_main_that_is_behind_is_refused(self):
+        R = self.repo
+        self.checkout("side")           # main (c1) is a strict ancestor of HEAD (c2)
+        spellings = [("switch main", ("git", "-C", R, "switch", "main")),
+                     ("checkout main", ("git", "-C", R, "checkout", "main")),
+                     ("switch -q main", ("git", "-C", R, "switch", "-q", "main")),
+                     ("switch --quiet main", ("git", "-C", R, "switch", "--quiet", "main")),
+                     ("checkout -q main", ("git", "-C", R, "checkout", "-q", "main"))]
+        for label, cmd in spellings:
+            with self.subTest("refused: " + label):
+                self.assert_switch_refused(label, *cmd)
+        with self.subTest("refused: switch main with no -C, from inside the repository"):
+            here = os.getcwd()
+            os.chdir(R)
+            try:
+                self.assert_switch_refused("no -C", "git", "switch", "main")
+            finally:
+                os.chdir(here)
+        with self.subTest("not affected: switch -c new main, and a switch to another branch"):
+            self.assert_passes("switch -c new main", "git", "-C", R, "switch", "-c", "new", "main")
+            self.assert_passes("switch another branch", "git", "-C", R, "switch", PUSH_BRANCH)
+            self.assert_passes("checkout another branch", "git", "-C", R, "checkout", PUSH_BRANCH)
+        with self.subTest("not affected: a non-switch command, and main named elsewhere"):
+            self.assert_passes("status", "git", "-C", R, "status")
+            self.assert_passes("log main", "git", "-C", R, "log", "-1", "main")
+        with self.subTest("passes: main equals HEAD"):
+            self.checkout(PUSH_BRANCH)  # same commit as main
+            self.assert_passes("equal", "git", "-C", R, "switch", "main")
+        with self.subTest("passes: main is newer than HEAD"):
+            self.checkout("main")
+            self.commit_file("m.txt")
+            self.checkout(PUSH_BRANCH)
+            self.assert_passes("newer", "git", "-C", R, "switch", "main")
+            self.assert_passes("newer, checkout", "git", "-C", R, "checkout", "main")
+        with self.subTest("passes: main and HEAD diverged (main is not an ancestor of HEAD)"):
+            self.checkout("side")
+            self.assert_passes("diverged", "git", "-C", R, "switch", "main")
+
+    # 8 ---------------------------------------------------------------------
+    def test_rc08_the_refusal_comes_before_the_staleness_check(self):
+        R = self.repo
+        self.checkout("side")
+        os.remove(os.path.join(self.out, "manifest.json"))      # now every exec is stale
+        with self.subTest("control: a stale environment prints the stale line"):
+            code, err, ex = self.run_exec("git", "-C", R, "status")
+            self.assertEqual((code, ex.call_count), (125, 0))
+            self.assertIn(INIT_HINT, err)
+            self.assertNotIn(SWITCH_REFUSED, err)
+        with self.subTest("the switch refusal is printed, not the stale line"):
+            code, err, ex = self.run_exec("git", "-C", R, "switch", "main")
+            self.assertEqual((code, ex.call_count), (125, 0))
+            self.assertTrue([l for l in err.splitlines() if l.startswith(SWITCH_REFUSED)], err)
+            self.assertNotIn(INIT_HINT, err)
+            self.assertNotIn("manifest.json", err)
+
+    # 9 ---------------------------------------------------------------------
+    def test_rc09_a_checkout_at_another_version_names_the_cause(self):
+        chain = os.path.join(self.out, "hooks", "_chain")
+        with open(chain, "a", encoding="utf-8") as f:
+            f.write("# as an older agent_env.py generated it\n")
+        m = self.manifest()
+        m["files"]["hooks/_chain"] = sha256_file(chain)         # the manifest agrees with the file
+        self.write_manifest(m)
+        code, err, ex = self.run_exec("git", "-C", self.repo, "status")
+        self.assertEqual((code, ex.call_count), (125, 0), err)
+        self.assertIn("hooks/_chain does not match this agent_env.py", err)
+        self.assertIn("merge --ff-only origin/main", err)
+        with self.subTest("the other stale messages are unchanged: a file edited after init"):
+            m = self.manifest()
+            m["files"]["hooks/_chain"] = "0" * 64
+            self.write_manifest(m)
+            code, err, ex = self.run_exec("git", "-C", self.repo, "status")
+            self.assertEqual((code, ex.call_count), (125, 0))
+            self.assertIn("hooks/_chain changed since init", err)
+            self.assertIn(INIT_HINT, err)
+            self.assertNotIn("does not match this agent_env.py", err)
+
+
+class TestSocketFixture(AgentEnvTest):
+    """Spec 0.31 criterion 10: the fixture's own folder fallback. The binds are faked, so the test runs
+    (and means the same) inside and outside the sandbox, and binds no socket. <workspace>/.cache is never
+    touched: SOCK_FOLDER is pointed at a temporary folder. This tests the test fixture, so it passes as
+    soon as the fixture is written; it pins the fixture for the day the policy lands."""
+
+    class Inner(AgentEnvTest):
+        def runTest(self):
+            pass
+
+    def inner(self):
+        t = self.Inner()
+        t.setUp()
+        return t
+
+    def test_rc10_the_operator_folder_moves_when_only_the_sock_folder_binds(self):
+        folder = os.path.join(short_dir(self), "ws", ".cache", "sock")
+        t = self.inner()
+        world_operator = t.operator
+        with mock.patch.dict(globals(), {"SOCK_FOLDER": folder}), \
+                mock.patch.object(t, "bind_ok", side_effect=lambda f: f != t.world):
+            t.require_unix_sockets()
+            with self.subTest("paths.operator, <out> and the socket moved under the sock folder"):
+                self.assertEqual(os.path.dirname(t.operator), os.path.realpath(folder))
+                self.assertEqual(len(os.path.basename(t.operator)), 8)
+                with open(t.config, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["paths"]["operator"], t.operator)
+                self.assertEqual(t.out, os.path.join(t.operator, "agent-env"))
+                self.assertEqual(t.socket, os.path.join(t.operator, "agent-ssh", "agent.sock"))
+                self.assertLessEqual(len(t.socket.encode()), 103)
+                self.assertFalse(os.path.lexists(world_operator), "the old operator folder stayed")
+                self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+            with self.subTest("a second call changes nothing"):
+                before = (t.operator, t.socket)
+                t.require_unix_sockets()
+                self.assertEqual((t.operator, t.socket), before)
+        moved = t.operator
+        t.tearDown()
+        self.assertTrue(t.doCleanups(), "a cleanup failed (the operator folder must be gone after it)")
+        self.assertFalse(os.path.lexists(moved), "the operator folder under the sock folder was not removed")
+
+    def test_rc10_the_world_is_used_when_it_binds(self):
+        folder = os.path.join(short_dir(self), "ws", ".cache", "sock")
+        t = self.inner()
+        operator = t.operator
+        with mock.patch.dict(globals(), {"SOCK_FOLDER": folder}), \
+                mock.patch.object(t, "bind_ok", return_value=True) as bind:
+            t.require_unix_sockets()
+        self.assertEqual(t.operator, operator)
+        self.assertEqual([c[0][0] for c in bind.call_args_list], [t.world], "it tried to bind elsewhere")
+        self.assertFalse(os.path.lexists(folder), "the sock folder was made although the world binds")
+        t.tearDown()
+        t.doCleanups()
+
+    def test_rc10_both_binds_failing_skips_with_the_fixed_reason(self):
+        folder = os.path.join(short_dir(self), "ws", ".cache", "sock")
+        t = self.inner()
+        operator = t.operator
+        with mock.patch.dict(globals(), {"SOCK_FOLDER": folder}), \
+                mock.patch.object(t, "bind_ok", return_value=False):
+            with self.assertRaises(unittest.SkipTest) as cm:
+                t.require_unix_sockets()
+        self.assertEqual(str(cm.exception), SOCKET_SKIP)
+        self.assertEqual(t.operator, operator, "the operator folder moved although nothing bound")
+        self.assertFalse(os.path.exists(folder) and os.listdir(folder), "a folder was left in the sock folder")
+        t.tearDown()
+        t.doCleanups()
+
+
+class TestMergeOrderThroughExec(PushGateBase):
+    """Spec 0.31 criterion 11 (section 5.1 steps 1 to 5), against a local bare remote with no network. Needs
+    the fixture ssh-agent, so it skips where sockets are blocked. These git behaviours exist today; the test
+    pins the merge order, so a change to exec cannot break it."""
+
+    def setUp(self):
+        super().setUp()
+        self.ensure_agent()
+        self.bare = os.path.join(self.world, "origin.git")
+        self.git("init", "--bare", "-q", "-b", "main", self.bare)
+        self.git("-C", self.repo, "remote", "add", "origin", self.bare)
+        self.git("-C", self.repo, "push", "-q", "origin", "main")
+
+    def x(self, *cmd, gate=None):
+        argv = ["exec", "--agent", "[architect]", "--card", "0.29", "--config", self.config, "--out", self.out]
+        if gate is not None:
+            argv += ["--push-gate", gate]
+        return self.run_tool(*argv, "--", *cmd)
+
+    def test_rc11_fetch_then_switch_then_delete(self):
+        b, R = PUSH_BRANCH, self.repo
+        self.git("-C", R, "checkout", "-q", b)
+        c4 = self.commit_file("d.txt")
+        with self.subTest("step 1: the gated push moves main on the remote"):
+            r = self.x("git", "-C", R, "push", "origin", b + ":main", gate="main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest("step 2: fetch origin main:main from the card branch fast-forwards local main"):
+            r = self.x("git", "-C", R, "fetch", "origin", "main:main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest("step 3: main, origin/main and HEAD are all the cleared head"):
+            r = self.x("git", "-C", R, "rev-parse", "main", "origin/main", "HEAD")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.split(), [c4, c4, c4])
+        with self.subTest("step 4: switch main works on an identical tree"):
+            r = self.x("git", "-C", R, "switch", "main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.git("-C", R, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
+        with self.subTest("step 5: branch -d deletes the merged card branch"):
+            r = self.x("git", "-C", R, "branch", "-d", b)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest("fetch origin main:main while on main is refused by git, main stays"):
+            r = self.x("git", "-C", R, "fetch", "origin", "main:main")
+            self.assertNotEqual(r.returncode, 0, "git fetched into the checked-out branch")
+            self.assertEqual(self.head(R), c4)
+
+    def test_rc11_a_fetch_that_is_not_a_fast_forward_is_refused(self):
+        R = self.repo
+        c_local = self.commit_file("local.txt")                 # local main has a commit the remote lacks
+        other = os.path.join(self.world, "clone2")
+        self.git("clone", "-q", self.bare, other)
+        write(os.path.join(other, "remote.txt"), "remote\n")
+        self.git("-C", other, "add", "-A")
+        self.git("-C", other, "commit", "-q", "-m", "remote work")
+        self.git("-C", other, "push", "-q", "origin", "main")
+        self.git("-C", R, "checkout", "-q", "side")
+        r = self.x("git", "-C", R, "fetch", "origin", "main:main")
+        self.assertNotEqual(r.returncode, 0, "a non-fast-forward update of main was accepted")
+        self.assertEqual(self.git("-C", R, "rev-parse", "main").stdout.strip(), c_local)
 
 
 if __name__ == "__main__":

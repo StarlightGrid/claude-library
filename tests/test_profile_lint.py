@@ -664,6 +664,34 @@ class LiveLibrary(unittest.TestCase):
         for phrase in MERGING_PHRASES:
             self.assertIn(phrase, body)
 
+    # card 0.31: the merge order of spec 0.31 section 5.1 (criterion 22). Backticks are dropped before matching,
+    # so `switch main` and switch main are the same; the commands may sit in code fences, so fences count.
+    MERGE_PHRASES = ("fetch origin main:main", "never switch main while", "request sync-agents",
+                     "request prune-branch-sections", "git_guard.py check", "sync_agents.py --check")
+    OLD_MERGE_STEP = "merge --ff-only origin/main"
+    MERGE_ORDER = ("fetch origin main:main", "rev-parse main origin/main head", "request prune-branch-sections",
+                   "request sync-agents")
+
+    @staticmethod
+    def plain(text):
+        return text.replace("`", "").lower()
+
+    def assert_merge_order(self, text, where):
+        text = self.plain(text)
+        missing = [x for x in self.MERGE_PHRASES + self.MERGE_ORDER if x not in text]
+        self.assertEqual(missing, [], "%s lacks the 0.31 merge steps" % where)
+        self.assertNotIn(self.OLD_MERGE_STEP, text, "%s still has merge --ff-only origin/main as the merge step" % where)
+        at = [text.index(x) for x in self.MERGE_ORDER]
+        self.assertEqual(at, sorted(at), "%s: the steps are out of order (fetch, rev-parse, prune, sync)" % where)
+        self.assertGreater(text.rindex("git_guard.py check"), at[-1],
+                           "%s: the guard check does not come after the sync request" % where)
+
+    def test_live12_release_operations_has_the_0_31_merge_order(self):
+        self.assert_merge_order(self.read(os.path.join("agents", "release-operations.md")), "release-operations.md")
+
+    def test_live13_playbook_section_6_has_the_same_order(self):
+        self.assert_merge_order(section(self.read("PLAYBOOK.md"), 6), "PLAYBOOK section 6")
+
 
 if __name__ == "__main__":
     unittest.main()
