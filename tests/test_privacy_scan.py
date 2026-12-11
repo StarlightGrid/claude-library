@@ -1435,6 +1435,59 @@ class PrivacyDigestTest(unittest.TestCase):
             self.assertTrue(picked, "the scan did not run %s" % label)
             for c in picked:
                 self.assertEqual(c[1].strip(), "NOREPLACE=1", "%s ran with replace objects on" % label)
+        caller = {"GIT_NO_REPLACE_OBJECTS": "0", "GIT_REPLACE_REF_BASE": "refs/replace/",
+                  "GIT_GRAFT_FILE": os.path.join(repo, ".git", "info", "grafts")}
+        with self.subTest("the caller sets GIT_NO_REPLACE_OBJECTS=0, GIT_REPLACE_REF_BASE and GIT_GRAFT_FILE"):
+            code, calls, before, after = self.recorded_history_pass(repo, caller, 2)
+            self.assertEqual(code, 0, "the scan did not pass")
+            self.assertTrue(after == before, "os.environ changed during the scan")      # no diff: never print env
+            self.assertTrue(all(before.get(k) == v for k, v in caller.items()),
+                            "fixture: the caller's variables are not set")
+            self.assert_git_calls_env(calls, ["GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE"], "replace caller")
+
+    def recorded_history_pass(self, repo, caller, count):
+        """history_pass run in-process with os.environ = the fixture environment plus `caller`, every
+        subprocess.run recorded. Returns (code, [(argv, env)], os.environ before, os.environ after)."""
+        import contextlib
+        import io
+        from unittest import mock
+        scan = self.load_scan()
+        gitleaks = os.path.join(self.fake_gitleaks("10:00AM INF %d commits scanned." % count), "gitleaks")
+        files = subprocess.run(["git", "-C", repo, "ls-files", "-c", "-o", "--exclude-standard", "-z"],
+                               env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True, capture_output=True,
+                               timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
+        files = [f for f in files if f]
+        calls = []
+        real_run = subprocess.run
+
+        def recording_run(args, *a, **k):
+            env = k.get("env")
+            calls.append((list(args), dict(os.environ if env is None else env)))
+            return real_run(args, *a, **k)
+
+        with mock.patch.dict(os.environ, dict(self.env(), **caller), clear=True), \
+                mock.patch.object(scan.subprocess, "run", recording_run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            before = dict(os.environ)
+            try:
+                code = scan.history_pass(repo, gitleaks, files)
+            except scan.ScanError as e:
+                code = "ScanError: %s" % e
+            after = dict(os.environ)
+        return code, calls, before, after
+
+    def assert_git_calls_env(self, calls, absent, label):
+        """rev-list --count, the log listing and gitleaks git each ran, and every recorded call ran with
+        GIT_NO_REPLACE_OBJECTS=1 and none of `absent`."""
+        for name, pick in (("rev-list --count", lambda a: "rev-list" in a and "--count" in a),
+                           ("the log listing", lambda a: "log" in a and "--name-only" in a),
+                           ("gitleaks git", lambda a: os.path.basename(a[0]) == "gitleaks" and a[1:2] == ["git"])):
+            self.assertTrue([c for c in calls if pick(c[0])], "%s: the scan did not run %s" % (label, name))
+        for argv, env in calls:
+            what = "%s: %s" % (label, " ".join(argv[:3]))
+            self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1", "%s ran with replace objects on" % what)
+            for var in absent:
+                self.assertNotIn(var, env, "%s got %s" % (what, var))
 
     def other_repo(self):
         """A fixture repository the caller's GIT_* variables point at: 5 commits and a committed .gitattributes."""
@@ -1457,8 +1510,10 @@ class PrivacyDigestTest(unittest.TestCase):
                     GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(repo, ".git", "objects"),
                     GIT_COMMON_DIR=os.path.join(repo, ".git"), GIT_NAMESPACE="fixture-namespace",
                     GIT_REPLACE_REF_BASE="refs/replace/", GIT_GRAFT_FILE=os.path.join(repo, ".git", "info", "grafts"))
-        for label, changes in (("GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE at another repository", three),
-                               ("all nine variables set", nine)):
+        cases = [("%s alone at another repository" % var, {var: value}) for var, value in three.items()]
+        cases += [("GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE at another repository", three),
+                  ("all nine variables set", nine)]
+        for label, changes in cases:
             with self.subTest(label):
                 fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % count)
                 r = self.history_scan(repo, fake, os.environ.get("PATH", ""), env_changes=changes)
@@ -1470,6 +1525,10 @@ class PrivacyDigestTest(unittest.TestCase):
                 self.assertEqual(len(git_env), 1, self.gitleaks_env())
                 for var in SCRUBBED_GIT_VARS:
                     self.assertEqual(git_env[0].get(var), "", "%s: gitleaks git got %s" % (label, var))
+                code, calls, before, after = self.recorded_history_pass(repo, changes, count)
+                self.assertEqual(code, 0, "%s: the in-process scan did not pass" % label)
+                self.assertTrue(after == before, "%s: os.environ changed during the scan" % label)
+                self.assert_git_calls_env(calls, list(changes), label)
 
     def test_ac50f_caller_git_variables_do_not_redirect_the_file_scan(self):
         """Files are read from the named path, so the named repository holds a file the other does not."""
