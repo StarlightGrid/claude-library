@@ -3744,6 +3744,51 @@ class TestPushGrammar(PushGateBase):
             self.assertEqual(ex.call_count, 1, err)
             self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE"), "delete")
 
+    # 4, review round: ways to push that never say `push` as the first argument -------------------
+    def test_pg04b_a_push_that_hides_behind_an_alias_or_a_transport_command_is_refused(self):
+        b, R = PUSH_BRANCH, self.repo
+        cases = [
+            ("alias set with -c, hooks path overridden",
+             ("git", "-c", "alias.p=push", "-c", "core.hooksPath=/nonexistent", "p", "origin", "HEAD:main")),
+            ("alias set with -c after -C",
+             ("git", "-C", R, "-c", "alias.p=push", "-c", "core.hooksPath=/nonexistent", "p", "origin", "HEAD:main")),
+            ("shell alias set with -c",
+             ("git", "-C", R, "-c", "alias.p=!git push", "p", "origin", b)),
+            ("send-pack", ("git", "send-pack", "origin", "HEAD:refs/heads/main")),
+            ("send-pack after -C", ("git", "-C", R, "send-pack", "origin", "HEAD:refs/heads/main")),
+            ("http-push", ("git", "http-push", "https://example.invalid/x.git", "HEAD")),
+            ("http-push after -C", ("git", "-C", R, "http-push", "https://example.invalid/x.git", "HEAD")),
+            ("a --git-dir option before a transport command",
+             ("git", "--git-dir=" + os.path.join(R, ".git"), "send-pack", "origin", "HEAD")),
+        ]
+        for label, cmd in cases:
+            for gate in (None, "main"):
+                with self.subTest("%s, gate %s" % (label, gate)):
+                    self.assert_refused(label, cmd, gate)
+
+    def test_pg04c_read_only_and_ordinary_git_commands_still_pass_through_unchanged(self):
+        R = self.repo
+        cases = [
+            ("git", "-C", R, "status"),
+            ("git", "-C", R, "log", "--oneline", "-n", "3"),
+            ("git", "-C", R, "log", "--grep=push"),
+            ("git", "-C", R, "diff", "origin/main"),
+            ("git", "-C", R, "diff", "--stat"),
+            ("git", "-C", R, "commit", "-m", "fix: describe the push gate"),
+            ("git", "-C", R, "fetch"),
+            ("git", "-C", R, "fetch", "origin"),
+            ("git", "-C", R, "branch", "--list"),
+            ("git", "-C", R, "remote", "-v"),
+            ("git", "-C", R, "rev-parse", "HEAD"),
+            ("git", "status"),
+            ("git", "--version"),
+        ]
+        for cmd in cases:
+            with self.subTest(" ".join(cmd[3:] or cmd[1:])):
+                code, err, ex = self.run_exec(*cmd)
+                self.assertEqual(ex.call_count, 1, "refused (exit %r): %s" % (code, err))
+                self.assertEqual(ex.call_args[0][1], list(cmd))
+
 
 class TestPrePushHook(PushGateBase):
     """Spec 0.29 criterion 6, layer 2: the generated pre-push chain, run against the scratch repository
