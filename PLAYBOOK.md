@@ -59,7 +59,7 @@
    - At 🔴 80% or more of session usage, dispatch no new agents until the reset. A running agent may finish.
    - Keep a chain of one-shot scheduled wake-ups, each 5 minutes after a 5-hour usage reset. Each wake-up schedules the next from the actual reset time. The chain lasts only for the session. At every session start, ask the operator for the current usage reading and reset time, with a recommended answer (the last reading, if there is one), then re-create the chain. Keep it going even while idle.
    - While a hand-off waits on the operator, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
-   - Interview rule: every question to the operator is paired with a recommended answer.
+   - Interview rule: every question to the operator is paired with a recommended answer. Questions come one at a time, except at a decision gate, where they come as one numbered list.
 6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push, recursive delete, and git commands that discard work) and a host outside the allowlist.
 
 ## 3. Your stage
@@ -166,7 +166,7 @@ Everything you commit is public forever. No real names, email addresses, persona
 
 1. **Stop after two failed attempts** at the same thing. Do not try a third variation, and do not work around a check.
 2. Write what you tried and what happened in your handoff note, with `Result: blocked`.
-3. Route the question: design to `[architect]`, product to `[product-manager]`, a missing role to `[recruiter]`, and anything only the operator can decide to the operator. Ask the operator one question at a time, **each with a recommended answer**.
+3. Route the question: design to `[architect]`, product to `[product-manager]`, a missing role to `[recruiter]`, and anything only the operator can decide to the operator. Ask the operator one question at a time, **each with a recommended answer**. The exception is a decision gate, where the questions come as one numbered list, each item with its recommended answer.
 4. **`Operation not permitted` is the sandbox working.** Do not ask for an unsandboxed retry or an `excludedCommands` entry, and do not hide the command in a script to avoid its prompt. Route it to `[architect]`.
 
 ## 10. Keeping this true

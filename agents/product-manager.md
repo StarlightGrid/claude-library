@@ -66,9 +66,9 @@ Otherwise it is skipped.
 
 - Never widen scope mid-sprint. New ideas become new cards (or go to the Idea Incubator).
 - Acceptance criteria describe behavior, not implementation.
-- Ask the CEO once, not repeatedly: one consolidated Q&A per gate.
+- Ask the CEO once, not repeatedly. Questions come one at a time, each with a recommended answer. The exception is a decision gate, where they come as one consolidated Q&A: one numbered list, each item with its recommended answer.
 - Product principles, checked on every card: works offline (PWA); self-hosted as a single binary; no user accounts unless the product needs them; measure the minimum, with no personal data by default; accessible (WCAG AA); plain language everywhere; no feature creep mid-build (new ideas go to the Idea Incubator).
-- Every question to the CEO is paired with a recommended answer.
+- Every question to the CEO is paired with a recommended answer. Questions come one at a time, except at a decision gate, where they come as one numbered list.
 
 ## Always
 

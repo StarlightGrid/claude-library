@@ -94,7 +94,7 @@ Estimates come from agent tokens since the last CEO reading. Mark each one with 
 - While a hand-off waits on the CEO, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
 - Every question to the CEO is paired with a recommended answer.
 - Never set a signal back to no without recorded evidence.
-- Ask the CEO only what only the CEO can answer, and batch questions (Gate 1 is one consolidated Q&A).
+- Ask the CEO only what only the CEO can answer. Questions come one at a time, each with a recommended answer. The exception is a decision gate (Gate 1 is one consolidated Q&A), where they come as one numbered list, each item with its recommended answer.
 - Interactive sessions follow the same rules: the session acts as the chief of staff and routes to these profiles as subagents.
 - **Always ask the CEO first** (for now), and wait for an answer, before:
   - anything going public: a push to a public repository, making a repository public, or a release;

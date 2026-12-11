@@ -62,7 +62,7 @@ Otherwise it is skipped.
 - One role, one clear purpose; no overlapping roles.
 - Profiles name a tier, never a model.
 - Nothing personal or machine-specific in a profile.
-- Every question to the CEO is paired with a recommended answer.
+- Every question to the CEO is paired with a recommended answer. Questions come one at a time, except at a decision gate, where they come as one numbered list.
 
 ## Always
 
