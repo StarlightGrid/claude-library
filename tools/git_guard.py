@@ -87,9 +87,28 @@ def shown(text):
     return "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in text)[:MAX_SHOWN]
 
 
+class NotRegular(OSError):
+    """A file the guard would open is not a regular file (a symlink, a FIFO, a folder, a device)."""
+
+
+def open_regular(path):
+    """A read-only file object for <path>, only when it is a regular file: lstat first, then an open that
+    never follows a symlink or blocks on a FIFO, then fstat of the open file. NotRegular otherwise."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise NotRegular("not a regular file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotRegular("not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def sha256_file(path):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open_regular(path) as f:
         for block in iter(lambda: f.read(65536), b""):
             h.update(block)
     return h.hexdigest()
@@ -124,7 +143,7 @@ def root_entry(root):
                 return None
         except OSError:
             pass
-    return "%s exists" % " and ".join(sorted(set(hits) | set(present)))
+    return "%s exists" % " and ".join(shown(n) for n in sorted(set(hits) | set(present)))
 
 
 def repositories(root):
@@ -177,17 +196,18 @@ def inspect(root, name):
     """(entry, problems) for one repository. entry is None when .git is not a real folder. An OSError
     while listing or hashing inside .git is a refusal naming the repository."""
     repo = os.path.join(root, name)
+    label = shown(name)
     st = lstat_or_none(repo)
     if st is None:
-        return None, ["%s: the repository folder is missing" % name]
+        return None, ["%s: the repository folder is missing" % label]
     if not stat.S_ISDIR(st.st_mode):
-        return None, ["%s: the repository folder is not a real folder" % name]
+        return None, ["%s: the repository folder is not a real folder" % label]
     git = os.path.join(repo, ".git")
     st = lstat_or_none(git)
     if st is None:
-        return None, ["%s: .git is missing" % name]
+        return None, ["%s: .git is missing" % label]
     if not stat.S_ISDIR(st.st_mode):
-        return None, ["%s: .git is not a folder" % name]
+        return None, ["%s: .git is not a folder" % label]
     problems = []
     try:
         listed = sorted(n for n in os.listdir(git) if fold(n) in GIT_NAMES)
@@ -195,14 +215,14 @@ def inspect(root, name):
             if lstat_or_none(os.path.join(git, n)) is not None and not [x for x in listed if fold(x) == n]:
                 listed.append(n)
         for n in sorted(listed):
-            problems.append("%s: .git/%s exists" % (name, n))
+            problems.append("%s: .git/%s exists" % (label, shown(n)))
         config = os.path.join(git, "config")
         st = lstat_or_none(config)
         if st is None or not stat.S_ISREG(st.st_mode):
-            raise Refused("%s: .git/config is missing or not a regular file" % name)
+            raise Refused("%s: .git/config is missing or not a regular file" % label)
         entry = {"config": sha256_file(config), "hooks": hooks_list(os.path.join(git, "hooks"))}
     except OSError as e:
-        raise Refused("%s: cannot read .git (%s)" % (name, type(e).__name__))
+        raise Refused("%s: cannot read .git (%s)" % (label, type(e).__name__))
     return entry, problems
 
 
@@ -215,15 +235,14 @@ class Unparsable(Exception):
 def read_index(path):
     """[(path bytes, mode)] of .git/index; [] when it is missing. Unparsable otherwise."""
     try:
-        st = os.lstat(path)
+        f = open_regular(path)
     except FileNotFoundError:
         return []
-    if not stat.S_ISREG(st.st_mode):
+    except NotRegular:
         raise Unparsable("not a regular file")
-    if st.st_size > INDEX_MAX:
-        raise Unparsable("too large")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as f:
+    with f:
+        if os.fstat(f.fileno()).st_size > INDEX_MAX:
+            raise Unparsable("too large")
         data = f.read(INDEX_MAX + 1)
     if len(data) > INDEX_MAX:
         raise Unparsable("too large")
@@ -365,12 +384,18 @@ def history_findings(name, git):
                 replace = True
         packed = os.path.join(git, "packed-refs")
         if lstat_or_none(packed) is not None:
-            with open(packed, "rb") as f:
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].startswith(b"refs/replace/"):
-                        replace = True
-                        break
+            try:
+                f = open_regular(packed)
+            except NotRegular:
+                lines.append("%s: packed-refs is not a regular file" % label)
+                f = None
+            if f is not None:
+                with f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].startswith(b"refs/replace/"):
+                            replace = True
+                            break
         if replace:
             lines.append("%s: replace refs" % label)
     except OSError as e:
@@ -444,12 +469,14 @@ class Walker:
                 return
             folded = fold(entry.name)
             names.add(folded)
-            if not parts and (folded in ROOT_NAMES or entry.name in self.repos):
-                continue        # the root entry test (5.4.1) and the work-tree walks cover these
+            if not parts and entry.name.casefold() in ROOT_NAMES:
+                continue        # exactly the entries the root entry test (5.4.1) judged
             if len(parts) == 1 and repo is not None and entry.name == ".git":
                 continue        # the repository's own .git is never walked
             if folded == ".git":
                 self.add(repo, child, "nested .git: %s")
+            if not parts and entry.name in self.repos:
+                continue        # the work-tree walks cover these
             if repo is not None and folded == ".gitmodules":
                 self.add(repo, child, ".gitmodules: %s")
             full = os.path.join(path, entry.name)
@@ -542,10 +569,10 @@ def cmd_record(names):
     if reason:
         problems.append("%s: %s" % (ROOT_LABEL, reason))
     repos, bad = repositories(root)
-    problems += ["%s: .git is not a folder" % n for n in bad]
+    problems += ["%s: .git is not a folder" % shown(n) for n in bad]
     for n in names:
         if n not in repos:
-            raise Refused("%s: not a repository in the workshop root; nothing recorded" % n)
+            raise Refused("%s: not a repository in the workshop root; nothing recorded" % shown(n))
     entries = {}
     for n in repos:
         entry, found = inspect(root, n)
@@ -574,7 +601,7 @@ def cmd_record(names):
     else:
         record = entries
     write_record(record)
-    print("git_guard: recorded %s" % (", ".join(sorted(names or entries)) or "no repository"))
+    print("git_guard: recorded %s" % (", ".join(shown(n) for n in sorted(names or entries)) or "no repository"))
     print(walker.walked())
     return 0
 
@@ -595,10 +622,11 @@ def cmd_check(names):
     targets = list(names) if names else sorted(set(record) | set(repos) | set(bad))
     for n in targets:
         if n not in record and not names and n in bad:
-            lines.append("%s: .git is not a folder" % n)
+            lines.append("%s: .git is not a folder" % shown(n))
             continue
         if n not in record:
-            refused.append("%s: not in the record; run git_guard.py record %s if it is yours" % (n, n))
+            refused.append("%s: not in the record; run git_guard.py record %s if it is yours"
+                           % (shown(n), shown(n)))
             continue
         try:
             entry, problems = inspect(root, n)
@@ -609,9 +637,9 @@ def cmd_check(names):
         if entry is None:
             continue
         if entry["config"] != record[n].get("config"):
-            lines.append("%s: .git/config changed" % n)
+            lines.append("%s: .git/config changed" % shown(n))
         if entry["hooks"] != record[n].get("hooks"):
-            lines.append("%s: .git/hooks changed" % n)
+            lines.append("%s: .git/hooks changed" % shown(n))
     walker = Walker(root, repos)
     walker.walk_root()
     for n in targets:
