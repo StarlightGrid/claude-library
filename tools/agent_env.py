@@ -7,7 +7,7 @@ the operator's own Git configuration, SSH configuration, or gh login.
 
     python3 claude-library/tools/agent_env.py init [--check]            # operator only: write operator/agent-env/
     python3 claude-library/tools/agent_env.py claude-settings [--check] # operator only: sandbox and permissions
-    python3 claude-library/tools/agent_env.py exec --agent '[role]' --card <id|none> -- <command> [args...]
+    python3 claude-library/tools/agent_env.py exec --agent '[role]' --card <id|none> [--push-gate main|delete] -- <command> [args...]
     python3 claude-library/tools/agent_env.py ssh-agent install|uninstall [--check]   # operator only
     python3 claude-library/tools/agent_env.py ssh-agent start|stop|status             # operator only
 
@@ -46,6 +46,13 @@ ssh-agent runs the agent-only ssh-agent that holds the two agent keys with no li
 start loads the LaunchAgent when installed, otherwise spawns ssh-agent and ssh-add itself; stop
 revokes the keys until the next login or start; status exits 0 when both keys are loaded, else 1.
 Keys with a passphrase are refused. --launch-agents-dir and --launchctl are test seams.
+
+exec accepts three git push forms only (spec 0.29 section 6.2), each with global option -C <repo> at most:
+push origin <card-branch> (no gate), push origin <card-branch>:main (--push-gate main) and push origin
+--delete <card-branch> (--push-gate delete), where <card-branch> is card/<--card value>-<slug>. They are
+rewritten to explicit full refspecs; any other push is refused before git runs with exit 125 and
+"agent_env: push refused: <reason>". STARLIGHT_PUSH_GATE carries the gate to the generated pre-push hook,
+which checks the real refs a second time. claude-settings removes the retired ask rule RETIRED_ASK.
 
 Needs git 2.32 or newer: older git silently ignores GIT_CONFIG_GLOBAL and GIT_CONFIG_COUNT, which
 would leak the operator's identity and credential helper, so init and exec refuse it.
@@ -120,7 +127,12 @@ REMOVED = (
     "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS",
     "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
     "STARLIGHT_HOOK_CHAIN",     # an inherited one would switch off hook chaining
+    "STARLIGHT_PUSH_GATE",      # set by exec only (spec 0.29 section 6.3); an inherited one would open the gate
 )
+
+# Spec 0.29 section 6.1: the one ask rule claude-settings may remove from an existing settings.json.
+RETIRED_ASK = "Bash(*agent_env.py exec * push*)"
+PUSH_GATES = ("main", "delete")
 
 CHAIN = r"""#!/bin/sh
 # %(generated)s
@@ -128,6 +140,18 @@ CHAIN = r"""#!/bin/sh
 OUT=%(out)s
 name=$1
 shift
+
+# pre-push reads its update lines from stdin, which can be read once: buffer it for the repository's
+# hook and for the push check (spec 0.29 section 6.3).
+tmp=
+if [ "$name" = pre-push ]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/agent-env-pre-push.XXXXXX") || {
+        echo "agent_env: push refused (hook): cannot buffer the update lines" >&2
+        exit 1
+    }
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp"
+fi
 
 if [ -z "${STARLIGHT_HOOK_CHAIN:-}" ]; then
     dir=$(git config --local --type=path core.hooksPath 2>/dev/null) || dir=
@@ -138,9 +162,43 @@ if [ -z "${STARLIGHT_HOOK_CHAIN:-}" ]; then
         real=$(cd -P "$dir" 2>/dev/null && pwd)
         own=$(cd -P "$OUT/hooks" 2>/dev/null && pwd)
         if [ "$real" != "$own" ]; then
-            STARLIGHT_HOOK_CHAIN=1 "$dir/$name" "$@" || exit $?
+            if [ -n "$tmp" ]; then
+                STARLIGHT_HOOK_CHAIN=1 "$dir/$name" "$@" < "$tmp" || exit $?
+            else
+                STARLIGHT_HOOK_CHAIN=1 "$dir/$name" "$@" || exit $?
+            fi
         fi
     fi
+fi
+
+if [ "$name" = pre-push ]; then
+    gate=${STARLIGHT_PUSH_GATE:-}
+    card=${STARLIGHT_CARD:-none}
+    refuse() {
+        echo "agent_env: push refused (hook): $*" >&2
+        exit 1
+    }
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        [ -n "$remote_ref" ] || continue
+        case $local_sha in *[!0]*) deleting= ;; *) deleting=1 ;; esac
+        own=
+        if [ "$card" != none ]; then
+            case $remote_ref in "refs/heads/card/$card-"?*) own=1 ;; esac
+        fi
+        if [ "$remote_ref" = refs/heads/main ]; then
+            [ "$gate" = main ] || refuse "main needs --push-gate main"
+            [ -z "$deleting" ] || refuse "main is never deleted"
+            git merge-base --is-ancestor "$remote_sha" "$local_sha" < /dev/null 2>/dev/null \
+                || refuse "main moves only by fast-forward"
+        elif [ -n "$deleting" ]; then
+            [ "$gate" = delete ] || refuse "a deletion needs --push-gate delete"
+            [ -n "$own" ] || refuse "only this card's branches are deleted: $remote_ref"
+        else
+            [ -z "$gate" ] || refuse "--push-gate $gate allows no other update: $remote_ref"
+            [ -n "$own" ] || refuse "only this card's branches are pushed: $remote_ref"
+        fi
+    done < "$tmp"
+    exit 0
 fi
 
 [ "$name" = commit-msg ] || exit 0
@@ -470,7 +528,7 @@ def ssh_command(c, base):
     return " ".join(shlex.quote(a) for a in argv)
 
 
-def agent_environ(c, base, agent, card):
+def agent_environ(c, base, agent, card, gate=""):
     env = {k: v for k, v in base.items()
            if k not in REMOVED and not re.match(r"GIT_CONFIG_(KEY|VALUE)_", k)}
     p = pins(c)
@@ -490,6 +548,7 @@ def agent_environ(c, base, agent, card):
         TEAMS: "0",
         "STARLIGHT_AGENT": agent,
         "STARLIGHT_CARD": card,
+        "STARLIGHT_PUSH_GATE": gate,
     })
     if signing(c):
         env["SSH_AUTH_SOCK"] = c["socket"]       # the agent-only ssh-agent, never the operator's
@@ -687,6 +746,82 @@ def agent_alive(c):
     return loaded is not None and want <= loaded
 
 
+class PushRefused(Exception):
+    """exec: a push form the grammar (spec 0.29 section 6.2) does not accept."""
+
+
+def local_branch_exists(repo, branch):
+    cmd = ["git"] + (["-C", repo] if repo is not None else []) + \
+          ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch]
+    try:
+        r = subprocess.run(cmd, env=plain_git_environ(), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def push_plan(command, gate, card):
+    """Spec 0.29 section 6.2. Returns the argv to run (a push rewritten to explicit full refspecs, any
+    other command unchanged); raises PushRefused for everything else that pushes."""
+    if gate is not None and gate not in PUSH_GATES:
+        raise PushRefused("--push-gate must be main or delete, not %r" % gate)
+    if os.path.basename(command[0]) != "git":
+        if gate is not None:
+            raise PushRefused("--push-gate only applies to a git push")
+        if any("push" in a for a in command):
+            raise PushRefused("a command that is not git has push in an argument; run git directly")
+        return command
+    args = command[1:]
+    repo = None
+    if args[:1] == ["-C"] and len(args) >= 2:
+        repo, args = args[1], args[2:]
+    if args[:1] != ["push"]:
+        if "push" in args and args[:1] and args[0].startswith("-"):
+            raise PushRefused("only -C <repo> may come before push")
+        if gate is not None:
+            raise PushRefused("--push-gate only applies to a git push")
+        return command
+    head = command[:len(command) - len(args)]
+    rest = args[1:]
+    if len(rest) not in (2, 3) or rest[0] != "origin":
+        raise PushRefused("use: push origin <card-branch>, push origin <card-branch>:main, "
+                          "or push origin --delete <card-branch>")
+    card_branch = re.compile(r"card/%s-[a-z0-9][a-z0-9-]*" % re.escape(card)) if card != "none" else None
+
+    def branch(name):
+        if card_branch is None or not card_branch.fullmatch(name):
+            raise PushRefused("%r is not a branch of card %s (card/<card>-<slug>)" % (name, card))
+        return name
+
+    if len(rest) == 3:
+        if rest[1] != "--delete":
+            raise PushRefused("no option or second refspec is accepted: %s" % rest[1])
+        b = branch(rest[2])
+        if gate != "delete":
+            raise PushRefused("deleting a branch needs --push-gate delete")
+        return head + ["push", "origin", "--delete", "refs/heads/" + b]
+    spec = rest[1]
+    if spec.startswith("-"):
+        raise PushRefused("no option is accepted: %s" % spec)
+    if ":" in spec:
+        src, dst = spec.split(":", 1)
+        if dst != "main":
+            raise PushRefused("the only refspec with a destination is <card-branch>:main")
+        b = branch(src)
+        if gate != "main":
+            raise PushRefused("a push to main needs --push-gate main")
+        refs = "refs/heads/%s:refs/heads/main" % b
+    else:
+        b = branch(spec)
+        if gate is not None:
+            raise PushRefused("--push-gate %s does not apply to a plain card-branch push" % gate)
+        refs = "refs/heads/%s:refs/heads/%s" % (b, b)
+    if not local_branch_exists(repo, b):
+        raise PushRefused("the local branch %s does not exist" % b)
+    return head + ["push", "origin", refs]
+
+
 def cmd_exec(args, command):
     if not command:
         raise ToolError("exec needs a command after --")
@@ -696,6 +831,11 @@ def cmd_exec(args, command):
     check_card(args.card)
     check_git_version()
     try:
+        command = push_plan(command, args.push_gate, args.card)
+    except PushRefused as e:
+        info("push refused: %s" % e)
+        return 125
+    try:
         check_fresh(c)
     except Stale as e:
         info("%s; %s" % (e, INIT_HINT))
@@ -704,7 +844,7 @@ def cmd_exec(args, command):
         info("the agent ssh-agent at <operator>/agent-ssh/agent.sock is not running or lacks a key; %s"
              % AGENT_HINT)
         return 125
-    env = agent_environ(c, os.environ, args.agent, args.card)
+    env = agent_environ(c, os.environ, args.agent, args.card, args.push_gate or "")
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -939,6 +1079,9 @@ def merged(data, policy):
         elif k not in perms or not same(perms[k], v):
             perms[k] = v
             changed = True
+    if RETIRED_ASK in perms.get("ask", []):      # spec 0.29 section 6.1: the one rule the tool removes
+        perms["ask"] = [r for r in perms["ask"] if r != RETIRED_ASK]
+        changed = True
     env = data["env"]
     for k, v in policy["env"].items():
         if not same(env.get(k), v):
@@ -1418,6 +1561,8 @@ def main(argv=None):
     p = sub.add_parser("exec", help="run a command with the agent environment")
     p.add_argument("--agent", required=True, help="the role, for example '[architect]'")
     p.add_argument("--card", required=True, help="the card id, for example 0.13, or none")
+    p.add_argument("--push-gate", help="main: push a card branch to main; delete: delete a card branch "
+                                       "(both ask the operator; spec 0.29)")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--out", help="default <paths.operator>/agent-env")
     p = sub.add_parser("ssh-agent", help="the agent-only ssh-agent and its LaunchAgent")

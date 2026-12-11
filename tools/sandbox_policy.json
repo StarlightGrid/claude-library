@@ -106,7 +106,7 @@
     "ask": [
       "Bash(git push*)",
       "Bash(git -C * push*)",
-      "Bash(*agent_env.py exec * push*)",
+      "Bash(*agent_env.py exec*--push-gate*)",
       "Bash(rm -r*)",
       "Bash(rm -fr*)",
       "Bash(rm -Rf*)",
