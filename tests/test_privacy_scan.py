@@ -88,6 +88,18 @@ none of SCRUBBED_GIT_VARS reaches gitleaks. With the real gitleaks,
 history_pass with rewrite_check patched out must report a made-up token
 hidden behind a replace ref.
 
+Ninth amendment (criterion 51; 49k's expected --log-opts value and argument
+list change with it): `gitleaks git` gets exactly the GL_GIT_ARGS list (with
+--ignore-gitleaks-allow and --diff-merges=first-parent), runs with the
+repository as its working folder and with no GITLEAKS_* variable; the fake
+gitleaks also logs $0, its working folder and the names of its GITLEAKS_*
+variables. A .gitleaks.toml or .gitleaksignore (any case) in the work tree,
+the index or the history prints "gitleaks config present: <path>" or
+"gitleaks config in history: <path>" after the attributes group, then
+"gitleaks history scan did not run: gitleaks config found; do not commit".
+With the real gitleaks: an evil merge's content and a `gitleaks:allow` line
+are reported; history_pass is patched through `privacy_scan.commit_count`.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -128,6 +140,16 @@ REWRITE_CLOSING = "gitleaks history scan did not run: history rewrite found; do 
 SCRUBBED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
                      "GIT_GRAFT_FILE")
+# Criterion 51 (ninth amendment).
+GL_LOG_OPTS = "--full-history --all --text --no-textconv --no-ext-diff --diff-merges=first-parent"
+GLCONFIG_CLOSING = "gitleaks history scan did not run: gitleaks config found; do not commit"
+GLCONFIG_MARKER = "GLCONFIG-CONTENT-MARKER-never-printed"
+
+
+def gl_git_args(repo):
+    """The `gitleaks git` arguments after the program (criterion 51a)."""
+    return ["git", repo, "--no-banner", "--redact", "--exit-code", "1", "--log-level", "info", "--no-color",
+            "--ignore-gitleaks-allow", "--log-opts", GL_LOG_OPTS]
 
 
 def write(path, text, mode=None):
@@ -560,6 +582,10 @@ class PrivacyDigestTest(unittest.TestCase):
         env_lines = ("{ printf '%s\\n' '--GLCALL--' \"$1\"; "
                      "printf 'GIT_NO_REPLACE_OBJECTS=%s\\n' \"${GIT_NO_REPLACE_OBJECTS-unset}\"; "
                      + "".join("printf '%s=%%s\\n' \"${%s+set}\"; " % (v, v) for v in SCRUBBED_GIT_VARS)
+                     # Ninth amendment: the program path, the working folder, GITLEAKS_* names (never values).
+                     + "printf 'ARG0=%s\\n' \"$0\"; printf 'CWD=%s\\n' \"$(pwd -P)\"; "
+                     "printf 'GITLEAKS_NAMES=%s\\n' \"$(env | sed -n 's/^\\(GITLEAKS_[A-Za-z0-9_]*\\)=.*/\\1/p' "
+                     "| tr '\\n' ' ')\"; "
                      + "} >> " + shlex.quote(self.gl_envlog) + "\n")
         write(os.path.join(folder, "gitleaks"),
               "#!/bin/sh\n"
@@ -1218,8 +1244,8 @@ class PrivacyDigestTest(unittest.TestCase):
                 self.assertEqual(args.count("--log-opts"), 1, "%s: gitleaks git --log-opts: %r" % (label, args))
                 i = args.index("--log-opts")
                 self.assertLess(i + 1, len(args), "%s: --log-opts has no value" % label)
-                self.assertEqual(args[i + 1], "--full-history --all --text --no-textconv --no-ext-diff",
-                                 "%s: the --log-opts value" % label)
+                self.assertEqual(args[i + 1], GL_LOG_OPTS, "%s: the --log-opts value" % label)
+                self.assertEqual(args, gl_git_args(repo), "%s: the gitleaks git argument list" % label)
                 self.assertEqual(len(dir_argv), 1, argv)
                 self.assertFalse([a for a in dir_argv[0] if a.startswith("--log-opts")],
                                  "%s: gitleaks dir got --log-opts" % label)
@@ -1458,11 +1484,13 @@ class PrivacyDigestTest(unittest.TestCase):
                                timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
         files = [f for f in files if f]
         calls = []
+        self.recorded_cwds = []         # ninth amendment: the cwd of each recorded call, in the same order
         real_run = subprocess.run
 
         def recording_run(args, *a, **k):
             env = k.get("env")
             calls.append((list(args), dict(os.environ if env is None else env)))
+            self.recorded_cwds.append(k.get("cwd"))
             return real_run(args, *a, **k)
 
         with mock.patch.dict(os.environ, dict(self.env(), **caller), clear=True), \
@@ -1611,6 +1639,292 @@ class PrivacyDigestTest(unittest.TestCase):
             self.assertIn("history rewrite present: refs/replace/" + secret_commit, lines)
             self.assertIn(REWRITE_CLOSING, lines)
             self.assertNotIn("CLEAN", out)
+
+    # 51 (ninth amendment): merge content and gitleaks allowlists -------------------------------------
+    def test_ac51a_gitleaks_git_call_ignores_allowlists_and_runs_in_the_repository(self):
+        repo = self.history_repo("repo", 2)
+        markers = {"GITLEAKS_CONFIG": "GLVAR-MARKER-config-never-printed",
+                   "GITLEAKS_CONFIG_TOML": "GLVAR-MARKER-toml-never-printed",
+                   "GITLEAKS_EXTRA": "GLVAR-MARKER-extra-never-printed"}
+        for label, changes in (("the clean pass", {}), ("with GITLEAKS_* set by the caller", markers)):
+            with self.subTest(label):
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""), env_changes=changes)
+                out = r.stdout + r.stderr
+                for value in markers.values():
+                    self.assertNotIn(value, out, "%s: a GITLEAKS_* value was printed" % label)
+                self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+                self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+                git_argv = [a for a in self.gitleaks_argv() if a[:1] == ["git"]]
+                self.assertEqual(len(git_argv), 1, self.gitleaks_argv())
+                git_env = [e for a, e in self.gitleaks_env() if a == "git"]
+                self.assertEqual(len(git_env), 1, self.gitleaks_env())
+                env = git_env[0]
+                self.assertEqual([env.get("ARG0")] + git_argv[0], [os.path.join(fake, "gitleaks")] + gl_git_args(repo),
+                                 "%s: the gitleaks git argument list" % label)
+                self.assertEqual(git_argv[0].count("--log-opts"), 1, label)
+                self.assertEqual(env.get("CWD"), os.path.realpath(repo), "%s: gitleaks git working folder" % label)
+                self.assertEqual(env.get("GITLEAKS_NAMES", "").split(), [],
+                                 "%s: gitleaks git got GITLEAKS_* variables" % label)
+                # the other values of 49k and 50c are still there
+                self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1", label)
+                envpart = [c[1] for c in self.gitleaks_calls() if c[0].split()[:1] == ["git"]][0] + " "
+                for want in ("CFGCOUNT=1 ", "CFGKEY0=core.attributesFile ", "CFGVALUE0=/dev/null ",
+                             "GLOBAL=/dev/null NOSYSTEM=1 ", "ATTRNOSYSTEM=1 ", "ATTRSOURCE=unset "):
+                    self.assertIn(want, envpart, "%s: gitleaks git environment" % label)
+                if changes:
+                    # the scan's own environment is unchanged (best effort, as in test_ac44a: dir runs first)
+                    dir_env = [e for a, e in self.gitleaks_env() if a == "dir"]
+                    self.assertEqual(len(dir_env), 1, self.gitleaks_env())
+                    self.assertEqual(sorted(dir_env[0].get("GITLEAKS_NAMES", "").split()), sorted(markers),
+                                     "%s: the scan's own environment changed" % label)
+        with self.subTest("in-process: os.environ unchanged, the gitleaks git call's env and cwd"):
+            code, calls, before, after = self.recorded_history_pass(repo, markers, 2)
+            self.assertEqual(code, 0, "the in-process scan did not pass")
+            self.assertTrue(after == before, "os.environ changed during the scan")    # no diff: never print env
+            self.assertTrue(all(before.get(k) == v for k, v in markers.items()), "fixture: GITLEAKS_* not set")
+            picked = [i for i, (a, e) in enumerate(calls) if os.path.basename(a[0]) == "gitleaks" and a[1:2] == ["git"]]
+            self.assertEqual(len(picked), 1, "gitleaks git calls: %d" % len(picked))
+            argv, env = calls[picked[0]]
+            self.assertEqual(argv[1:], gl_git_args(repo), "the in-process gitleaks git argument list")
+            self.assertEqual([k for k in env if k.startswith("GITLEAKS_")], [], "gitleaks git got GITLEAKS_*")
+            cwd = self.recorded_cwds[picked[0]]
+            self.assertTrue(cwd is not None and os.path.realpath(cwd) == os.path.realpath(repo),
+                            "gitleaks git cwd: %r" % (cwd,))
+
+    def plant_config(self, path):
+        """A gitleaks config file holding the content marker."""
+        write(path, "# %s\n" % GLCONFIG_MARKER)
+
+    def config_lines(self, r):
+        """Every refusal line of the attributes check (attributes, symlinked folders, gitleaks config)."""
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines()
+                if "attributes file" in l or "symlinked folder" in l or "gitleaks config" in l]
+
+    def assert_config_refused(self, r, expected, label, closing=(GLCONFIG_CLOSING,)):
+        out = r.stdout + r.stderr
+        self.assert_history_fails_closed(r, GLCONFIG_CLOSING, label)
+        self.assertEqual(self.config_lines(r), list(expected) + list(closing), "%s: the refusal lines" % label)
+        for line in list(expected) + list(closing):
+            self.assertIn(line, out.splitlines(), "%s: not exactly on its own line: %s" % (label, line))
+        if ATTR_CLOSING not in closing:
+            self.assertNotIn(ATTR_CLOSING, out, "%s: an attributes closing line" % label)
+        self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+        self.assertNotIn(GLCONFIG_MARKER, out, "%s: the gitleaks config content was printed" % label)
+
+    def add_then_remove(self, repo, rel):
+        """A commit that adds `rel` (a gitleaks config file) and a later commit that removes it."""
+        self.plant_config(os.path.join(repo, rel))
+        self.fixture_git(repo, "add", "--", rel)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "add " + rel)
+        self.fixture_git(repo, "rm", "-q", "--", rel)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove " + rel)
+
+    def test_ac51b_gitleaks_config_files_are_refused(self):
+        def untracked_top(repo):
+            self.plant_config(os.path.join(repo, ".gitleaks.toml"))
+            return ["gitleaks config present: .gitleaks.toml"]
+
+        def untracked_sub(repo):
+            self.plant_config(os.path.join(repo, "sub", ".GitLeaksIgnore"))
+            return ["gitleaks config present: sub/.GitLeaksIgnore"]
+
+        def ignored_sub(repo):
+            write(os.path.join(repo, ".gitignore"), "sub/.GitLeaksIgnore\n")
+            self.plant_config(os.path.join(repo, "sub", ".GitLeaksIgnore"))
+            return ["gitleaks config present: sub/.GitLeaksIgnore"]
+
+        def staged_then_deleted(repo):
+            self.plant_config(os.path.join(repo, ".gitleaksignore"))
+            self.fixture_git(repo, "add", "--", ".gitleaksignore")
+            os.remove(os.path.join(repo, ".gitleaksignore"))
+            return ["gitleaks config present: .gitleaksignore"]
+
+        def in_history(repo):
+            self.add_then_remove(repo, ".gitleaks.toml")
+            self.assertFalse(os.path.lexists(os.path.join(repo, ".gitleaks.toml")), "fixture: still in the work tree")
+            return ["gitleaks config in history: .gitleaks.toml"]
+
+        for label, make in (("an untracked .gitleaks.toml at the top", untracked_top),
+                            ("an untracked sub/.GitLeaksIgnore", untracked_sub),
+                            ("sub/.GitLeaksIgnore listed in .gitignore", ignored_sub),
+                            ("a .gitleaksignore staged, then deleted", staged_then_deleted),
+                            ("a .gitleaks.toml added, then removed", in_history)):
+            with self.subTest(label):
+                repo = self.history_repo("glconfig-%d" % len(os.listdir(self.world)), 2)
+                expected = make(repo)
+                count = subprocess.run(["git", "-C", repo, "rev-list", "--all", "--count"],
+                                       env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True,
+                                       capture_output=True, text=True, timeout=TIMEOUT).stdout.strip()
+                fake = self.fake_gitleaks("10:00AM INF %s commits scanned." % count)
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_config_refused(r, expected, label)
+        with self.subTest("combined: info/attributes, an untracked .gitleaks.toml, a history .gitleaksignore"):
+            repo = self.history_repo("glconfig-combined", 2)
+            self.add_then_remove(repo, ".gitleaksignore")
+            self.plant(os.path.join(repo, ".git", "info", "attributes"))
+            self.plant_config(os.path.join(repo, ".gitleaks.toml"))
+            fake = self.fake_gitleaks("10:00AM INF 4 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_config_refused(r, ["attributes file present: .git/info/attributes",
+                                           "gitleaks config present: .gitleaks.toml",
+                                           "gitleaks config in history: .gitleaksignore"],
+                                       "combined", closing=(ATTR_CLOSING, GLCONFIG_CLOSING))
+            self.assertNotIn(ATTR_MARKER, r.stdout + r.stderr, "combined: the attributes content was printed")
+        with self.subTest("near names pass: gitleaks.toml and .gitleaks.toml.bak"):
+            repo = self.history_repo("glconfig-near", 2)
+            self.plant_config(os.path.join(repo, "gitleaks.toml"))
+            self.plant_config(os.path.join(repo, ".gitleaks.toml.bak"))
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 0, out)
+            self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+            self.assertEqual(self.config_lines(r), [])
+            self.assertNotIn(GLCONFIG_MARKER, out)
+
+    def fake_token(self):
+        """A made-up GitHub-style token, built at run time; never in the source, never printed."""
+        import secrets
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        return "gh" + "p_" + "".join(secrets.choice(alphabet) for _ in range(36))
+
+    def ls_files(self, repo):
+        files = subprocess.run(["git", "-C", repo, "ls-files", "-c", "-o", "--exclude-standard", "-z"],
+                               env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True, capture_output=True,
+                               timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
+        return [f for f in files if f]
+
+    def direct_history_pass(self, scan, repo, files, token, patches=()):
+        """history_pass run in-process with the real gitleaks and `patches` ((name, value) on the module).
+        Returns (code or "ScanError: ...", output with the token replaced). The token is never shown."""
+        import contextlib
+        import io
+        from unittest import mock
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.env(), clear=True))
+            for name, value in patches:
+                stack.enter_context(mock.patch.object(scan, name, value))      # no create: must exist
+            stack.enter_context(contextlib.redirect_stdout(out))
+            try:
+                code = scan.history_pass(repo, shutil.which("gitleaks"), files)
+            except scan.ScanError as e:
+                code = "ScanError: %s" % e
+        self.assertFalse(token in out.getvalue(), "the token was printed")    # assertNotIn would show it
+        return code, out.getvalue().replace(token, "<token>")
+
+    def full_history_scan(self, repo, token):
+        env = self.env()
+        env["PATH"] = os.environ.get("PATH", "")
+        r = subprocess.run([sys.executable, TOOL, repo, "--config", self.config, "--history"], cwd=self.world,
+                           env=env, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertFalse(token in r.stdout + r.stderr, "the token was printed")
+        return r.returncode, (r.stdout + r.stderr).replace(token, "<token>")
+
+    def assert_history_finding(self, code, out, label):
+        self.assertEqual(code, 1, "%s: the leak was not reported: %s" % (label, out))
+        self.assertIn("FAIL  gitleaks (history)", out.splitlines(), label)
+        self.assertNotRegex(out, r"PASS\s+gitleaks \(history", label)
+        self.assertNotIn("CLEAN", out, label)
+
+    def evil_merge_repo(self, name, content):
+        """Five commits: notes.txt; `side` changes notes.txt; main adds other.txt; a --no-ff merge of `side`
+        whose resolution adds secret.txt holding `content`; a last commit removes secret.txt."""
+        repo = self.history_repo(name, 0)
+        self.fixture_git(repo, "add", "--", "notes.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture notes")
+        self.fixture_git(repo, "checkout", "-q", "-b", "side")
+        with open(os.path.join(repo, "notes.txt"), "a", encoding="utf-8") as f:
+            f.write("side change\n")
+        self.fixture_git(repo, "add", "--", "notes.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "side change")
+        self.fixture_git(repo, "checkout", "-q", "-")
+        write(os.path.join(repo, "other.txt"), "main change\n")
+        self.fixture_git(repo, "add", "--", "other.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "main change")
+        self.fixture_git(repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+        write(os.path.join(repo, "secret.txt"), content)
+        self.fixture_git(repo, "add", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "merge side")
+        self.fixture_git(repo, "rm", "-q", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove secret")
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        count = subprocess.run(["git", "-C", repo, "rev-list", "--all", "--count"], env=env, check=True,
+                               capture_output=True, text=True, timeout=TIMEOUT).stdout.strip()
+        self.assertEqual(count, "5", "fixture: commit count")
+        return repo
+
+    @unittest.skipIf(not shutil.which("gitleaks"), "the real gitleaks is not installed")
+    def test_ac51c_real_gitleaks_sees_content_only_in_a_merge_commit(self):
+        scan = self.load_scan()
+        token = self.fake_token()
+        repo = self.evil_merge_repo("evil-merge", "token = %s\n" % token)
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        shown = subprocess.run(["git", "-C", repo, "show", "HEAD~1:secret.txt"], env=env, check=True,
+                               capture_output=True, text=True, timeout=TIMEOUT).stdout
+        self.assertTrue(token in shown, "fixture: the merge commit does not hold the token")
+        # The removal commit's patch shows the token as a removed line, which gitleaks does not scan; what must
+        # be missing without a merge diff option is an added line holding it (spec 51c, read with that limit).
+        patch_log = subprocess.run(["git", "-C", repo, "log", "--all", "-p"], env=env, check=True,
+                                   capture_output=True, text=True, timeout=TIMEOUT).stdout
+        added = [l for l in patch_log.splitlines() if l.startswith("+") and not l.startswith("+++")]
+        self.assertFalse(any(token in l for l in added),
+                         "fixture: git log -p adds the token without a merge diff option")
+        self.assertTrue(any(l.startswith("-") and token in l for l in patch_log.splitlines()),
+                        "fixture: the removal commit does not show the token as removed")
+        files = self.ls_files(repo)
+
+        with self.subTest("attributes_check and commit_count patched: history_pass reports the merge content"):
+            code, out = self.direct_history_pass(scan, repo, files, token,
+                                                 (("attributes_check", lambda *a, **k: None),
+                                                  ("commit_count", lambda *a, **k: 5)))
+            self.assertFalse(isinstance(code, str), "history_pass raised %s" % code)
+            self.assert_history_finding(code, out, "evil merge, bypassed")
+
+        with self.subTest("without the patches the full scan reports it (exit 1 before the count)"):
+            code, out = self.full_history_scan(repo, token)
+            self.assert_history_finding(code, out, "evil merge, full scan")
+
+        with self.subTest("known limit: a merge without a token fails closed on the count"):
+            plain = self.evil_merge_repo("plain-merge", "nothing private here\n")
+            code, out = self.full_history_scan(plain, token)
+            self.assertEqual(code, 2, out)
+            self.assertIn("commit count mismatch (", out)
+            self.assertNotRegex(out, r"PASS\s+gitleaks \(history")
+            self.assertNotIn("CLEAN", out)
+
+    @unittest.skipIf(not shutil.which("gitleaks"), "the real gitleaks is not installed")
+    def test_ac51d_real_gitleaks_ignores_gitleaks_allow(self):
+        scan = self.load_scan()
+        token = self.fake_token()
+        gitleaks = shutil.which("gitleaks")
+        repo = self.history_repo("allow-leak", 0)
+        self.fixture_git(repo, "add", "--", "notes.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture notes")
+        write(os.path.join(repo, "secret.txt"), token + " # gitleaks" + ":allow\n")
+        self.fixture_git(repo, "add", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture secret")
+        self.fixture_git(repo, "rm", "-q", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove secret")
+        files = self.ls_files(repo)
+
+        # control: without --ignore-gitleaks-allow the real gitleaks honours the comment
+        gl_env = {k: v for k, v in self.env().items() if not k.startswith("GITLEAKS_")}
+        gl_env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+        args = [gitleaks] + [a for a in gl_git_args(repo) if a != "--ignore-gitleaks-allow"]
+        control = subprocess.run(args, cwd=repo, env=gl_env, capture_output=True, timeout=TIMEOUT)
+        self.assertFalse(token.encode() in control.stdout + control.stderr, "the token was printed")
+        self.assertEqual(control.returncode, 0, "fixture: gitleaks reported the allowed line without the flag")
+
+        with self.subTest("history_pass, no patch, reports the allowed line"):
+            code, out = self.direct_history_pass(scan, repo, files, token)
+            self.assertFalse(isinstance(code, str), "history_pass raised %s" % code)
+            self.assert_history_finding(code, out, "gitleaks:allow, in-process")
+
+        with self.subTest("the full scan reports it"):
+            code, out = self.full_history_scan(repo, token)
+            self.assert_history_finding(code, out, "gitleaks:allow, full scan")
 
 
 if __name__ == "__main__":
