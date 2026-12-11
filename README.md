@@ -16,6 +16,7 @@ The source of truth for the agent, skill, command, and hook definitions used by 
 | `tools/privacy_scan.py` | The privacy scan that runs before every commit. Exit codes and `--help` are in the section below |
 | `tools/sandbox_probe.py` | Live proof that the sandbox holds, run from inside it (card 0.18). See the section below |
 | `tools/git_guard.py` | The operator's check of the git folders, run before a session starts and before the operator's own git (card 0.18, spec 5.4.1). See the section below |
+| `tools/profile_lint.py` | Checks that every Bash profile points to the PLAYBOOK shell rule and that PLAYBOOK and the orchestrator profiles carry the status report and interview rules (card 0.28). Read-only; exit 1 lists each problem |
 | `.gitmessage` | The commit message template every commit follows (Charter 2.11.7). The agents' git environment uses it, and you can too: `git config commit.template <path>` |
 
 ## Sandbox and scan tools (card 0.18)
