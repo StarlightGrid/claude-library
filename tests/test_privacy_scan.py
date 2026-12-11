@@ -114,6 +114,17 @@ history_patterns to return 0, so they still test gitleaks alone. Made-up
 tokens, emails, paths, IPs and keys are built at run time, and no assertion
 message shows one.
 
+Eleventh amendment (criterion 53; 52f's argument-list check changes with
+it): the history patch is split on "\\n" only, so FF, a lone CR, U+2028,
+U+0085 or a forged `commit 0` inside an added line cannot hide what follows
+it, and a CRLF line still matches. HISTORY_PATTERN_ARGS gains
+--encoding=UTF-8 and --root right after `log`, so a fixture's own
+i18n.logOutputEncoding=UTF-16 or log.showRoot=false (written by the test in
+its temporary world) cannot blind the step. The step is
+`privacy_scan.history_patterns(repo, env, count)` and fails closed ("no
+commits read from <name>" or "commit count mismatch (<read> of <count>)")
+unless it read every commit. One trailing tab is removed from a `+++` name.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -161,9 +172,10 @@ GLCONFIG_MARKER = "GLCONFIG-CONTENT-MARKER-never-printed"
 # Criterion 52 (tenth amendment).
 REF_CLOSING = "gitleaks history scan did not run: non-commit ref found; do not commit"
 PATTERN_NAMES = ("email address", "personal path", "private IP", "token", "private key")     # PATTERNS order
-HISTORY_PATTERN_ARGS = ["git", "log", "--all", "-p", "--text", "--no-textconv", "--no-ext-diff",
-                        "--diff-merges=first-parent", "--no-color", "--no-relative", "--no-show-signature",
-                        "--src-prefix=a/", "--dst-prefix=b/", "--format=commit %h"]
+# Criterion 53 (eleventh amendment): --encoding=UTF-8 and --root right after `log` (52f expects this list too).
+HISTORY_PATTERN_ARGS = ["git", "log", "--encoding=UTF-8", "--root", "--all", "-p", "--text", "--no-textconv",
+                        "--no-ext-diff", "--diff-merges=first-parent", "--no-color", "--no-relative",
+                        "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=commit %h"]
 
 
 def gl_git_args(repo):
@@ -1978,15 +1990,18 @@ class PrivacyDigestTest(unittest.TestCase):
     def count_of(self, repo):
         return int(self.git_out(repo, "rev-list", "--all", "--count"))
 
-    def blob_of(self, text):
-        """A file outside every fixture repository, holding `text`; returns its path."""
-        path = os.path.join(self.world, "loose-%d.txt" % len(os.listdir(self.world)))
+    def blob_of(self, name, text):
+        """A file named `name` (fixed by the caller) outside every fixture repository, holding `text`; returns
+        its path. A name that already exists is a fixture error, never overwritten."""
+        path = os.path.join(self.world, name)
+        self.assertFalse(os.path.lexists(path), "fixture: %s already exists" % name)
         write(path, text)
         return path
 
     def tag_blob(self, repo, name, text):
         """`git hash-object -w` of a file holding `text` (never committed), then a lightweight tag on it."""
-        blob = self.git_out(repo, "hash-object", "-w", self.blob_of(text))
+        loose = "loose-%s-%s.txt" % (os.path.basename(repo), name)
+        blob = self.git_out(repo, "hash-object", "-w", self.blob_of(loose, text))
         self.fixture_git(repo, "tag", name, blob)
         self.assertEqual(self.git_out(repo, "cat-file", "-t", name), "blob", "fixture: not a blob tag")
 
@@ -2220,11 +2235,16 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertNotIn("CLEAN", out)
 
     def planted_repo(self, name, files):
-        """One clean commit, one commit adding `files` ({repo-relative path: text}), one commit removing them.
-        Returns (repo, the adding commit's short hash)."""
+        """One clean commit, one commit adding `files` ({repo-relative path: text, or bytes written exactly}),
+        one commit removing them. Returns (repo, the adding commit's short hash)."""
         repo = self.history_repo(name, 1)
         for rel, text in files.items():
-            write(os.path.join(repo, rel), text)
+            if isinstance(text, bytes):
+                os.makedirs(os.path.dirname(os.path.join(repo, rel)), exist_ok=True)
+                with open(os.path.join(repo, rel), "wb") as f:
+                    f.write(text)
+            else:
+                write(os.path.join(repo, rel), text)
             self.fixture_git(repo, "add", "--", rel)
         self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "plant")
         h = self.git_out(repo, "rev-parse", "--short", "HEAD")
@@ -2316,36 +2336,44 @@ class PrivacyDigestTest(unittest.TestCase):
                 self.assertNotIn("Traceback", text, label)
 
         with self.subTest("the git call: arguments, working folder and environment as section 7"):
-            repo = self.history_repo("hp-call", 2)
-            elsewhere = os.path.join(self.world, "no-such-attributes-file")
-            caller = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.pager", "GIT_CONFIG_VALUE_0": "x",
-                      "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": elsewhere,
-                      "GIT_CONFIG_PARAMETERS": "'core.quotepath'='false'", "GIT_ATTR_SOURCE": "HEAD",
-                      "GITLEAKS_CONFIG": os.path.join(self.world, "no-such-gitleaks-config"),
-                      "GIT_INDEX_FILE": os.path.join(self.world, "no-such-index")}
-            code, calls, before, after = self.recorded_history_pass(repo, caller, 2)
-            self.assertEqual(code, 0, "the in-process scan did not pass")
-            self.assertTrue(after == before, "os.environ changed during the scan")      # no diff: never print env
-            picked = [i for i, (a, e) in enumerate(calls) if a[:2] == ["git", "log"] and "-p" in a]
-            self.assertEqual(len(picked), 1, "git log -p calls: %d" % len(picked))
-            argv, env = calls[picked[0]]
-            self.assertEqual(argv, HISTORY_PATTERN_ARGS, "the history pattern git call's arguments")
-            cwd = self.recorded_cwds[picked[0]]
-            self.assertTrue(cwd is not None and os.path.realpath(cwd) == os.path.realpath(repo),
-                            "the history pattern git call's working folder: %r" % (cwd,))
-            gl = [e for a, e in calls if os.path.basename(a[0]) == "gitleaks" and a[1:2] == ["git"]]
-            self.assertEqual(len(gl), 1, "gitleaks git calls: %d" % len(gl))
-            expected = dict(gl[0], GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="core.quotePath", GIT_CONFIG_VALUE_1="true")
-            for k, want in (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.attributesFile"),
-                            ("GIT_CONFIG_VALUE_0", "/dev/null"), ("GIT_CONFIG_KEY_1", "core.quotePath"),
-                            ("GIT_CONFIG_VALUE_1", "true"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                            ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_ATTR_NOSYSTEM", "1")):
-                self.assertEqual(env.get(k), want, "the history pattern git call's %s" % k)
-            for k in ("GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE", "GIT_CONFIG_KEY_2") + SCRUBBED_GIT_VARS:
-                self.assertNotIn(k, env, "the history pattern git call got %s" % k)
-            self.assertEqual([k for k in env if k.startswith("GITLEAKS_")], [], "the git call got GITLEAKS_*")
-            differ = sorted(k for k in set(env) | set(expected) if env.get(k) != expected.get(k))
-            self.assertEqual(differ, [], "variables that differ from the gitleaks git call's environment")
+            # Eleventh amendment (53 preamble): HISTORY_PATTERN_ARGS is now the list with --encoding and --root.
+            self.assert_history_patch_call("hp-call")
+
+    def assert_history_patch_call(self, name):
+        """The `git log -p` call of history_patterns, recorded in-process on a fresh 2-commit fixture: its
+        argument list is exactly HISTORY_PATTERN_ARGS, its working folder the repository, its environment the
+        gitleaks git call's plus core.quotePath (section 7), and os.environ is unchanged afterwards."""
+        repo = self.history_repo(name, 2)
+        elsewhere = os.path.join(self.world, "no-such-attributes-file")
+        caller = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.pager", "GIT_CONFIG_VALUE_0": "x",
+                  "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": elsewhere,
+                  "GIT_CONFIG_PARAMETERS": "'core.quotepath'='false'", "GIT_ATTR_SOURCE": "HEAD",
+                  "GITLEAKS_CONFIG": os.path.join(self.world, "no-such-gitleaks-config"),
+                  "GIT_INDEX_FILE": os.path.join(self.world, "no-such-index")}
+        code, calls, before, after = self.recorded_history_pass(repo, caller, 2)
+        self.assertEqual(code, 0, "the in-process scan did not pass")
+        self.assertTrue(after == before, "os.environ changed during the scan")      # no diff: never print env
+        picked = [i for i, (a, e) in enumerate(calls) if a[:2] == ["git", "log"] and "-p" in a]
+        self.assertEqual(len(picked), 1, "git log -p calls: %d" % len(picked))
+        argv, env = calls[picked[0]]
+        self.assertEqual(argv, HISTORY_PATTERN_ARGS, "the history pattern git call's arguments")
+        cwd = self.recorded_cwds[picked[0]]
+        self.assertTrue(cwd is not None and os.path.realpath(cwd) == os.path.realpath(repo),
+                        "the history pattern git call's working folder: %r" % (cwd,))
+        gl = [e for a, e in calls if os.path.basename(a[0]) == "gitleaks" and a[1:2] == ["git"]]
+        self.assertEqual(len(gl), 1, "gitleaks git calls: %d" % len(gl))
+        expected = dict(gl[0], GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="core.quotePath", GIT_CONFIG_VALUE_1="true")
+        for k, want in (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.attributesFile"),
+                        ("GIT_CONFIG_VALUE_0", "/dev/null"), ("GIT_CONFIG_KEY_1", "core.quotePath"),
+                        ("GIT_CONFIG_VALUE_1", "true"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_ATTR_NOSYSTEM", "1")):
+            self.assertEqual(env.get(k), want, "the history pattern git call's %s" % k)
+        for k in ("GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE", "GIT_CONFIG_KEY_2") + SCRUBBED_GIT_VARS:
+            self.assertNotIn(k, env, "the history pattern git call got %s" % k)
+        self.assertEqual([k for k in env if k.startswith("GITLEAKS_")], [], "the git call got GITLEAKS_*")
+        differ = sorted(k for k in set(env) | set(expected) if env.get(k) != expected.get(k))
+        self.assertEqual(differ, [], "variables that differ from the gitleaks git call's environment")
+        return argv
 
     def test_ac52g_no_raw_value_in_any_fail_line(self):
         v = self.planted_values()
@@ -2438,8 +2466,173 @@ class PrivacyDigestTest(unittest.TestCase):
         for cp in controls:
             self.assertEqual(scan.shown(chr(cp)), "\\x%02x" % cp, "U+%04X" % cp)
         self.assertEqual(scan.shown("a\nb\x1b[2K"), "a\\x0ab\\x1b[2K")
-        for kept in (" ", "~", "é", "\\", "plain/path.txt", " "):
+        for kept in (" ", "~", "é", "\\", "plain/path.txt", "\u00a0"):
             self.assertEqual(scan.shown(kept), kept, ascii(kept))
+
+    # 53 (eleventh amendment): newline-only split, pinned log output, every commit read -------------
+    def counted_scan(self, repo):
+        """--history with the fake gitleaks printing the fixture's own commit count (criterion 53)."""
+        fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % self.count_of(repo))
+        return self.history_scan(repo, fake, os.environ.get("PATH", ""))
+
+    def assert_fail_token(self, r, values, h, path, label):
+        """Criterion 53's "FAIL token": exit 1, exactly `FAIL  token (history) found in: <h> <path>`, the other
+        patterns PASS, never CLEAN, and no planted value anywhere in the output. Returns the masked output."""
+        out = r.stdout + r.stderr
+        self.assert_absent(out, values, label)
+        out = self.masked(out, values)
+        self.assertEqual(r.returncode, 1, "%s: %s" % (label, ascii(out)))
+        self.assert_patterns(out, label, {"token": "FAIL  token (history) found in: %s %s" % (h, path)})
+        self.assertNotIn("CLEAN", out, label)
+        return out
+
+    def tenth_amendment_patch(self, repo):
+        """The fixture's patch from the tenth amendment's list (no --encoding, no --root), as bytes. Read in
+        memory only, never printed: the controls below show that each case depends on the new options."""
+        old = [a for a in HISTORY_PATTERN_ARGS if a not in ("--encoding=UTF-8", "--root")]
+        self.assertEqual(len(old), len(HISTORY_PATTERN_ARGS) - 2, "fixture: the options were not removed")
+        return subprocess.run(old, cwd=repo, env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True,
+                              capture_output=True, timeout=TIMEOUT).stdout
+
+    def secret_then_removed(self, name, token):
+        """Commit 1 (the root) adds notes.txt and secret.txt holding `token`; commit 2 removes secret.txt.
+        Returns (repo, commit 1's short hash)."""
+        repo = self.history_repo(name, 0)
+        write(os.path.join(repo, "secret.txt"), "token = %s\n" % token)
+        self.fixture_git(repo, "add", "--", "notes.txt", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture secret")
+        h = self.git_out(repo, "rev-parse", "--short", "HEAD")
+        self.fixture_git(repo, "rm", "-q", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove secret")
+        self.assertEqual(self.count_of(repo), 2, "fixture: commit count")
+        return repo, h
+
+    def test_ac53a_line_breaks_inside_an_added_line(self):
+        token = self.fake_token()
+        values = {"token": token}
+        for label, slug, brk in (("form feed", "ff", "\x0c"), ("lone CR", "cr", "\r"),
+                                 ("U+2028", "u2028", " "), ("U+0085", "u0085", "\u0085")):
+            with self.subTest(label):
+                repo, h = self.planted_repo("split-" + slug,
+                                            {"secret.txt": ("x" + brk + "token = %s\n" % token).encode("utf-8")})
+                self.assert_fail_token(self.counted_scan(repo), values, h, "secret.txt", label)
+        with self.subTest("a forged `commit 0` after a form feed, then a token later in the same hunk"):
+            text = "x\x0ccommit 0\nmiddle line\ntoken = %s\n" % token
+            repo, h = self.planted_repo("split-forged-commit", {"secret.txt": text.encode("utf-8")})
+            self.assert_fail_token(self.counted_scan(repo), values, h, "secret.txt", "forged commit line")
+
+    def test_ac53b_a_crlf_file(self):
+        token = self.fake_token()
+        repo, h = self.planted_repo("crlf", {"crlf.txt": ("first line\r\ntoken = %s\r\nlast line\r\n" % token)
+                                             .encode("utf-8")})
+        self.assert_fail_token(self.counted_scan(repo), {"token": token}, h, "crlf.txt", "CRLF file")
+
+    def test_ac53c_log_output_encoding_utf16_does_not_blind_the_step(self):
+        token = self.fake_token()
+        repo, h = self.secret_then_removed("utf16", token)
+        self.fixture_git(repo, "config", "i18n.logOutputEncoding", "UTF-16")      # the fixture's own .git/config
+        self.assertEqual(self.git_out(repo, "config", "--get", "i18n.logOutputEncoding"), "UTF-16", "fixture")
+        # control: with the tenth amendment's list git prints no `commit ` header line at all
+        old = self.tenth_amendment_patch(repo)
+        self.assertFalse([l for l in old.split(b"\n") if l.startswith(b"commit ")],
+                         "fixture: the old list still prints commit headers under UTF-16")
+        self.assert_fail_token(self.counted_scan(repo), {"token": token}, h, "secret.txt", "UTF-16 log output")
+
+    def test_ac53d_log_show_root_false_does_not_hide_the_root_commit(self):
+        token = self.fake_token()
+        repo, h = self.secret_then_removed("showroot", token)
+        self.assertEqual(self.git_out(repo, "rev-list", "--max-parents=0", "--abbrev-commit", "HEAD"), h,
+                         "fixture: the token is not in the root commit")
+        self.fixture_git(repo, "config", "log.showRoot", "false")                 # the fixture's own .git/config
+        # control: with the tenth amendment's list no added line holds the token (the root diff is hidden)
+        old = self.tenth_amendment_patch(repo)
+        self.assertFalse([l for l in old.split(b"\n") if l.startswith(b"+") and token.encode() in l],
+                         "fixture: the old list shows the root commit's diff")
+        self.assert_fail_token(self.counted_scan(repo), {"token": token}, h, "secret.txt", "log.showRoot=false")
+
+    def test_ac53e_every_commit_must_be_read(self):
+        body = b"diff --git a/x.txt b/x.txt\nnew file mode 100644\n--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1 @@\n+hello\n"
+        for label, name, patch, line in (
+                ("a patch with no commit line", "no-headers", body,
+                 "history pattern scan failed: no commits read from no-headers; do not commit"),
+                ("a patch with one commit line of 2", "one-header", b"commit abc1234\n\n" + body,
+                 "history pattern scan failed: commit count mismatch (1 of 2); do not commit")):
+            with self.subTest(label):
+                scan = self.load_scan()
+                repo = self.history_repo(name, 2)
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                real_run = subprocess.run
+                seen = []
+
+                def run(args, *a, _patch=patch, **k):
+                    args_list = list(args)
+                    if "log" in args_list and "-p" in args_list:
+                        seen.append(True)
+                        return subprocess.CompletedProcess(args, 0, _patch, b"")
+                    return real_run(args, *a, **k)
+
+                code, text = self.main_in_process(scan, repo, fake, run=run)
+                self.assertTrue(seen, "%s: the scan did not run git log -p" % label)
+                self.assertEqual(code, 2, "%s: %s" % (label, text))
+                self.assertIn(line, text.splitlines(), "%s: %s" % (label, text))
+                self.assertEqual(self.pattern_lines(text), [], "%s: a history pattern line" % label)
+                self.assertNotIn("CLEAN", text, label)
+                self.assertNotIn("Traceback", text, label)
+
+    def test_ac53f_the_git_call_gains_encoding_and_root(self):
+        argv = self.assert_history_patch_call("hp-call-53")
+        self.assertEqual(argv[1:4], ["log", "--encoding=UTF-8", "--root"], "the options right after log")
+
+    def test_ac53g_a_name_with_a_space_loses_git_s_trailing_tab(self):
+        token = self.fake_token()
+        values = {"token": token}
+        quoted = "x yé.txt"
+        for label, slug, name, path, header in (
+                ("foo bar.txt", "plain", "foo bar.txt", "foo bar.txt", b"+++ b/foo bar.txt\t"),
+                ("a quoted name", "quoted", quoted, "x y\\303\\251.txt", b'+++ "b/x y\\303\\251.txt"\t')):
+            with self.subTest(label):
+                repo, h = self.planted_repo("space-" + slug, {name: "token = %s\n" % token})
+                # control: git ends this name's +++ line with a tab (core.quotePath on, as the scan pins it)
+                env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+                patch = subprocess.run(["git", "-c", "core.quotePath=true"] + HISTORY_PATTERN_ARGS[1:], cwd=repo,
+                                       env=env, check=True, capture_output=True, timeout=TIMEOUT).stdout
+                self.assertIn(header, patch.split(b"\n"), "fixture: no +++ line ending in a tab for %s" % label)
+                out = self.assert_fail_token(self.counted_scan(repo), values, h, path, label)
+                self.assertNotIn("\\x09", out, "%s: an escaped tab in the output" % label)
+                self.assertNotIn("\t", out, "%s: a raw tab in the output" % label)
+                self.assertNotIn('"b/', out, "%s: git's quotes kept" % label)
+
+    def test_ac53h_line_breaks_without_a_value_pass(self):
+        import contextlib
+        import io
+        from unittest import mock
+        repo = self.history_repo("breaks-clean", 0)
+        files = {"ff.txt": b"alpha\x0cbeta\n", "cr.txt": b"alpha\rbeta\n",
+                 "ls.txt": "alpha beta\n".encode("utf-8"), "crlf.txt": b"alpha\r\nbeta\r\n"}
+        for rel, data in files.items():
+            with open(os.path.join(repo, rel), "wb") as f:
+                f.write(data)
+        self.fixture_git(repo, "add", "--", "notes.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture notes")
+        self.fixture_git(repo, "add", "--", *files)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture line breaks")
+        count = self.count_of(repo)
+        self.assertEqual(count, 2, "fixture: commit count")
+
+        with self.subTest("the full scan: a clean pass"):
+            self.assert_clean_history(self.counted_scan(repo), count, "line breaks without a value")
+
+        with self.subTest("history_patterns(repo, env, count) called directly returns 0"):
+            scan = self.load_scan()
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, self.env(), clear=True), contextlib.redirect_stdout(out):
+                env = scan.git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+                try:
+                    result = scan.history_patterns(repo, env, count)
+                except TypeError as e:
+                    result = "TypeError: %s" % e
+            self.assertEqual(result, 0, "history_patterns(repo, env, count): %s" % out.getvalue())
+            self.assertEqual(self.pattern_lines(out.getvalue()), ["PASS  %s (history)" % n for n in PATTERN_NAMES])
 
 
 if __name__ == "__main__":
