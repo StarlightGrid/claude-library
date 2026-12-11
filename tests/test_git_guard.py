@@ -427,7 +427,7 @@ class GitGuardTest(unittest.TestCase):
         env["PATH"] = self.fakebin + os.pathsep + env.get("PATH", "")
         return env
 
-    def run_guard(self, *args, fakes=None, patches=None, realpaths=None):
+    def run_guard(self, *args, fakes=None, patches=None, realpaths=None, timeout=TIMEOUT):
         """The guard copy, started as the operator starts it (python3 -I ...), through the wrapper that traps
         every process start; with `fakes`, the wrapper also fakes os.listdir and os.scandir for the given
         folders (criteria 38, 40, 42, 43); `patches` replace guard globals in-process (MAX_DEPTH,
@@ -439,7 +439,7 @@ class GitGuardTest(unittest.TestCase):
                                   "scanlog": self.scan_log, "patches": patches or {},
                                   "realpaths": realpaths or {}, "backing": self.backing})
         r = subprocess.run([sys.executable, "-I", script] + list(args), cwd=self.world, env=self.env(),
-                           capture_output=True, text=True, timeout=TIMEOUT)
+                           capture_output=True, text=True, timeout=timeout)
         self.assertNotIn(CONTENT, r.stdout + r.stderr, "the guard printed file content")
         for s in self.no_print:
             self.assertNotIn(s, r.stdout + r.stderr, "the guard printed an absolute path")
@@ -1611,6 +1611,128 @@ class GitGuardTest(unittest.TestCase):
         r = self.check()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "check, failing")
+
+    # ===== review of 0a18e78 (card 0.18): H-1, L-1, L-2 ==========================================
+    def test_h1_root_names_that_fold_to_git_are_reported(self):
+        """H-1: at the root only the exact entries the root entry test judged are skipped. Any other name
+        whose folded name is .git (an ignored character, any case) fails with `nested .git: <path>`
+        (5.4.2 item 4)."""
+        for label, name in (("ZWNJ", ".git‌"), ("upper case and ZWNJ", ".GIT‌"), ("ZWJ", ".git‍")):
+            with self.subTest(label):
+                made = os.path.join(self.root, name)
+                try:
+                    self.record_ok()
+                    os.makedirs(made)
+                    self.assert_refused("a %r folder at the root" % name, "nested .git: " + shown_like(name))
+                finally:
+                    remove(made)
+
+    def test_h1_root_names_that_fold_to_head_are_walked(self):
+        """H-1: a `head<ZWNJ>` folder at the root is not the root's HEAD; it is walked like any other folder,
+        so a nested .git and a symlink leaving the root inside it are both found."""
+        hidden = os.path.join(self.root, "head‌")
+        self.record_ok()
+        os.makedirs(os.path.join(hidden, "x", ".git"))
+        os.symlink(self.elsewhere_dir(), os.path.join(hidden, "t"))
+        self.assert_refused("a head<ZWNJ> folder at the root", "nested .git: head?/x/.git",
+                            "symlink leaves root: head?/t")
+
+    def assert_printable(self, r, label):
+        out = r.stdout + r.stderr
+        bad = sorted({"U+%04X" % ord(c) for c in out if (ord(c) < 0x20 and c != "\n") or c == "‮"})
+        self.assertEqual(bad, [], "%s: control or bidi characters in the output: %r" % (label, out))
+
+    def test_l1_repository_names_are_printed_through_shown(self):
+        """L-1: every line naming a repository prints the name as shown() does: no byte below 0x20 but the
+        newline, and no U+202E, in any output of check or record."""
+        esc = self.make_repo(os.path.join(self.root, "x\x1b[2J"))
+        self.record_ok()
+        write(os.path.join(esc, ".git", "commondir‮"), "")
+        with open(os.path.join(esc, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("# changed\n")
+        with self.subTest("a recorded repository with commondir<RLO> and a changed config"):
+            r = self.check()
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assert_printable(r, "check")
+            r = self.record()
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assert_printable(r, "record")
+        remove(os.path.join(esc, ".git", "commondir‮"))
+        self.record_ok()
+        with self.subTest("a new folder whose .git is a file"):
+            bad = os.path.join(self.root, "y\x1b[2J")
+            write(os.path.join(bad, ".git"), "gitdir: %s\n" % os.path.join(self.world, "elsewhere.git"))
+            try:
+                for r in (self.check(), self.record()):
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assert_printable(r, "a .git file")
+            finally:
+                remove(bad)
+        with self.subTest("a repository not in the record"):
+            new = self.make_repo(os.path.join(self.root, "z\x1b[2J"))
+            try:
+                r = self.check()
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assert_printable(r, "not in the record")
+            finally:
+                remove(new)
+
+    def bounded(self, label, *args, seconds=10):
+        """The guard with a short timeout: a hang is a test failure, never a stuck suite."""
+        try:
+            return self.run_guard(*args, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            self.fail("%s: the guard did not finish within %d s (it blocked on a file)" % (label, seconds))
+
+    def assert_bounded_refused(self, label, pattern):
+        r = self.bounded(label + " (check)", "check")
+        self.assertEqual(r.returncode, 1, "%s (check): %s" % (label, r.stdout + r.stderr))
+        self.assertTrue([l for l in self.lines(r) if re.match(pattern, l)],
+                        "%s: no line matching %r in %r" % (label, pattern, self.lines(r)))
+        before = self.record_bytes()
+        r = self.bounded(label + " (record)", "record")
+        self.assertEqual(r.returncode, 2, "%s (record): %s" % (label, r.stdout + r.stderr))
+        self.assertEqual(self.record_bytes(), before, "%s: record changed the record file" % label)
+
+    def test_l2_packed_refs_and_index_that_are_not_regular_files(self):
+        """L-2: .git/packed-refs and .git/index are opened only when they are regular files (and never
+        through a symlink or in a way a FIFO can block): a FIFO finishes with a finding, and a symlink as
+        packed-refs pointing outside the root fails closed."""
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no os.mkfifo")
+        git = os.path.join(self.r1, ".git")
+        packed, index = os.path.join(git, "packed-refs"), os.path.join(git, "index")
+        refs_finding = r"^r1: .*(cannot read|not a regular file|packed-refs)"
+        self.record_ok()
+        with self.subTest("a FIFO as .git/packed-refs"):
+            try:
+                os.mkfifo(packed)
+            except OSError as e:
+                self.skipTest("cannot make a FIFO here (%s)" % type(e).__name__)
+            try:
+                self.assert_bounded_refused("a FIFO packed-refs", refs_finding)
+            finally:
+                remove(packed)
+        with self.subTest("a FIFO as .git/index"):
+            remove(index)
+            os.mkfifo(index)
+            try:
+                self.assert_bounded_refused("a FIFO index", r"^r1: index cannot be parsed \(.+\)$|^r1: .*cannot read")
+            finally:
+                remove(index)
+        with self.subTest("a symlink as .git/packed-refs pointing outside the root"):
+            outside = os.path.join(self.world, "outside-packed-refs")
+            write(outside, "# pack-refs with: peeled fully-peeled sorted\n%s refs/heads/main\n" % OID)
+            os.symlink(outside, packed)
+            try:
+                self.assert_bounded_refused("a symlinked packed-refs", refs_finding)
+            finally:
+                remove(packed)
+
+
+def shown_like(name):
+    """A name as the guard prints it: characters outside printable ASCII as ?."""
+    return "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in name)
 
 
 if __name__ == "__main__":
