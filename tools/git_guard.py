@@ -29,25 +29,62 @@ ones, or every recorded and found one) still matches the record; 1 with one line
 never file contents; 2 when the record or a config is missing or invalid, or a repository is not in
 the record. A failed check means: stop, do not start the session or run git there, route to [security].
 
+Both commands also check invariants (spec 0.18 5.4.2), on every run, which make check exit 1 and record
+exit 2: a nested .git or a .gitmodules anywhere in a work tree; a gitlink or a .git/.gitmodules path in
+.git/index (parsed read-only: versions 2 to 4, a split index fails closed); info/grafts,
+objects/info/alternates, replace refs and .git/config.worktree; a nested .git, a bare-shaped folder
+(HEAD, objects and refs) or a symlink leaving the root or into a top .git anywhere below the root. The
+walks never follow a symlink and stop at MAX_DEPTH or MAX_ENTRIES with a finding. Every run that walked
+ends with `walked <n> entries in <s> s`.
+
 Standard library only. Python 3.9 or newer.
 """
 import hashlib
 import json
 import os
 import stat
+import struct
 import sys
 import tempfile
+import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(os.path.dirname(HERE), "starlight.config.json")
 RECORD = os.path.join(HERE, "git-guard.json")
 ROOT_NAMES = (".git", "head")             # compared after str.casefold()
-GIT_NAMES = ("commondir", "modules")      # compared after str.casefold()
+GIT_NAMES = ("commondir", "modules", "config.worktree")   # compared after fold()
 ROOT_LABEL = "workshop root"
+
+# Spec 0.18 section 5.4.2 (fourth amendment). Changing these is a reviewed change.
+MAX_DEPTH = 64                  # folder levels below <root>
+MAX_ENTRIES = 1_000_000         # entries in one run, both walks together
+MAX_LINES = 50                  # finding lines printed, then "... and <n> more"
+MAX_SHOWN = 200                 # characters of a path shown
+INDEX_MAX = 64 * 1024 * 1024    # bytes of .git/index read
+PATH_MAX = 4096                 # bytes of one index path
+# The characters git ignores in .git on macOS (is_hfs_dotgit).
+IGNORED = frozenset(list(range(0x200C, 0x2010)) + list(range(0x202A, 0x202F)) + list(range(0x206A, 0x2070))
+                    + [0xFEFF])
 
 
 class Refused(Exception):
     """Exit 2: the record, the config or a repository cannot be used."""
+
+
+def fold(name):
+    """A name as git compares it on macOS: the ignored characters removed, NFC, casefold."""
+    s = "".join(c for c in name if ord(c) not in IGNORED)
+    try:
+        s = unicodedata.normalize("NFC", s)
+    except ValueError:
+        pass
+    return s.casefold()
+
+
+def shown(text):
+    """A path for printing: characters outside printable ASCII as ?, cut at MAX_SHOWN characters."""
+    return "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in text)[:MAX_SHOWN]
 
 
 def sha256_file(path):
@@ -153,9 +190,9 @@ def inspect(root, name):
         return None, ["%s: .git is not a folder" % name]
     problems = []
     try:
-        listed = sorted(n for n in os.listdir(git) if n.casefold() in GIT_NAMES)
+        listed = sorted(n for n in os.listdir(git) if fold(n) in GIT_NAMES)
         for n in GIT_NAMES:
-            if lstat_or_none(os.path.join(git, n)) is not None and not [x for x in listed if x.casefold() == n]:
+            if lstat_or_none(os.path.join(git, n)) is not None and not [x for x in listed if fold(x) == n]:
                 listed.append(n)
         for n in sorted(listed):
             problems.append("%s: .git/%s exists" % (name, n))
@@ -167,6 +204,295 @@ def inspect(root, name):
     except OSError as e:
         raise Refused("%s: cannot read .git (%s)" % (name, type(e).__name__))
     return entry, problems
+
+
+# ----- 5.4.2 item 2: the index, parsed read-only in Python (no git) ------------------------------------
+
+class Unparsable(Exception):
+    """The index cannot be parsed; the message is the reason."""
+
+
+def read_index(path):
+    """[(path bytes, mode)] of .git/index; [] when it is missing. Unparsable otherwise."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISREG(st.st_mode):
+        raise Unparsable("not a regular file")
+    if st.st_size > INDEX_MAX:
+        raise Unparsable("too large")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(INDEX_MAX + 1)
+    if len(data) > INDEX_MAX:
+        raise Unparsable("too large")
+    return parse_index(data)
+
+
+def parse_index(data):
+    """Versions 2, 3 and 4, SHA-1 only (spec 0.18 5.4.2, "Index parsing")."""
+    if data[:4] != b"DIRC":
+        raise Unparsable("signature")
+    if len(data) < 12:
+        raise Unparsable("truncated")
+    version, count = struct.unpack(">II", data[4:12])
+    if version not in (2, 3, 4):
+        raise Unparsable("version %d" % version)
+    if len(data) < 32:
+        raise Unparsable("truncated")
+    body, trailer = data[:-20], data[-20:]
+    if trailer != bytes(20) and hashlib.sha1(body).digest() != trailer:
+        raise Unparsable("checksum")
+    n, pos, prev, entries = len(body), 12, b"", []
+    for _ in range(count):
+        if pos + 62 > n:
+            raise Unparsable("truncated")
+        mode = struct.unpack(">I", body[pos + 24:pos + 28])[0]
+        flags = struct.unpack(">H", body[pos + 60:pos + 62])[0]
+        fixed = 62
+        if flags & 0x4000:
+            if version == 2:
+                raise Unparsable("extended flag in version 2")
+            fixed = 64
+        start = pos + fixed
+        if start >= n:
+            raise Unparsable("truncated")
+        if version == 4:
+            cur = start
+            b = body[cur]
+            cur += 1
+            strip = b & 0x7F
+            while b & 0x80:
+                if cur >= n:
+                    raise Unparsable("truncated")
+                b = body[cur]
+                cur += 1
+                strip = ((strip + 1) << 7) | (b & 0x7F)
+            if strip > len(prev):
+                raise Unparsable("prefix")
+            nul = body.find(b"\0", cur)
+            if nul < 0:
+                raise Unparsable("truncated")
+            path = prev[:len(prev) - strip] + body[cur:nul]
+            if len(path) > PATH_MAX:
+                raise Unparsable("path too long")
+            pos = nul + 1
+        else:
+            length = flags & 0xFFF
+            if length < 0xFFF:
+                real = length
+            else:
+                window = body[start:start + PATH_MAX + 1]
+                real = window.find(b"\0")
+                if real < 0:
+                    raise Unparsable("path too long" if len(window) > PATH_MAX else "truncated")
+            end = pos + ((fixed + real + 8) & ~7)
+            if end > n:
+                raise Unparsable("truncated")
+            if body[start + real:end] != bytes(end - start - real):
+                raise Unparsable("padding")
+            path = body[start:start + real]
+            pos = end
+        entries.append((path, mode))
+        prev = path
+    while pos < n:
+        if pos + 8 > n:
+            raise Unparsable("truncated")
+        signature = body[pos:pos + 4]
+        size = struct.unpack(">I", body[pos + 4:pos + 8])[0]
+        if pos + 8 + size > n:
+            raise Unparsable("truncated")
+        if not 0x41 <= signature[0] <= 0x5A:
+            raise Unparsable("split index" if signature == b"link" else "required extension")
+        pos += 8 + size
+    return entries
+
+
+def index_findings(name, git):
+    """Lines for gitlinks and .git or .gitmodules paths in the index; an index that cannot be parsed, or
+    any exception while parsing it, is a finding too (never a pass)."""
+    label = shown(name)
+    try:
+        lines = []
+        for path, mode in read_index(os.path.join(git, "index")):
+            text = path.decode("utf-8", "surrogateescape")
+            if mode & 0o170000 == 0o160000:
+                lines.append("%s: gitlink in the index: %s" % (label, shown(text)))
+            if any(fold(c) in (".git", ".gitmodules") for c in text.split("/")):
+                lines.append("%s: .git or .gitmodules in the index: %s" % (label, shown(text)))
+        return lines
+    except Unparsable as e:
+        return ["%s: index cannot be parsed (%s)" % (label, e)]
+    except Exception:
+        return ["%s: index cannot be parsed (internal error)" % label]
+
+
+# ----- 5.4.2 item 3: history rewriting -----------------------------------------------------------------
+
+def present(folder, want):
+    """True when folder/want exists (lstat) or a name in folder's listing folds to `want`."""
+    try:
+        os.lstat(os.path.join(folder, want))
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    try:
+        return any(fold(n) == want for n in os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def history_findings(name, git):
+    label = shown(name)
+    lines = []
+    try:
+        if present(os.path.join(git, "info"), "grafts"):
+            lines.append("%s: info/grafts" % label)
+        if present(os.path.join(git, "objects", "info"), "alternates"):
+            lines.append("%s: objects/info/alternates" % label)
+        replace = False
+        refs = os.path.join(git, "refs")
+        try:
+            found = [n for n in os.listdir(refs) if fold(n) == "replace"]
+        except (FileNotFoundError, NotADirectoryError):
+            found = []
+        if lstat_or_none(os.path.join(refs, "replace")) is not None and not found:
+            found = ["replace"]
+        for n in found:
+            st = os.lstat(os.path.join(refs, n))
+            if not stat.S_ISDIR(st.st_mode) or os.listdir(os.path.join(refs, n)):
+                replace = True
+        packed = os.path.join(git, "packed-refs")
+        if lstat_or_none(packed) is not None:
+            with open(packed, "rb") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].startswith(b"refs/replace/"):
+                        replace = True
+                        break
+        if replace:
+            lines.append("%s: replace refs" % label)
+    except OSError as e:
+        lines.append("%s: cannot read: .git (%s)" % (label, type(e).__name__))
+    return lines
+
+
+# ----- 5.4.2 items 1, 4, 5 and 6: the walks ------------------------------------------------------------
+
+def parts_of(path):
+    return [fold(c) for c in path.split(os.sep) if c]
+
+
+class Walker:
+    """The root-wide walk and the work-tree walks of one run. os.scandir, never following a symlink;
+    bounded by MAX_DEPTH and MAX_ENTRIES (both walks together); every error is a finding."""
+
+    def __init__(self, root, repos):
+        self.root = root
+        self.real_root = os.path.realpath(root)
+        self.root_parts = parts_of(self.real_root)
+        self.repos = set(repos)
+        self.folded_repos = {fold(r) for r in repos}
+        self.entries = 0
+        self.stopped = False
+        self.findings = []
+        self.started = time.monotonic()
+
+    def walked(self):
+        return "walked %d entries in %.2f s" % (self.entries, time.monotonic() - self.started)
+
+    def add(self, repo, parts, text, error=None):
+        """One finding. In a work tree the line starts with `<repo>:` and the path is relative to it."""
+        if repo is None:
+            line = text % shown("/".join(parts) or ".")
+        else:
+            line = "%s: %s" % (shown(repo), text % shown("/".join(parts[1:]) or "."))
+        if error is not None:
+            line += " (%s)" % type(error).__name__
+        self.findings.append(line)
+
+    def walk_root(self):
+        self.folder(self.root, [], None)
+
+    def repo(self, name):
+        """Items 1 to 3 and 5 and 6 for one repository: the index, history rewriting, and its work tree."""
+        git = os.path.join(self.root, name, ".git")
+        self.findings += index_findings(name, git)
+        self.findings += history_findings(name, git)
+        self.folder(os.path.join(self.root, name), [name], name)
+
+    def folder(self, path, parts, repo):
+        if self.stopped:
+            return
+        if len(parts) > MAX_DEPTH:
+            self.findings.append("walk bound exceeded (depth) at %s" % shown("/".join(parts)))
+            return
+        try:
+            with os.scandir(path) as it:
+                listing = list(it)
+        except OSError as e:
+            self.add(repo, parts, "cannot read: %s", e)
+            return
+        names, below = set(), []
+        for entry in listing:
+            self.entries += 1
+            child = parts + [entry.name]
+            if self.entries > MAX_ENTRIES:
+                self.findings.append("walk bound exceeded (entries) at %s" % shown("/".join(child)))
+                self.stopped = True
+                return
+            folded = fold(entry.name)
+            names.add(folded)
+            if not parts and (folded in ROOT_NAMES or entry.name in self.repos):
+                continue        # the root entry test (5.4.1) and the work-tree walks cover these
+            if len(parts) == 1 and repo is not None and entry.name == ".git":
+                continue        # the repository's own .git is never walked
+            if folded == ".git":
+                self.add(repo, child, "nested .git: %s")
+            if repo is not None and folded == ".gitmodules":
+                self.add(repo, child, ".gitmodules: %s")
+            full = os.path.join(path, entry.name)
+            try:
+                if entry.is_symlink():
+                    self.symlink(full, child, repo)
+                elif entry.is_dir(follow_symlinks=False):
+                    below.append((full, child))
+            except OSError as e:
+                self.add(repo, child, "cannot read: %s", e)
+        if {"head", "objects", "refs"} <= names:
+            self.findings.append("bare-shaped folder: %s" % shown("/".join(parts) or "."))
+        for full, child in below:
+            if self.stopped:
+                return
+            self.folder(full, child, repo)
+
+    def symlink(self, path, parts, repo):
+        """Item 6, in its fixed order: into a top .git; then os.stat decides (decision 28)."""
+        target = os.path.realpath(path)
+        comps, rp = parts_of(target), self.root_parts
+        if comps[:len(rp)] == rp and len(comps) > len(rp) + 1 and comps[len(rp)] in self.folded_repos \
+                and comps[len(rp) + 1] == ".git":
+            self.add(repo, parts, "symlink into .git: %s")
+            return
+        inside = os.path.commonpath([self.real_root, target]) == self.real_root
+        try:
+            st = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            if not inside:
+                self.add(repo, parts, "symlink leaves root (dangling): %s")
+            return
+        except OSError as e:
+            self.add(repo, parts, "cannot read: %s", e)
+            return
+        if not inside and stat.S_ISDIR(st.st_mode):
+            self.add(repo, parts, "symlink leaves root: %s")
+
+
+def capped(lines):
+    if len(lines) <= MAX_LINES:
+        return lines
+    return lines[:MAX_LINES] + ["... and %d more" % (len(lines) - MAX_LINES)]
 
 
 def load_root():
@@ -211,22 +537,31 @@ def write_record(repos):
 
 def cmd_record(names):
     root = load_root()
+    problems = []
     reason = root_entry(root)
     if reason:
-        raise Refused("%s: %s; nothing recorded" % (ROOT_LABEL, reason))
+        problems.append("%s: %s" % (ROOT_LABEL, reason))
     repos, bad = repositories(root)
-    if bad:
-        raise Refused("; ".join("%s: .git is not a folder" % n for n in bad) + "; nothing recorded")
+    problems += ["%s: .git is not a folder" % n for n in bad]
     for n in names:
         if n not in repos:
             raise Refused("%s: not a repository in the workshop root; nothing recorded" % n)
-    entries, problems = {}, []
+    entries = {}
     for n in repos:
         entry, found = inspect(root, n)
         problems += found
         entries[n] = entry
+    walker = Walker(root, repos)
+    walker.walk_root()
+    for n in names or repos:
+        walker.repo(n)
+    problems += walker.findings
     if problems:
-        raise Refused("; ".join(problems) + "; nothing recorded")
+        for line in capped(problems):
+            print(line)
+        print("git_guard: nothing recorded; look at each line and route anything unexpected to [security]")
+        print(walker.walked())
+        return 2
     if names:
         try:
             record = load_record()
@@ -240,6 +575,7 @@ def cmd_record(names):
         record = entries
     write_record(record)
     print("git_guard: recorded %s" % (", ".join(sorted(names or entries)) or "no repository"))
+    print(walker.walked())
     return 0
 
 
@@ -276,14 +612,23 @@ def cmd_check(names):
             lines.append("%s: .git/config changed" % n)
         if entry["hooks"] != record[n].get("hooks"):
             lines.append("%s: .git/hooks changed" % n)
-    for l in lines + refused:
+    walker = Walker(root, repos)
+    walker.walk_root()
+    for n in targets:
+        if n in repos:
+            walker.repo(n)
+    lines += walker.findings
+    for l in capped(lines) + refused:
         print(l)
     if refused:
+        print(walker.walked())
         return 2
     if lines:
         print("git_guard: check failed; do not start the session or run git here; route to [security]")
+        print(walker.walked())
         return 1
     print("git_guard: check passed")
+    print(walker.walked())
     return 0
 
 

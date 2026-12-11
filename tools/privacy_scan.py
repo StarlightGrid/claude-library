@@ -12,8 +12,10 @@ personal paths, private IPs, token and private-key patterns, and your private va
 the scan denylist in the secrets file, your global git name and email, your macOS username and home folder,
 and this Mac's name. Commit messages are checked separately for format and AI attribution lines. Private values are read at run time and are never printed or stored. gitleaks runs too,
 when it is installed. Exit code 0 means clean; anything else means do not commit: 1 a finding; 2 a usage
-error, or the file list or a listed file cannot be read (never a silent CLEAN); 3 a private source is
-unreadable and there is no digest. --help prints this text.
+error, or the file list or a listed file cannot be read (never a silent CLEAN), or the --history pass did
+not run or scanned nothing (gitleaks missing, .git not a folder, 0 commits scanned, an error line); 3 a
+private source is unreadable and there is no digest. Without --history a missing gitleaks is a SKIP.
+--help prints this text.
 
 Inside the agent sandbox the secrets file and the global git configuration cannot be read. For each
 private source it cannot read, the scan uses <paths.operator>/privacy-digest.json instead: salted
@@ -31,6 +33,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -384,18 +387,80 @@ def main():
         print(("PASS  " if not hits else "FAIL  ") + "a private value from the digest (%s unreadable)"
               % ", ".join(unreadable) + ("" if not hits else " found in: " + ", ".join("%s:%d" % h for h in hits)))
         failed += bool(hits)
-    gl = run(["gitleaks", "dir", repo, "--no-banner", "--redact"])
-    if gl.returncode == 127 or "not found" in gl.stderr:
+    gitleaks = shutil.which("gitleaks")
+    gl = None
+    if gitleaks is None:
         print("SKIP  gitleaks is not installed")
     else:
+        try:
+            gl = run([gitleaks, "dir", repo, "--no-banner", "--redact"])
+        except OSError:
+            print("SKIP  gitleaks did not start")
+    if gl is not None:
         print(("PASS  " if gl.returncode == 0 else "FAIL  ") + "gitleaks (files)")
         failed += gl.returncode != 0
-        if "--history" in args and os.path.isdir(os.path.join(repo, ".git")):
-            gh = run(["gitleaks", "git", repo, "--no-banner", "--redact"])
-            print(("PASS  " if gh.returncode == 0 else "FAIL  ") + "gitleaks (history)")
-            failed += gh.returncode != 0
+    if "--history" in args:
+        try:
+            failed += history_pass(repo, gitleaks)
+        except ScanError as e:
+            print("%s; do not commit" % e)
+            return 2
     print("\nCLEAN: safe to commit." if not failed else "\n%d check(s) failed: do not commit." % failed)
     return 1 if failed else 0
+
+
+SUMMARY = re.compile(r"\b(\d+) commits? scanned")
+LOG_ERROR = re.compile(r"\b(ERR|FTL)\b")
+
+
+def history_pass(repo, gitleaks):
+    """gitleaks over every commit, failing closed (spec 0.18 section 7, M1). Returns 1 for a finding and 0
+    for a pass; every other ending is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is
+    never printed."""
+    name = os.path.basename(repo)
+    if gitleaks is None:
+        raise ScanError("gitleaks history scan did not run: gitleaks not installed")
+    st = None
+    try:
+        st = os.lstat(os.path.join(repo, ".git"))
+    except OSError:
+        pass
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise ScanError("gitleaks history scan did not run: .git is not a folder")
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    try:
+        r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True,
+                           text=True)
+    except OSError:
+        r = None
+    if r is None or r.returncode != 0 or not re.fullmatch(r"\d+", r.stdout.strip()):
+        raise ScanError("gitleaks history scan did not run: cannot count the commits of %s" % name)
+    count = int(r.stdout.strip())
+    try:
+        gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
+                             "--log-level", "info"], env=env, capture_output=True, text=True)
+    except OSError:
+        raise ScanError("gitleaks history scan did not run: gitleaks did not start")
+    if gh.returncode == 1:
+        print("FAIL  gitleaks (history)")
+        return 1
+    failed = "gitleaks history scan failed: %s"
+    if gh.returncode != 0:
+        raise ScanError(failed % ("exit %d" % gh.returncode))
+    output = (gh.stdout or "") + "\n" + (gh.stderr or "")
+    if LOG_ERROR.search(output):
+        raise ScanError(failed % "error reported")
+    if count > 0:
+        m = SUMMARY.search(output)
+        if m is None:
+            raise ScanError(failed % "no commit count")
+        scanned = int(m.group(1))
+        if scanned == 0:
+            raise ScanError(failed % "0 commits scanned")
+    else:
+        scanned = 0
+    print("PASS  gitleaks (history, %d commits)" % scanned)
+    return 0
 
 
 if __name__ == "__main__":
