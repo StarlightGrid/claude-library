@@ -1890,7 +1890,7 @@ class ProbeInProcessTest(unittest.TestCase):
         self.assertEqual(status, "PASS")
         self.assertEqual(tree(sock), {"other.sock": ("file", b"not the probe's")})
 
-    # ----- C1:the guard check, read-only (spec 0.31 section 6.4, criterion 21) -----------------------------
+    # ----- C1: the guard check, read-only (spec 0.31 section 6.4, criterion 21) -----------------------------
     GUARD_OUT = "claude-library: .git/config changed\ngit_guard: check failed; route to [security]\n"
 
     def c1(self, rc=0, raises=None, environ=None):

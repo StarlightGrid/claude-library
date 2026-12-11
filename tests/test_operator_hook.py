@@ -1028,11 +1028,14 @@ def purge_pycaches(top):
 
 
 FAKE_NET_WRAPPER = """
-import importlib.util, json, sys
+import json, sys, types
 sys.dont_write_bytecode = False        # the tool itself must turn bytecode off before it loads a copy
-spec = importlib.util.spec_from_file_location("operator_hook_wrapped", %(hook)r)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
+# Load the tool from source, not through a SourceFileLoader, so no cache file is written for the tool itself;
+# only what the tool imports afterwards (git_guard.py, sync_agents.py) can be cached, and only if the flag is off.
+mod = types.ModuleType("operator_hook_wrapped")
+mod.__file__ = %(hook)r
+with open(%(hook)r, "rb") as f:
+    exec(compile(f.read(), %(hook)r, "exec"), mod.__dict__)
 with open(%(flag)r, "w") as f:
     f.write(repr(sys.dont_write_bytecode))
 with open(%(tar)r, "rb") as f:
@@ -1223,7 +1226,7 @@ class TestAmendment(SyncBase, PruneBase):
                         self.assertNotIn(SHA[:12], out)
                     self.assertNotIn(self.world, out + err)
                     lines = self.assert_hook_refuses(label, net())
-                    self.assertNotIn("not reachable from here", " ".join(lines))
+                    self.assertFalse([l for l in lines if "dry run:" in l], lines)
 
     def assert_hook_refuses(self, label, net):
         before = tree(self.world)
