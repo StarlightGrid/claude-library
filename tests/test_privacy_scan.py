@@ -45,6 +45,13 @@ runs --history with the real gitleaks. Today the scan raises when gitleaks is
 not on PATH at all; the criterion 44 SKIP case (without --history) pins the
 "as today" SKIP, so it fails until the scan catches the start failure.
 
+Fifth amendment (section 7, M-1 and L3, criterion 44): `gitleaks git` gets
+--no-color; coloured output (ANSI escape bytes, as gitleaks 8.30.1 prints
+it) is parsed; the summary's count must equal `git rev-list --all --count`
+whatever it is, else "commit count mismatch (<n> of <count>)" (this replaces
+the "0 commits scanned" reason); a repository with .git/shallow fails with
+"gitleaks history scan failed: shallow repository" and gitleaks is not started.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -569,7 +576,9 @@ class PrivacyDigestTest(unittest.TestCase):
     def test_ac44b_scripted_gitleaks_results(self):
         repo = self.history_repo("repo", 2)
         fails_closed = (
-            ("0 commits scanned", "10:00AM INF 0 commits scanned.", 0, "0 commits scanned"),
+            # Fifth amendment, round 2: a summary of 0 with a count of 2 is a count mismatch (replaces the
+            # fourth amendment's "0 commits scanned" reason).
+            ("0 commits scanned", "10:00AM INF 0 commits scanned.", 0, "commit count mismatch (0 of 2)"),
             ("no summary line", "10:00AM INF scan finished", 0, "no commit count"),
             ("an ERR line", "10:00AM ERR [git] fatal: not a git repository\n10:00AM INF 2 commits scanned.", 0,
              "error reported"),
@@ -655,6 +664,86 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("SKIP", out)
         self.assertIn("CLEAN", out)
+
+    # 44 (fifth amendment, M-1 and L3): --no-color, colour codes, count equality, shallow ----------
+    def git_calls_args(self):
+        return [c[0] for c in self.gitleaks_calls() if c[0].split()[:1] == ["git"]]
+
+    def test_ac44i_gitleaks_git_gets_no_color(self):
+        repo = self.history_repo("repo", 2)
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.git_calls_args()
+        self.assertEqual(len(calls), 1, self.gitleaks_calls())
+        self.assertRegex(calls[0], r"(^| )--no-color( |$)", "gitleaks git ran without --no-color")
+
+    def test_ac44j_coloured_output_is_parsed(self):
+        """Output scripted as gitleaks 8.30.1 prints it through a pipe, with the ANSI escape bytes."""
+        repo = self.history_repo("repo", 2)
+        summary = "10:00AM \x1b[32mINF\x1b[0m \x1b[1m2 commits scanned.\x1b[0m"
+        for stream in ("stderr", "stdout"):
+            with self.subTest("a coloured summary on " + stream):
+                fake = self.fake_gitleaks(summary, 0, stream=stream)
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, out)
+                self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+        with self.subTest("a coloured ERR line with the coloured summary"):
+            fake = self.fake_gitleaks("10:00AM \x1b[31mERR\x1b[0m [git] fatal: not a git repository\n" + summary, 0)
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_history_fails_closed(r, "error reported", "a coloured ERR line")
+            self.assertIn("gitleaks history scan failed", r.stdout + r.stderr)
+        with self.subTest("a coloured FTL line with the coloured summary"):
+            fake = self.fake_gitleaks("10:00AM \x1b[1;31mFTL\x1b[0m fatal error\n" + summary, 0)
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_history_fails_closed(r, "error reported", "a coloured FTL line")
+
+    def test_ac44k_commit_count_must_equal_the_scan_count(self):
+        repo = self.history_repo("repo", 2)
+        cases = (
+            ("3 of 2, plain", "10:00AM INF 3 commits scanned.", "commit count mismatch (3 of 2)"),
+            ("3 of 2, coloured", "10:00AM \x1b[32mINF\x1b[0m \x1b[1m3 commits scanned.\x1b[0m",
+             "commit count mismatch (3 of 2)"),
+            ("0 of 2, plain", "10:00AM INF 0 commits scanned.", "commit count mismatch (0 of 2)"),
+            ("0 of 2, coloured", "10:00AM \x1b[32mINF\x1b[0m \x1b[1m0 commits scanned.\x1b[0m",
+             "commit count mismatch (0 of 2)"),
+        )
+        for label, output, text in cases:
+            with self.subTest(label):
+                fake = self.fake_gitleaks(output, 0)
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_history_fails_closed(r, text, label)
+                self.assertIn("gitleaks history scan failed: " + text, r.stdout + r.stderr, label)
+        empty = self.history_repo("empty", 0)
+        for label, output in (("1 of 0, plain", "10:00AM INF 1 commit scanned."),
+                              ("1 of 0, coloured", "10:00AM \x1b[32mINF\x1b[0m \x1b[1m1 commit scanned.\x1b[0m")):
+            with self.subTest(label):
+                fake = self.fake_gitleaks(output, 0)
+                r = self.history_scan(empty, fake, os.environ.get("PATH", ""))
+                self.assert_history_fails_closed(r, "commit count mismatch (1 of 0)", label)
+        with self.subTest("0 of 0, coloured, passes"):
+            fake = self.fake_gitleaks("10:00AM \x1b[32mINF\x1b[0m \x1b[1m0 commits scanned.\x1b[0m", 0)
+            r = self.history_scan(empty, fake, os.environ.get("PATH", ""))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout + r.stderr, r"PASS\s+gitleaks \(history, 0 commits\)")
+        with self.subTest("0 of 0 with no summary line passes"):
+            fake = self.fake_gitleaks("10:00AM INF scan finished", 0)
+            r = self.history_scan(empty, fake, os.environ.get("PATH", ""))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout + r.stderr, r"PASS\s+gitleaks \(history, 0 commits\)")
+
+    def test_ac44l_a_shallow_repository_fails_closed_without_gitleaks(self):
+        repo = self.history_repo("repo", 2)
+        env = self.env()
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], env=env, check=True, capture_output=True,
+                              text=True, timeout=TIMEOUT).stdout.strip()
+        write(os.path.join(repo, ".git", "shallow"), head + "\n")
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assert_history_fails_closed(r, "gitleaks history scan failed: shallow repository", "a shallow repository")
+        self.assertEqual(self.git_calls_args(), [], "gitleaks git was started on a shallow repository")
 
 
 if __name__ == "__main__":

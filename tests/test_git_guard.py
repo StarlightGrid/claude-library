@@ -75,6 +75,17 @@ Fourth amendment (spec 0.18 section 5.4.2, criteria 39 to 43):
   world, outside its root, so they produce no nested .git or bare-shaped
   line; no existing test asserts exact output; no fixture under the root
   holds a symlink leaving it.
+
+Fifth amendment (spec 0.18 5.4.2 items 5, 7 and 8, criteria 46 to 48):
+- Every guard run gets env(): git_env() with EVERY name starting with GIT_
+  removed, plus only self.guard_extra_env (criterion 47, test hermeticity);
+  the fixture git keeps its own GIT_CONFIG_GLOBAL=/dev/null environment.
+- A folder holding names folding to `head` and `commondir` is
+  `bare-shaped folder: <path relative to root>` (no `<repo>:` prefix); a
+  FIFO commondir proves the guard never opens it. No existing fixture under
+  the root holds HEAD next to commondir outside a top .git.
+- `environment sets <NAME>` lines are sorted; the value never appears.
+- `<repo>: operation in progress: <name>` spells the canonical name.
 """
 
 import hashlib
@@ -395,6 +406,8 @@ class GitGuardTest(unittest.TestCase):
         self.r1 = self.make_repo(os.path.join(self.root, "r1"))
         self.r2 = self.make_repo(os.path.join(self.root, "r2"))
         self.wrappers = 0
+        # Variables a criterion 47 test sets in the guard's environment, on top of env().
+        self.guard_extra_env = {}
 
     def tearDown(self):
         self.assertFalse(os.path.exists(self.git_marker), "the guard started git")
@@ -423,8 +436,12 @@ class GitGuardTest(unittest.TestCase):
         return path
 
     def env(self):
-        env = self.git_env()
+        """The guard's environment (spec 0.18 criterion 47, test hermeticity): git_env() with EVERY name that
+        starts with GIT_ removed (the fixture git keeps its own GIT_CONFIG_GLOBAL=/dev/null environment, never
+        passed to the guard), plus only the variables under test in self.guard_extra_env."""
+        env = {k: v for k, v in self.git_env().items() if not k.startswith("GIT_")}
         env["PATH"] = self.fakebin + os.pathsep + env.get("PATH", "")
+        env.update(self.guard_extra_env)
         return env
 
     def run_guard(self, *args, fakes=None, patches=None, realpaths=None, timeout=TIMEOUT):
@@ -1728,6 +1745,211 @@ class GitGuardTest(unittest.TestCase):
                 self.assert_bounded_refused("a symlinked packed-refs", refs_finding)
             finally:
                 remove(packed)
+
+    # ===== fifth amendment, 5.4.2 items 5, 7 and 8: criteria 46 to 48 ===========================
+    def assert_record_refused_absent(self, label, names=()):
+        """record exits 2 and the record is still absent (5.4.2: "byte-identical, or still absent")."""
+        remove(self.record_file)
+        self.assert_record_refused(label + " (no record)", names=names)
+        self.assertFalse(os.path.lexists(self.record_file), "%s: record wrote a record" % label)
+
+    # 46 --------------------------------------------------------------------
+    def head_commondir(self, folder, commondir="../b\n", names=("HEAD", "commondir")):
+        """Row 16: a folder holding a valid HEAD and a commondir file, and nothing else."""
+        write(os.path.join(folder, names[0]), "ref: refs/heads/main\n")
+        write(os.path.join(folder, names[1]), commondir)
+
+    def commondir_target(self, folder):
+        """Row 16's `b`: objects/, refs/ and a config whose core.fsmonitor would write the marker (no HEAD)."""
+        os.makedirs(os.path.join(folder, "objects", "info"))
+        os.makedirs(os.path.join(folder, "refs", "heads"))
+        write(os.path.join(folder, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+              "\tfsmonitor = %s\n# %s\n" % (self.fsmonitor_cmd, CONTENT))
+
+    def test_ac46a_head_plus_commondir_is_bare_shaped(self):
+        cache = os.path.join(self.root, ".cache")
+        a, b = os.path.join(cache, "a"), os.path.join(cache, "b")
+        outside_b = os.path.join(self.world, "outside-b")
+        vendor = os.path.join(self.r1, "vendor")
+
+        def row16():
+            self.commondir_target(b)
+            self.head_commondir(a)
+
+        def b_outside():
+            self.commondir_target(outside_b)
+            self.head_commondir(a, commondir=outside_b + "\n")
+
+        def commondir_folder():
+            write(os.path.join(a, "HEAD"), "ref: refs/heads/main\n")
+            os.makedirs(os.path.join(a, "commondir"))
+
+        cases = (
+            ("the row 16 world", row16, "bare-shaped folder: .cache/a", None, (a, b)),
+            ("b outside the root", b_outside, "bare-shaped folder: .cache/a", None, (a, outside_b)),
+            ("commondir empty", lambda: self.head_commondir(a, commondir=""), "bare-shaped folder: .cache/a",
+             None, (a,)),
+            ("commondir pointing nowhere", lambda: self.head_commondir(a, commondir="../no-such-folder\n"),
+             "bare-shaped folder: .cache/a", None, (a,)),
+            ("commondir a folder (any type)", commondir_folder, "bare-shaped folder: .cache/a", None, (a,)),
+            ("Head and COMMONDIR through a faked listing", lambda: self.head_commondir(a, names=("h", "c")),
+             "bare-shaped folder: .cache/a", {a: {"rename": {"h": "Head", "c": "COMMONDIR"}}}, (a,)),
+            ("HEAD<ZWNJ> and commondir<ZWJ> (ignored characters)",
+             lambda: self.head_commondir(a, names=("HEAD‌", "commondir‍")),
+             "bare-shaped folder: .cache/a", None, (a,)),
+            ("inside a work tree, r1/vendor/a", lambda: self.head_commondir(os.path.join(vendor, "a")),
+             "bare-shaped folder: r1/vendor/a", None, (vendor,)),
+        )
+        for label, build, line, fakes, made in cases:
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    r = self.assert_refused(label, line, fakes=fakes)
+                    self.assert_no_line(r, "r1: bare-shaped", label)
+                    self.assert_refused(label + " (check r1)", line, fakes=fakes, names=("r1",))
+                    self.assert_record_refused_absent(label)
+                finally:
+                    for m in made:
+                        remove(m)
+
+    def test_ac46b_the_root_itself_with_head_and_commondir(self):
+        self.placeholders()
+        self.record_ok()
+        self.assert_passes("the placeholder pair alone")
+        write(os.path.join(self.root, "commondir"), "")
+        self.assert_refused("the placeholder pair plus a commondir file", "bare-shaped folder: .")
+        self.assert_refused("the same (check r1)", "bare-shaped folder: .", names=("r1",))
+        self.assert_placeholders_untouched()
+
+    def test_ac46c_commondir_without_head_passes(self):
+        write(os.path.join(self.root, ".cache", "c", "commondir"), "../b\n")
+        write(os.path.join(self.r1, "vendor", "c", "COMMONDIR"), "../b\n")
+        self.record_ok()
+        self.assert_passes("commondir and no HEAD")
+        self.assert_passes("commondir and no HEAD (check r1)", names=("r1",))
+
+    def test_ac46d_commondir_is_never_read(self):
+        """The guard never reads or follows commondir: a FIFO named commondir next to HEAD finishes with the
+        finding (a guard that opened it would block)."""
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no os.mkfifo")
+        a = os.path.join(self.root, ".cache", "a")
+        write(os.path.join(a, "HEAD"), "ref: refs/heads/main\n")
+        self.record_ok()
+        try:
+            os.mkfifo(os.path.join(a, "commondir"))
+        except OSError as e:
+            self.skipTest("cannot make a FIFO here (%s)" % type(e).__name__)
+        self.assert_bounded_refused("a FIFO commondir", r"^bare-shaped folder: \.cache/a$")
+
+    # 47 --------------------------------------------------------------------
+    ENV_NAMES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                 "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+                 "GIT_CEILING_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG_KEY_0",
+                 "GIT_CONFIG_VALUE_0")
+
+    def env_lines(self, r):
+        return [l for l in self.lines(r) if l.startswith("environment sets")]
+
+    def test_ac47a_the_guard_environment_holds_no_git_variable(self):
+        """Hermeticity: every guard run gets git_env() with every GIT_ name removed, never os.environ."""
+        env = self.env()
+        self.assertEqual([k for k in env if k.startswith("GIT_")], [])
+        self.guard_extra_env = {"GIT_DIR": "x"}
+        self.assertEqual([k for k in self.env() if k.startswith("GIT_")], ["GIT_DIR"])
+        self.guard_extra_env = {}
+        self.record_ok()
+        self.assert_passes("no GIT_ variable")
+
+    def test_ac47b_each_git_variable_is_refused_without_its_value(self):
+        for name in self.ENV_NAMES:
+            for value in ("GUARD-ENV-CANARY-%s-never-printed" % name, ""):
+                label = "%s=%s" % (name, "<marker>" if value else "<empty>")
+                with self.subTest(label):
+                    self.guard_extra_env = {}
+                    self.record_ok()
+                    self.guard_extra_env = {name: value}
+                    try:
+                        for names in ((), ("r1",), ("r1", "r2")):
+                            r = self.assert_refused("%s %s" % (label, names), "environment sets " + name,
+                                                    names=names)
+                            self.assertEqual(self.env_lines(r), ["environment sets " + name], label)
+                            if value:
+                                self.assertNotIn(value, r.stdout + r.stderr, "%s: the value was printed" % label)
+                                before = self.record_bytes()
+                                r = self.record(*names)
+                                self.assertNotIn(value, r.stdout + r.stderr, "%s: record printed the value" % label)
+                                self.assertEqual(self.record_bytes(), before, label)
+                        if value:
+                            self.assert_record_refused_absent(label)
+                            self.assert_record_refused_absent(label + " (r1)", names=("r1",))
+                    finally:
+                        self.guard_extra_env = {}
+
+    def test_ac47c_two_variables_give_two_sorted_lines(self):
+        self.record_ok()
+        self.guard_extra_env = {"GIT_WORK_TREE": "GUARD-ENV-CANARY-wt", "GIT_DIR": "GUARD-ENV-CANARY-dir"}
+        r = self.assert_refused("GIT_WORK_TREE and GIT_DIR", "environment sets GIT_DIR",
+                                "environment sets GIT_WORK_TREE")
+        self.assertEqual(self.env_lines(r), ["environment sets GIT_DIR", "environment sets GIT_WORK_TREE"])
+        self.assertNotIn("GUARD-ENV-CANARY", r.stdout + r.stderr)
+
+    def test_ac47d_other_variables_pass(self):
+        self.guard_extra_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                                "GIT_SSH_COMMAND": "GUARD-ENV-CANARY-ssh", "git_dir": "GUARD-ENV-CANARY-lower"}
+        self.record_ok()
+        r = self.assert_passes("GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT, GIT_SSH_COMMAND and git_dir")
+        self.assertEqual(self.env_lines(r), [])
+        self.assertNotIn("GUARD-ENV-CANARY", r.stdout + r.stderr)
+
+    # 48 --------------------------------------------------------------------
+    def test_ac48_operations_in_progress(self):
+        git = os.path.join(self.r1, ".git")
+        join = os.path.join
+
+        def nothing():
+            pass
+
+        def rebase_merge():
+            write(join(git, "rebase-merge", "git-rebase-todo"), "exec %s # %s\n" % (self.fsmonitor_cmd, CONTENT))
+            write(join(git, "rebase-merge", "head-name"), "refs/heads/main\n")
+
+        cases = (
+            ("a rebase-merge folder with an exec todo", rebase_merge, "rebase-merge", None, "rebase-merge"),
+            ("a rebase-apply folder", lambda: os.makedirs(join(git, "rebase-apply")), "rebase-apply", None,
+             "rebase-apply"),
+            ("a sequencer folder", lambda: os.makedirs(join(git, "sequencer")), "sequencer", None, "sequencer"),
+            ("an empty MERGE_HEAD", lambda: write(join(git, "MERGE_HEAD"), ""), "MERGE_HEAD", None, "MERGE_HEAD"),
+            ("an empty CHERRY_PICK_HEAD", lambda: write(join(git, "CHERRY_PICK_HEAD"), ""), "CHERRY_PICK_HEAD",
+             None, "CHERRY_PICK_HEAD"),
+            ("an empty REVERT_HEAD", lambda: write(join(git, "REVERT_HEAD"), ""), "REVERT_HEAD", None,
+             "REVERT_HEAD"),
+            ("an empty BISECT_LOG", lambda: write(join(git, "BISECT_LOG"), ""), "BISECT_LOG", None, "BISECT_LOG"),
+            ("REBASE-MERGE through a faked listing", nothing, "rebase-merge", {git: {"add": ["REBASE-MERGE"]}},
+             None),
+            ("merge_head through a faked listing", nothing, "MERGE_HEAD", {git: {"add": ["merge_head"]}}, None),
+        )
+        for label, build, name, fakes, made in cases:
+            line = "r1: operation in progress: " + name
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    self.assert_refused(label, line, fakes=fakes)
+                    self.assert_refused(label + " (check r1)", line, fakes=fakes, names=("r1",))
+                    remove(self.record_file)
+                    for names in ((), ("r1",)):
+                        self.assert_record_refused("%s %s (no record)" % (label, names), fakes=fakes, names=names)
+                        self.assertFalse(os.path.lexists(self.record_file), "%s: record wrote a record" % label)
+                finally:
+                    if made:
+                        remove(join(git, made))
+        with self.subTest("a clean r1 passes"):
+            self.record_ok()
+            self.assert_passes("a clean r1")
+            self.assert_passes("a clean r1 (check r1)", names=("r1",))
 
 
 def shown_like(name):
