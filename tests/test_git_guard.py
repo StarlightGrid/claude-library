@@ -492,6 +492,7 @@ class GitGuardTest(unittest.TestCase):
         r = self.record(*names, fakes=fakes, patches=patches, realpaths=realpaths)
         self.assertEqual(r.returncode, 2, "%s: %s" % (label, r.stdout + r.stderr))
         self.assertEqual(self.record_bytes(), before, "%s: record changed the record file" % label)
+        return r
 
     def remove_root_entries(self):
         for n in os.listdir(self.root):
@@ -1747,11 +1748,12 @@ class GitGuardTest(unittest.TestCase):
                 remove(packed)
 
     # ===== fifth amendment, 5.4.2 items 5, 7 and 8: criteria 46 to 48 ===========================
-    def assert_record_refused_absent(self, label, names=()):
+    def assert_record_refused_absent(self, label, names=(), fakes=None):
         """record exits 2 and the record is still absent (5.4.2: "byte-identical, or still absent")."""
         remove(self.record_file)
-        self.assert_record_refused(label + " (no record)", names=names)
+        r = self.assert_record_refused(label + " (no record)", fakes=fakes, names=names)
         self.assertFalse(os.path.lexists(self.record_file), "%s: record wrote a record" % label)
+        return r
 
     # 46 --------------------------------------------------------------------
     def head_commondir(self, folder, commondir="../b\n", names=("HEAD", "commondir")):
@@ -1808,7 +1810,7 @@ class GitGuardTest(unittest.TestCase):
                     r = self.assert_refused(label, line, fakes=fakes)
                     self.assert_no_line(r, "r1: bare-shaped", label)
                     self.assert_refused(label + " (check r1)", line, fakes=fakes, names=("r1",))
-                    self.assert_record_refused_absent(label)
+                    self.assert_record_refused_absent(label, fakes=fakes)
                 finally:
                     for m in made:
                         remove(m)
@@ -1878,13 +1880,11 @@ class GitGuardTest(unittest.TestCase):
                             self.assertEqual(self.env_lines(r), ["environment sets " + name], label)
                             if value:
                                 self.assertNotIn(value, r.stdout + r.stderr, "%s: the value was printed" % label)
-                                before = self.record_bytes()
-                                r = self.record(*names)
+                            r = self.assert_record_refused("%s %s (record)" % (label, names), names=names)
+                            if value:
                                 self.assertNotIn(value, r.stdout + r.stderr, "%s: record printed the value" % label)
-                                self.assertEqual(self.record_bytes(), before, label)
-                        if value:
-                            self.assert_record_refused_absent(label)
-                            self.assert_record_refused_absent(label + " (r1)", names=("r1",))
+                        self.assert_record_refused_absent(label)
+                        self.assert_record_refused_absent(label + " (r1)", names=("r1",))
                     finally:
                         self.guard_extra_env = {}
 
