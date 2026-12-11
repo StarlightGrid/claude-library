@@ -61,6 +61,8 @@ Otherwise it is skipped.
 - Cards from untrusted sources start gated for review (Charter 6.5).
 - Read-only on production: it observes, never fixes.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

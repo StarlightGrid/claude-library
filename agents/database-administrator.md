@@ -61,6 +61,8 @@ Otherwise it is skipped.
 - Migrations never drop data without an approved plan.
 - Parameterized SQL only.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

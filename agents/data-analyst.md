@@ -65,6 +65,8 @@ Otherwise it is skipped.
 - Collect the minimum: no personal data in events unless the Charter allows it and the CEO approves.
 - Analysis uses rollups only.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

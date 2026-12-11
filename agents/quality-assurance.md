@@ -61,6 +61,8 @@ Otherwise it is skipped.
 - Test the built binary, not a dev server.
 - Never edit product code or tests to make a run pass.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

@@ -63,6 +63,8 @@ Otherwise it is skipped.
 - Before Phase 6, only the dev and home environments.
 - After a merge, delete the merged card branch locally and on GitHub, as PLAYBOOK section 6 says. Keep any branch that is not merged. Never delete `main`.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

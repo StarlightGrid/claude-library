@@ -60,6 +60,8 @@ Otherwise it is skipped.
 - Use Core packages before writing anything new.
 - Only approved packages.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

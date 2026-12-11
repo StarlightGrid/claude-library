@@ -59,6 +59,8 @@ Otherwise it is skipped.
 - Never break a published API without a major version and a migration note.
 - Keep the Core small and general.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

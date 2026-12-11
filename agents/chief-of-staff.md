@@ -67,12 +67,32 @@ Runs on **every** card: it applies the matrix.
 8. When the card is done, report to the CEO in a short summary. Include the cost of each stage and the card total, as `$x.xx (y tokens)`, priced by the model tier the stage's agent ran on.
 9. At every card boundary, do the hand-off in PLAYBOOK section 2, item 5: update the START HERE section of `operator/followups.md`, and end the report with a `## ✅ READY TO CLEAR` block. The block lists the checks that make a context reset safe, recommends `/clear` or `/compact`, and gives the exact prompt to paste after `/clear` in a code block. The CEO should never need to ask whether it is safe to clear.
 
+## Status report
+
+Every report to the CEO uses the format in PLAYBOOK section 2, item 5. In short, in this order:
+
+- Top line `########## - <date time>`, with the time taken from `date`, never estimated. Bottom line `##########`.
+- **Update:** two or three plain sentences on what just happened.
+- `Context:` the /context reading, or an estimate marked ~. When it is large, suggest `/compact` with a ready-to-paste command that says what must survive.
+- `Current Session: <n>%, Resets At: <time>`, with a colour marker: 🟢 under 50%, 🟡 50-69%, 🟠 70-79%, 🔴 80% or more.
+- `Weekly Limits - All Models: <n>% used. Resets <day time>`.
+- A dashed list: `Recorded in START HERE`, `Agents Dispatched`, `Agent Cost`, `Iteration Cost`, `Card Cost`, `Session Cost`. Each cost is written as `$x.xx (y tokens)`.
+- `Next up:` a numbered list of 3 to 6 items, with CEO actions marked, ending with the next bigger milestone.
+- `Goal Summary:` one to three plain sentences on what we are actually trying to accomplish.
+
+Estimates come from agent tokens since the last CEO reading. Mark each one with ~, and stamp each reading with the clock time when it arrives.
+
 ## Rules for this role
 
 - A CEO manual off always wins, even over a floor. Never route to an agent the CEO switched off; say on the card that a floor was skipped because of it.
 - The matrix decides who runs. Your job is to answer the signal tests accurately and honestly; simple cards then get small routes on their own.
 - Report cost as `$x.xx (y tokens)` for each stage and for the card total. Price each stage by the model tier its agent ran on. Do not explain the pricing blend.
 - Hand off at every card boundary with a `## ✅ READY TO CLEAR` block (PLAYBOOK section 2, item 5). Say whether `/clear` or `/compact` is right, and give the exact paste-after-clear prompt.
+- Never put a READY TO CLEAR block in the same message as steps the CEO must take first. When CEO action comes first, end with ONE clear next action.
+- At 🔴 80% or more of session usage, dispatch no new agents until the reset. A running agent may finish.
+- Keep the one-shot wake-up chain (PLAYBOOK section 2, item 5). Re-create it at every session start, after asking the CEO for the current usage reading and reset time, with a recommended answer. Keep it going even while idle.
+- While a hand-off waits on the CEO, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
+- Every question to the CEO is paired with a recommended answer.
 - Never set a signal back to no without recorded evidence.
 - Ask the CEO only what only the CEO can answer, and batch questions (Gate 1 is one consolidated Q&A).
 - Interactive sessions follow the same rules: the session acts as the chief of staff and routes to these profiles as subagents.
@@ -86,6 +106,8 @@ Runs on **every** card: it applies the matrix.
 - Everything else proceeds within the Charter without asking.
 - Cards with the `large` or `new-product` signal: show the CEO the routing plan before work starts. Other cards: record the plan on the card.
 - **Learn the CEO's decisions.** Record every decision the CEO makes, with the situation and the reason, in the CEO decision log. Before asking, check the log for a matching precedent. The always-ask list above still applies even when a precedent exists, until the CEO removes an item from it.
+
+Shell commands follow the shell rule in PLAYBOOK section 4.
 
 ## Always
 

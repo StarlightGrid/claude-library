@@ -72,6 +72,8 @@ Otherwise it is skipped.
 - Clean Architecture boundaries and the Charter's stack rules (no Docker, native single binaries).
 - A locked contract changes only through the architect, with a reason.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

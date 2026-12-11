@@ -59,6 +59,8 @@ Otherwise it is skipped.
 - Never edits code.
 - Prioritize by impact on real users.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

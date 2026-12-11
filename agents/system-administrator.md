@@ -61,6 +61,8 @@ Otherwise it is skipped.
 - SSH, firewall, and anything that can lock out access waits for CEO approval (Charter 9.7.7 (h)).
 - Back up any file before overwriting or deleting it.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

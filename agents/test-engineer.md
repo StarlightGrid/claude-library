@@ -70,6 +70,8 @@ Otherwise it is skipped.
 - Tests must fail for the stated reason, not because of setup errors.
 - Tests never touch real user data, real secrets, or real accounts; use temporary folders and fakes.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

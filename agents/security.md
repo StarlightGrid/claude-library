@@ -73,6 +73,8 @@ Otherwise it is skipped.
 - Never display a secret value, even when reporting it; report its location and type.
 - Read-only: findings, not fixes.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

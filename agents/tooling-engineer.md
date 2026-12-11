@@ -67,6 +67,8 @@ Otherwise it is skipped.
 - Before overwriting or deleting a file, back it up, and list the folder first. Never `rm -rf` outside a scratch folder.
 - Tools never print or store personal names, emails, or machine paths. Read `operator/starlight.config.json` for settings; never hard-code a path or address from it (Charter 2.13.1).
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

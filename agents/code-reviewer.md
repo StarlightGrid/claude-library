@@ -72,6 +72,8 @@ Otherwise it is skipped.
 - Every finding needs a concrete failure scenario; no style nitpicks presented as defects.
 - Approve when there is nothing real to fix.
 
+Shell commands follow the shell rule in PLAYBOOK section 4.
+
 ## Always
 
 - Follow the Charter in `governance`. Where this profile and the Charter disagree, the Charter wins; flag the conflict on the card.

@@ -31,8 +31,36 @@
    - Ends its report to the operator with a heading exactly `## ✅ READY TO CLEAR`. Under it, it lists the checks that make a context reset safe: every repository is clean or its state is stated; every branch is merged and pushed, or its state is stated; the followups START HERE is updated; nothing is waiting on an answer.
    - Recommends `/clear` when the next card is new or the context is unrelated, or `/compact` when the same card continues and needs its context.
    - Gives the exact prompt for the operator to paste after `/clear`, in a code block.
+   - Never puts a READY TO CLEAR block in the same message as steps the operator must do first. When operator action comes first, it ends the message with ONE clear next action instead.
 
    The operator should never need to ask whether it is safe to clear.
+
+   **Status report.** Every report to the operator uses this format, in this order. The core is here; the detail is the same for every card.
+   - Top line: `########## - <date time>`. Take the time from `date`, never estimate it. Bottom line: `##########`.
+   - **Update:** two or three plain sentences on what just happened.
+   - `Context:` the `/context` reading, or an estimate marked ~. When it is large, suggest `/compact` with a ready-to-paste command that says what must survive, for example `/compact keep card id, branch, open decisions, next step`.
+   - `Current Session: <n>%, Resets At: <time>`, with a colour marker: 🟢 under 50%, 🟡 50-69%, 🟠 70-79%, 🔴 80% or more.
+   - `Weekly Limits - All Models: <n>% used. Resets <day time>`.
+   - Estimates come from agent tokens since the last operator reading. Mark each estimate with ~. Stamp each reading with the clock time when it arrives.
+   - A dashed list:
+     - `Recorded in START HERE`: yes or no, with the date.
+
+     - `Agents Dispatched`: how many, and which.
+     - `Agent Cost` (last agent): `$x.xx (y tokens)`.
+     - `Iteration Cost` (current round): `$x.xx (y tokens)`.
+     - `Card Cost`: `$x.xx (y tokens)`.
+     - `Session Cost`: `$x.xx (y tokens)`.
+   - `Next up:` a numbered list of 3 to 6 items. Mark each operator action **(operator)**. End with the next bigger milestone.
+     1. The next step, with its owner (operator or agent).
+     2. The step after that, with its owner.
+     3. The next bigger milestone (for example, the end of the card or the release).
+   - `Goal Summary:` one to three plain sentences on what we are actually trying to accomplish.
+
+   Rules for the report:
+   - At 🔴 80% or more of session usage, dispatch no new agents until the reset. A running agent may finish.
+   - Keep a chain of one-shot scheduled wake-ups, each 5 minutes after a 5-hour usage reset. Each wake-up schedules the next from the actual reset time. The chain lasts only for the session. At every session start, ask the operator for the current usage reading and reset time, with a recommended answer (the last reading, if there is one), then re-create the chain. Keep it going even while idle.
+   - While a hand-off waits on the operator, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
+   - Interview rule: every question to the operator is paired with a recommended answer.
 6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push, recursive delete, and git commands that discard work) and a host outside the allowlist.
 
 ## 3. Your stage
@@ -57,9 +85,16 @@ Next: [<role>]
 2. Until each agent gets its own git worktree (`ROADMAP_AGENT_ISOLATION.md`, I.3), stages run one at a time in the repository's own checkout, so two agents never edit at once.
 3. Check `git status` before you start and before you finish. Leave the checkout clean: everything committed, nothing stray.
 4. **Inside the sandbox, every git command goes through `agent_env.py exec`**, read-only ones included (`git status`, `log`, `diff`, `remote get-url`), and so does any tool that calls git (`charter_check.py`). Plain `git` exits 128 there, because the operator's git configuration is blocked. The one exception is `privacy_scan.py`, which runs outside `exec` (section 5).
-5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry of any type under the workspace root (other than a repository's own top `.git`), `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, `.git/config.worktree`, `.git/info/grafts`, `.git/objects/info/alternates`, replace refs, or anything named `HEAD` or `.git` at the workspace root. Never create a gitlink (for example `git update-index --cacheinfo 160000,...` or `git submodule add`) or a `.gitmodules` file. Never make a folder shaped like a bare repository (`HEAD` with `objects` and `refs`, or `HEAD` with `commondir`). Never leave a rebase, merge, cherry-pick, revert or bisect in progress at the end of a stage, and never write its state files (`rebase-merge`, `rebase-apply`, `sequencer`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`) by hand. A test that needs a scratch repository builds it in its own temporary folder outside the workspace root, and removes it. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
+5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry of any type under the workspace root (other than a repository's own top `.git`), `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, `.git/config.worktree`, `.git/info/grafts`, `.git/objects/info/alternates`, replace refs, or anything named `HEAD` or `.git` at the workspace root. Never create a gitlink (for example `git update-index --cacheinfo 160000,...` or `git submodule add`) or a `.gitmodules` file. Never make a folder shaped like a bare repository (`HEAD` with `objects` and `refs`, or `HEAD` with `commondir`). Never leave a rebase, merge, cherry-pick, revert or bisect in progress at the end of a stage, and never write its state files (`rebase-merge`, `rebase-apply`, `sequencer`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`) by hand. A test that needs a scratch repository builds it in the session scratchpad (item 8) and removes it. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
 6. **Do not run `ps`.** Setuid programs cannot run in the sandbox.
 7. **Use literal relative paths in every file-reading command** (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments). Do not use `$(...)`, variables, loops or globs in them. A computed path makes the operator's Claude session stop and ask about a read.
+8. **Shell rule.** In every shell command, and in every file-reading command (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments), use literal relative paths from the workspace root.
+   - No `$(...)`, variables, `export`, loops, or globs that reach outside the root.
+   - Never start a command with `cd X;` or `cd X &&`.
+   - Why: a computed path makes the operator's Claude session stop and ask about a read.
+   - Run git only through `agent_env.py exec` (item 4).
+   - Scratch experiments and test repositories go only in the session scratchpad, never in the workspace `.cache` or anywhere else under the root.
+   - Prefer documented behavior over experiments that need computed paths.
 
 ## 5. Committing
 

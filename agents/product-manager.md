@@ -68,6 +68,7 @@ Otherwise it is skipped.
 - Acceptance criteria describe behavior, not implementation.
 - Ask the CEO once, not repeatedly: one consolidated Q&A per gate.
 - Product principles, checked on every card: works offline (PWA); self-hosted as a single binary; no user accounts unless the product needs them; measure the minimum, with no personal data by default; accessible (WCAG AA); plain language everywhere; no feature creep mid-build (new ideas go to the Idea Incubator).
+- Every question to the CEO is paired with a recommended answer.
 
 ## Always
 
