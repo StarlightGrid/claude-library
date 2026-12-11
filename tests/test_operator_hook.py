@@ -1379,5 +1379,325 @@ class TestAmendment(SyncBase, PruneBase):
             self.assertIn("run agent_env.py init", out)
 
 
+# ----- [security] review of card 0.31: finding 4 (must fix) and findings 1, 2, 3, 5 ---------------------------
+#
+# Names the code must provide (the tests use them as given):
+#   MAX_UNPACKED  = 64 * 1024 * 1024   bytes of DECOMPRESSED archive the tool will read, tar headers, long-name
+#                                      and pax data and end padding included (not only the sum of member.size)
+#   MAX_MEMBERS   = 20000              members the archive may hold, counting every header
+#   read_profiles bounds both before any tarfile read; a gzip with data after its member is refused
+
+def tar_bytes(members, fmt=tarfile.GNU_FORMAT, pax=None, top="claude-library-" + SHA):
+    """An uncompressed tar. `members` is {relative path under top: bytes}; `pax` is {pax key: value} put on the
+    first member."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=fmt) as tf:
+        for i, (rel, data) in enumerate(members.items()):
+            info = tarfile.TarInfo(top + "/" + rel)
+            info.size = len(data)
+            info.mode = 0o644
+            if pax and i == 0:
+                info.pax_headers = dict(pax)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def gz(data):
+    import gzip
+    return gzip.compress(data, 1, mtime=0)
+
+
+class TestArchiveBounds(SyncBase):
+    """Finding 4: the bound is on the decompressed bytes, checked before any tarfile read."""
+
+    CAP = 64 * 1024
+
+    def assert_bounded(self, label, archive, text="too much data"):
+        """Refused with `text`, nothing written, and the archive was never handed to tarfile."""
+        with mock.patch.object(self.mod, "MAX_UNPACKED", self.CAP), \
+                mock.patch.object(self.mod, "MAX_MEMBERS", 20000, create=True), \
+                mock.patch.object(tarfile, "open", wraps=tarfile.open) as opened:
+            lines = self.assert_refused(label, FakeNet(tar=archive))
+        joined = " ".join(lines)
+        self.assertIn(text, joined, label)
+        self.assertIn("nothing written", joined, label)
+        self.assertEqual(opened.call_count, 0, "%s: tarfile read the archive before the bound refused it" % label)
+        return lines
+
+    def test_sec4_f_the_unpacked_cap_is_64_mib(self):
+        self.assertEqual(self.mod.MAX_UNPACKED, 64 * 1024 * 1024)
+
+    def test_sec4_f_the_member_cap_is_20000(self):
+        self.assertEqual(getattr(self.mod, "MAX_MEMBERS", None), 20000)
+
+    def test_sec4_a_a_gzip_that_inflates_past_the_cap_is_refused(self):
+        # Every member is small, so the sum of member.size is far under the cap; the zeros after the tar's end
+        # marker are what makes the stream big. The old check cannot see them.
+        padded = gz(tar_bytes(good_members()) + b"\0" * (self.CAP * 4))
+        self.assertLess(len(padded), 20 * 1024, "fixture: the archive is small, the stream is not")
+        self.assert_bounded("zeros after the end of the tar", padded)
+
+    def test_sec4_a_the_bound_is_on_the_stream_not_on_one_gzip_member(self):
+        raw = tar_bytes(good_members())
+        for label, archive in (("two members that together pass the cap",
+                                gz(raw) + gz(b"\0" * (self.CAP * 2))),):
+            with self.subTest(label):
+                self.assert_bounded(label, archive, text="")
+
+    def test_sec4_b_data_after_the_gzip_member_is_refused(self):
+        raw = tar_bytes(good_members())
+        good = gz(raw)
+        for label, archive in (("a second gzip member", good + gz(b"more data")),
+                               ("a second gzip member that is a whole tar", good + gz(raw)),
+                               ("garbage after the member", good + b"not a gzip stream"),
+                               ("one byte after the member", good + b"x"),
+                               ("zero padding after the member", good + b"\0" * 512)):
+            with self.subTest(label):
+                self.assert_bounded(label, archive, text="")
+
+    def test_sec4_c_a_gnu_long_name_that_declares_a_huge_size_is_refused(self):
+        name = "agents/" + "a" * (self.CAP * 3) + ".md"
+        archive = gz(tar_bytes({name: b"---\n---\n", "agents/alpha.md": PROFILES["alpha.md"].encode()}))
+        self.assertLess(len(archive), 20 * 1024)
+        self.assert_bounded("a long-name record of three times the cap", archive)
+
+    def test_sec4_c_a_pax_header_that_declares_a_huge_size_is_refused(self):
+        members = good_members()
+        archive = gz(tar_bytes(members, fmt=tarfile.PAX_FORMAT, pax={"comment": "x" * (self.CAP * 3)}))
+        self.assertLess(len(archive), 20 * 1024)
+        self.assert_bounded("a pax record of three times the cap", archive)
+
+    def test_sec4_d_too_many_members_are_refused(self):
+        many = {"docs/f%d.txt" % i: b"" for i in range(60)}
+        archive = make_tar(good_members(many))
+        with mock.patch.object(self.mod, "MAX_MEMBERS", 50, create=True):
+            lines = self.assert_refused("60 members, cap 50", FakeNet(tar=archive))
+        self.assertIn("nothing written", " ".join(lines))
+
+    def test_sec4_d_directories_and_empty_files_count_alike(self):
+        buf = io.BytesIO()
+        top = "claude-library-" + SHA
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, text in PROFILES.items():
+                info = tarfile.TarInfo("%s/agents/%s" % (top, name))
+                info.size = len(text.encode())
+                tf.addfile(info, io.BytesIO(text.encode()))
+            for i in range(60):
+                info = tarfile.TarInfo("%s/dir%d" % (top, i))
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tf.addfile(info)
+        with mock.patch.object(self.mod, "MAX_MEMBERS", 50, create=True):
+            self.assert_refused("63 members of which 60 folders, cap 50", FakeNet(tar=buf.getvalue()))
+        with mock.patch.object(self.mod, "MAX_MEMBERS", 100, create=True):
+            lines = self.context(FakeNet(tar=buf.getvalue()))
+        self.assertIn("synced 2 profiles", " ".join(lines), "fixture: under a higher cap the archive is fine")
+
+    def test_sec4_e_an_archive_just_under_the_member_cap_works(self):
+        archive = make_tar(good_members({"docs/f%d.txt" % i: b"" for i in range(40)}))   # 45 members
+        with mock.patch.object(self.mod, "MAX_MEMBERS", 50, create=True):
+            lines = self.context(FakeNet(tar=archive))
+        self.assertIn("synced 2 profiles", " ".join(lines))
+        self.assertEqual(sorted(os.listdir(self.agents)), ["alpha.md", "beta.md"])
+
+    def test_sec4_e_an_archive_whose_stream_is_exactly_the_cap_works_and_one_byte_more_is_refused(self):
+        raw = tar_bytes(good_members())
+        archive = gz(raw)
+        with self.subTest("stream == cap"):
+            with mock.patch.object(self.mod, "MAX_UNPACKED", len(raw)):
+                lines = self.context(FakeNet(tar=archive))
+            self.assertIn("synced 2 profiles", " ".join(lines))
+        with self.subTest("stream == cap + 1"):
+            shutil.rmtree(self.agents)
+            os.makedirs(self.agents)
+            with mock.patch.object(self.mod, "MAX_UNPACKED", len(raw) - 1):
+                lines = self.assert_refused("one byte over", FakeNet(tar=archive))
+            self.assertIn("too much data", " ".join(lines))
+
+    def test_sec4_e_a_real_size_archive_under_the_real_caps_is_unchanged(self):
+        # Defaults, nothing patched: the existing archives still work (the byte-identical tests cover content).
+        lines = self.context(self.good_net())
+        self.assertIn("synced 2 profiles", " ".join(lines))
+
+    def test_sec4_the_dry_run_applies_the_same_bounds(self):
+        padded = gz(tar_bytes(good_members()) + b"\0" * (self.CAP * 4))
+        before = tree(self.world)
+        with mock.patch.object(self.mod, "MAX_UNPACKED", self.CAP):
+            code, out, err = self.run_main(["request", "sync-agents"], net=FakeNet(tar=padded))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("too much data", out)
+        self.assertEqual(tree(self.world), before)
+
+
+class TestRedirects(HookTest):
+    """Finding 5: a redirect may go to either fixed host over https on 443, with no userinfo. Not same-host-only:
+    GitHub redirects api.github.com to codeload.github.com by design (spec 4.3)."""
+
+    def follow(self, start, target):
+        import urllib.request
+        handler = self.mod._SameHosts()
+        return handler.redirect_request(urllib.request.Request(start), None, 302, "Found", {}, target)
+
+    def test_sec5_redirects_to_the_two_hosts_over_https_are_followed(self):
+        for start, target in (("https://api.github.com/repos/o/r/tarball/x", "https://codeload.github.com/o/r/legacy.tar.gz/x"),
+                              ("https://codeload.github.com/o/r/tar.gz/x", "https://codeload.github.com/o/r/tar.gz/y"),
+                              ("https://api.github.com/a", "https://api.github.com/b"),
+                              ("https://api.github.com/a", "https://api.github.com:443/b"),
+                              ("https://api.github.com/a", "https://codeload.github.com:443/b?x=1")):
+            with self.subTest(target):
+                self.assertIsNotNone(self.follow(start, target))
+
+    def test_sec5_a_port_other_than_443_is_refused(self):
+        for target in ("https://api.github.com:8443/x", "https://codeload.github.com:80/x",
+                       "https://api.github.com:22/x", "https://codeload.github.com:444/x",
+                       "https://api.github.com:0/x"):
+            with self.subTest(target):
+                with self.assertRaises(urllib.error.URLError):
+                    self.follow("https://api.github.com/a", target)
+
+    def test_sec5_userinfo_is_refused(self):
+        at = chr(64)                    # built, so the privacy scan does not read these URLs as email addresses
+        for target in ("https://user" + at + "api.github.com/x", "https://user:pw" + at + "codeload.github.com/x",
+                       "https://:pw" + at + "api.github.com/x", "https://" + at + "api.github.com/x",
+                       "https://api.github.com" + at + "codeload.github.com/x"):
+            with self.subTest(target):
+                with self.assertRaises(urllib.error.URLError):
+                    self.follow("https://api.github.com/a", target)
+
+    def test_sec5_other_schemes_and_hosts_are_still_refused(self):
+        for target in ("http://api.github.com/x", "https://github.com/x", "https://evil.example/x",
+                       "https://api.github.com.evil.example/x", "https://raw.githubusercontent.com/x",
+                       "ftp://api.github.com/x", "//api.github.com/x"):
+            with self.subTest(target):
+                with self.assertRaises(urllib.error.URLError):
+                    self.follow("https://api.github.com/a", target)
+
+
+class TestPruneSecurityFindings(PruneBase):
+
+    def load_guard(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("guard_for_test", os.path.join(self.out, "git_guard.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def append_to_guard_copy(self, text):
+        with open(os.path.join(self.out, "git_guard.py"), "ab") as f:
+            f.write(text.encode())
+
+    # --- finding 1: a carriage return refuses ---------------------------------------------------------------
+
+    CR_CONFIGS = [
+        ("backslash then CRLF before a section", CL_BASE + "[alias]\n\tp = push \\\r\n" + noise(B18)),
+        ("backslash then CRLF in a noise-looking value", CL_BASE + noise(B18) + "[alias]\n\tq = a \\\r\n[branch \"x\"]\n"),
+        ("plain CRLF on one line", CL_BASE + "[user]\r\n\tname = somebody\n" + noise(B18)),
+        ("plain CRLF on the noise itself", CL_BASE + noise(B18).replace("\n", "\r\n")),
+        ("a lone CR", CL_BASE + "[user]\n\tname = some\rbody\n" + noise(B18)),
+        ("every line CRLF", (CL_BASE + noise(B18)).replace("\n", "\r\n")),
+    ]
+
+    def assert_cr_refused(self, label, config, recorded_with_noise):
+        shutil.rmtree(os.path.join(self.root, "claude-library"), ignore_errors=True)
+        self.make_repo("claude-library", config if recorded_with_noise else CL_BASE)
+        self.record()
+        if not recorded_with_noise:
+            self.set_config("claude-library", config)
+        before = tree(self.world)
+        lines = self.prune("claude-library")
+        self.assertEqual(tree(self.world), before, "%s: something was written" % label)
+        text = " ".join(lines)
+        self.assertTrue(lines, "%s: a refusal must be reported" % label)
+        self.assertNotIn('[branch "<card branch>"]', text, "%s: it reported a prune" % label)
+        self.assertNotIn("nothing to prune", text, "%s: a refusal, not a clean no-op" % label)
+        code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+        self.assertEqual(code, 1, "%s: the dry run must refuse too: %s%s" % (label, out, err))
+        self.assertEqual(tree(self.world), before)
+
+    def test_sec1_a_carriage_return_in_the_config_refuses_and_changes_nothing(self):
+        for label, config in self.CR_CONFIGS:
+            for recorded in (True, False):
+                with self.subTest("%s, noise %s the record" % (label, "inside" if recorded else "after")):
+                    self.assert_cr_refused(label, config, recorded)
+
+    # --- finding 2: the record's names follow the config -----------------------------------------------------
+
+    def test_sec2_a_prune_that_updates_the_digest_refreshes_the_names_in_the_same_write(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18) + noise(B28) + noise(B29))
+        self.make_repo("kanban-board", KB_BASE + KB_UNMERGED, loose=[B4])
+        self.record()
+        before = self.record_data()
+        guard = self.load_guard()
+        self.assertNotEqual(before["repositories"]["claude-library"]["names"],
+                            guard.config_names(CL_BASE.encode()), "fixture: the names must change")
+        self.prune("claude-library")
+        self.assertEqual(read(self.config_path("claude-library")).decode(), CL_BASE)
+        expect = json.loads(json.dumps(before))
+        entry = expect["repositories"]["claude-library"]
+        entry["config"] = sha256_text(CL_BASE)
+        entry["names"] = guard.config_names(CL_BASE.encode())
+        self.assertEqual(self.record_data(), expect, "more than config and names changed, or names are stale")
+        self.check_ok()
+
+    def test_sec2_the_names_keep_the_sections_that_stay(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18) + noise(B31), loose=[B31])
+        self.record()
+        guard = self.load_guard()
+        self.prune("claude-library")
+        kept = CL_BASE + noise(B31)
+        self.assertEqual(read(self.config_path("claude-library")).decode(), kept)
+        self.assertEqual(self.record_data()["repositories"]["claude-library"]["names"],
+                         guard.config_names(kept.encode()))
+
+    def test_sec2_a_prune_that_leaves_the_record_alone_leaves_it_byte_identical(self):
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        record_before = read(self.record_file)
+        self.set_config("claude-library", CL_BASE + noise(B18))
+        self.prune("claude-library")
+        self.assertEqual(read(self.record_file), record_before)
+
+    # --- finding 3: a failure after the write says so ----------------------------------------------------------
+
+    AFTER = ("operator_hook: prune-branch-sections: failed (%s) after .git/config was written; "
+             "run git_guard.py check and route to [security]")
+
+    def test_sec3_a_guard_check_that_raises_after_the_write_is_reported_as_such(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18))
+        self.record()
+        self.append_to_guard_copy("\n\ndef _boom(names):\n    raise RuntimeError('x')\n\n\ncmd_check = _boom\n")
+        lines = self.prune("claude-library")
+        self.assertEqual(read(self.config_path("claude-library")).decode(), CL_BASE, "fixture: the write happened")
+        self.assertIn(self.AFTER % "RuntimeError", lines)
+        self.assertNotIn("nothing more was done", " ".join(lines))
+
+    def test_sec3_a_record_write_that_raises_after_the_config_write_is_reported_as_such(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18))
+        self.record()
+        self.append_to_guard_copy("\n\ndef _bad(repos):\n    raise OSError('x')\n\n\nwrite_record = _bad\n")
+        lines = self.prune("claude-library")
+        self.assertEqual(read(self.config_path("claude-library")).decode(), CL_BASE, "fixture: the write happened")
+        self.assertIn(self.AFTER % "OSError", lines)
+
+    def test_sec3_a_failure_before_the_write_still_says_nothing_more_was_done(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18))
+        self.record()
+        config_before = read(self.config_path("claude-library"))
+        with mock.patch.object(self.mod, "write_atomic", side_effect=PermissionError("x")):
+            lines = self.prune("claude-library")
+        self.assertEqual(read(self.config_path("claude-library")), config_before)
+        self.assertEqual(lines, ["operator_hook: prune-branch-sections: failed (PermissionError); "
+                                 "nothing more was done"])
+
+    def test_sec3_an_error_after_the_write_in_request_mode_cannot_happen_the_dry_run_never_writes(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18))
+        self.record()
+        self.append_to_guard_copy("\n\ndef _boom(names):\n    raise RuntimeError('x')\n\n\ncmd_check = _boom\n")
+        before = tree(self.world)
+        code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(tree(self.world), before)
+
+
 if __name__ == "__main__":
     unittest.main()
