@@ -14,7 +14,8 @@ and this Mac's name. Commit messages are checked separately for format and AI at
 when it is installed. Exit code 0 means clean; anything else means do not commit: 1 a finding; 2 a usage
 error, or the file list or a listed file cannot be read (never a silent CLEAN), or the --history pass did
 not run or did not scan every commit (gitleaks missing, .git not a folder, a shallow repository, a commit
-count different from git rev-list --all --count, an error line); 3 a
+count different from git rev-list --all --count, an error line, an attributes file in .git/info, the work
+tree, the index or any commit, a history that cannot be listed, unreadable gitleaks output); 3 a
 private source is unreadable and there is no digest. Without --history a missing gitleaks is a SKIP.
 --help prints this text.
 
@@ -367,7 +368,8 @@ def main():
             print("cannot read %s, and there is no privacy digest; %s" % (", ".join(unreadable), DIGEST_HINT))
             return 3
     try:
-        text = read_files(repo, list_files(repo))
+        files = list_files(repo)
+        text = read_files(repo, files)
     except ScanError as e:
         print("%s; do not commit" % e)
         return 2
@@ -402,7 +404,7 @@ def main():
         failed += gl.returncode != 0
     if "--history" in args:
         try:
-            failed += history_pass(repo, gitleaks)
+            failed += history_pass(repo, gitleaks, files)
         except ScanError as e:
             print("%s; do not commit" % e)
             return 2
@@ -415,10 +417,75 @@ LOG_ERROR = re.compile(r"\b(ERR|FTL)\b")
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")   # gitleaks colours its log even through a pipe
 
 
-def history_pass(repo, gitleaks):
+ATTRIBUTES = ".gitattributes"     # compared after str.casefold()
+
+
+def is_attributes(path):
+    return path.rsplit("/", 1)[-1].casefold() == ATTRIBUTES
+
+
+def tree_attributes(repo):
+    """Repo-relative paths of every .gitattributes in the work tree, of any type, ignored files included.
+    The walk follows no symlink and skips only the top .git folder. A folder it cannot list: ScanError."""
+    found, stack = [], [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            with os.scandir(os.path.join(repo, rel) if rel else repo) as it:
+                entries = list(it)
+            for e in entries:
+                if not rel and e.name == ".git":
+                    continue
+                path = rel + "/" + e.name if rel else e.name
+                if e.name.casefold() == ATTRIBUTES:
+                    found.append(path)
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(path)
+        except OSError:
+            raise ScanError("gitleaks history scan did not run: cannot read %s" % (rel or "."))
+    return found
+
+
+def attributes_check(repo, files, env):
+    """Spec 0.18 section 7 (sixth amendment): any attributes file can hide a commit's content from
+    gitleaks, so any one found prints its line and fails closed before gitleaks starts. Never reads one."""
+    name = os.path.basename(repo)
+    info = False
+    try:
+        os.lstat(os.path.join(repo, ".git", "info", "attributes"))
+        info = True
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        raise ScanError("gitleaks history scan did not run: cannot check .git/info/attributes")
+    present = set(tree_attributes(repo)) | {f for f in files if is_attributes(f)}
+    try:
+        r = subprocess.run(["git", "log", "--all", "--format=", "--name-only"], cwd=repo, env=env,
+                           capture_output=True)
+        listing = r.stdout.decode("utf-8") if r.returncode == 0 else None
+    except (OSError, UnicodeDecodeError):
+        listing = None
+    if listing is None:
+        raise ScanError("gitleaks history scan did not run: cannot list the history of %s" % name)
+    history = set()
+    for line in listing.splitlines():
+        if line.startswith('"') and line.endswith('"') and len(line) >= 2:
+            line = line[1:-1]
+        if line and is_attributes(line):
+            history.add(line)
+    lines = (["attributes file present: .git/info/attributes"] if info else []) \
+        + ["attributes file present: %s" % p for p in sorted(present)] \
+        + ["attributes file in history: %s" % p for p in sorted(history)]
+    if lines:
+        for line in lines:
+            print(line)
+        raise ScanError("gitleaks history scan did not run: attributes file found")
+
+
+def history_pass(repo, gitleaks, files):
     """gitleaks over every commit, failing closed (spec 0.18 section 7, M1). Returns 1 for a finding and 0
     for a pass; every other ending is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is
-    never printed."""
+    never printed. `files` is the scan's own git ls-files list (the index is checked for attributes)."""
     name = os.path.basename(repo)
     if gitleaks is None:
         raise ScanError("gitleaks history scan did not run: gitleaks not installed")
@@ -441,16 +508,19 @@ def history_pass(repo, gitleaks):
         raise ScanError(failed % "shallow repository")
     env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     try:
-        r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True,
-                           text=True)
-    except OSError:
-        r = None
-    if r is None or r.returncode != 0 or not re.fullmatch(r"\d+", r.stdout.strip()):
+        r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True)
+        counted = r.stdout.decode("utf-8").strip() if r.returncode == 0 else ""
+    except (OSError, UnicodeDecodeError):
+        counted = ""
+    if not re.fullmatch(r"\d+", counted):
         raise ScanError("gitleaks history scan did not run: cannot count the commits of %s" % name)
-    count = int(r.stdout.strip())
+    count = int(counted)
+    attributes_check(repo, files, env)
+    gl_env = dict(env, GIT_ATTR_NOSYSTEM="1")
+    gl_env.pop("GIT_ATTR_SOURCE", None)
     try:
         gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
-                             "--log-level", "info", "--no-color"], env=env, capture_output=True, text=True)
+                             "--log-level", "info", "--no-color"], env=gl_env, capture_output=True)
     except OSError:
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
@@ -458,7 +528,11 @@ def history_pass(repo, gitleaks):
         return 1
     if gh.returncode != 0:
         raise ScanError(failed % ("exit %d" % gh.returncode))
-    output = COLOUR.sub("", gh.stdout or "") + "\n" + COLOUR.sub("", gh.stderr or "")
+    try:
+        out, err = (gh.stdout or b"").decode("utf-8"), (gh.stderr or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        raise ScanError(failed % "gitleaks output unreadable")
+    output = COLOUR.sub("", out) + "\n" + COLOUR.sub("", err)
     if LOG_ERROR.search(output):
         raise ScanError(failed % "error reported")
     m = SUMMARY.search(output)

@@ -33,8 +33,9 @@ Both commands also check invariants (spec 0.18 5.4.2), on every run, which make 
 exit 2: a nested .git or a .gitmodules anywhere in a work tree; a gitlink or a .git/.gitmodules path in
 .git/index (parsed read-only: versions 2 to 4, a split index fails closed); info/grafts,
 objects/info/alternates, replace refs and .git/config.worktree; an operation in progress in .git
-(rebase-merge, rebase-apply, sequencer, MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD, BISECT_LOG); a GIT_*
-variable that redirects git set in the guard's own environment (the value is never printed); a nested
+(rebase-merge, rebase-apply, sequencer, MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD, BISECT_LOG,
+rr-cache, BISECT_START); a GIT_* variable (or XDG_CONFIG_HOME) that redirects git set in the guard's own
+environment (the value is never printed); a nested
 .git, a bare-shaped folder (HEAD with objects and refs, or HEAD with commondir, which is never read) or a
 symlink leaving the root or into a top .git anywhere below the root. The
 walks never follow a symlink and stop at MAX_DEPTH or MAX_ENTRIES with a finding. Every run that walked
@@ -63,11 +64,11 @@ ENV_NAMES = frozenset((
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
-    "GIT_CEILING_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE"))
+    "GIT_CEILING_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "XDG_CONFIG_HOME"))
 ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 # Spec 0.18 5.4.2 item 8: in .git, compared after fold(); printed as spelled here.
 OPERATIONS = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-              "BISECT_LOG")
+              "BISECT_LOG", "rr-cache", "BISECT_START")
 
 # Spec 0.18 section 5.4.2 (fourth amendment). Changing these is a reviewed change.
 MAX_DEPTH = 64                  # folder levels below <root>
