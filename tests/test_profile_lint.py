@@ -1,0 +1,408 @@
+"""Acceptance tests for tools/profile_lint.py (card 0.28, agent shell and reporting rules).
+
+Run from the workspace root:
+
+    python3 -m unittest discover -s claude-library/tests
+
+Standard library only. The lint enforces three rules, so they do not live only
+in these tests:
+
+  (a) every profile in agents/ whose front matter `tools:` field lists Bash
+      contains the exact pointer line POINTER. The lint reads the declared
+      tools field; it never greps the body for "bash". Profiles without Bash
+      need no pointer.
+  (b) PLAYBOOK.md section 4 holds a "Shell rule" paragraph that contains the
+      phrases "literal relative paths" and "session scratchpad".
+  (c) PLAYBOOK.md section 2 item 5 and agents/chief-of-staff.md each contain
+      every status report marker in MARKERS.
+  (d) PLAYBOOK.md section 2 item 5 and agents/chief-of-staff.md,
+      agents/recruiter.md and agents/product-manager.md each contain the
+      phrase INTERVIEW_PHRASE: every question to the operator is paired with
+      a recommended answer.
+
+The command line these tests pin (the GREEN stage builds it):
+
+    python3 claude-library/tools/profile_lint.py [--library DIR]
+
+DIR is a claude-library folder (default: the one the tool lives in). Exit 0
+when every rule holds, 1 when any does not, and one line per problem on
+standard output that names the file (agents/<name>.md or PLAYBOOK.md) and,
+for a missing marker or phrase, the missing text itself.
+
+Fixture tests run the lint as a subprocess on a throwaway library built in a
+new temporary folder. Live tests run it on the real claude-library and also
+read the real files directly, so a RED run shows which document is missing
+what. If the tool is missing, every lint test fails, so a missing tool can
+never pass a test by accident.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LIBRARY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.path.join(LIBRARY, "tools", "profile_lint.py")
+TIMEOUT = 60
+
+POINTER = "Shell commands follow the shell rule in PLAYBOOK section 4."
+SHELL_PHRASES = ("literal relative paths", "session scratchpad")
+MARKERS = (
+    "########## - ",
+    "Current Session",
+    "Resets At",
+    "Weekly Limits - All Models",
+    "Recorded in START HERE",
+    "Agents Dispatched",
+    "Agent Cost",
+    "Iteration Cost",
+    "Card Cost",
+    "Session Cost",
+    "Next up",
+    "Goal Summary",
+)
+INTERVIEW_PHRASE = "recommended answer"
+INTERVIEW_PROFILES = ("chief-of-staff", "recruiter", "product-manager")
+INTERVIEW_LINE = "Ask the operator one question at a time, each with a recommended answer."
+
+
+# ---------------------------------------------------------------- fixtures
+
+def profile(name, tools, body):
+    return (
+        "---\n"
+        "name: %s\n"
+        "description: \"A fixture profile.\"\n"
+        "tier: Fast\n"
+        "tools: %s\n"
+        "status: approved\n"
+        "---\n"
+        "\n"
+        "# Fixture (`[%s]`)\n"
+        "\n"
+        "%s\n" % (name, tools, name, body)
+    )
+
+
+def status_block(markers=MARKERS):
+    return "\n".join("- " + m + " here" for m in markers)
+
+
+def item5_block(markers=MARKERS, interview=True):
+    return status_block(markers) + ("\n- " + INTERVIEW_LINE if interview else "")
+
+
+SHELL_PARAGRAPH = (
+    "8. **Shell rule.** Use literal relative paths in every file-reading command. "
+    "Put scratch files only in your session scratchpad."
+)
+
+
+def playbook(section2_item5=None, section4_extra=None, section5_extra=""):
+    item5 = item5_block() if section2_item5 is None else section2_item5
+    extra4 = SHELL_PARAGRAPH if section4_extra is None else section4_extra
+    return (
+        "# Playbook\n"
+        "\n"
+        "## 1. Before you start\n"
+        "\n"
+        "1. Read the card.\n"
+        "\n"
+        "## 2. How a card moves\n"
+        "\n"
+        "1. Route the card.\n"
+        "4. Nothing is pushed until the operator approves.\n"
+        "5. **At every card boundary**, the orchestrator reports:\n"
+        "\n"
+        "%s\n"
+        "\n"
+        "6. **Prompts in a normal run.** None.\n"
+        "\n"
+        "## 3. Your stage\n"
+        "\n"
+        "1. Tests come first.\n"
+        "\n"
+        "## 4. Working in a repository\n"
+        "\n"
+        "1. One branch per card.\n"
+        "\n"
+        "%s\n"
+        "\n"
+        "## 5. Committing\n"
+        "\n"
+        "1. Scan first.\n"
+        "%s\n"
+        "\n"
+        "## 6. Pushing\n"
+        "\n"
+        "Only with approval.\n" % (item5, extra4, section5_extra)
+    )
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def run_lint(library):
+    return subprocess.run(
+        [sys.executable, TOOL, "--library", library],
+        capture_output=True, text=True, timeout=TIMEOUT)
+
+
+def front_tools(text):
+    """The tools declared in a profile's front matter (test-side reader for the live checks)."""
+    if not text.startswith("---\n"):
+        return []
+    end = text.index("\n---\n", 4)
+    for line in text[4:end].splitlines():
+        if line.startswith("tools:"):
+            return [t.strip() for t in line.split(":", 1)[1].split(",") if t.strip()]
+    return []
+
+
+def section(text, number):
+    """Body of '## <number>.' up to the next '## ' heading."""
+    lines = text.splitlines()
+    out, inside = [], False
+    for line in lines:
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line.startswith("## %d." % number)
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out)
+
+
+def list_item(text, number):
+    """Top-level numbered item '<number>.' in a section, up to the next top-level item."""
+    out, inside = [], False
+    for line in text.splitlines():
+        head = line.split(" ", 1)[0]
+        if head.endswith(".") and head[:-1].isdigit():
+            if inside:
+                break
+            inside = head == "%d." % number
+        if inside:
+            out.append(line)
+    return "\n".join(out)
+
+
+def paragraphs(text):
+    return [p for p in text.split("\n\n") if p.strip()]
+
+
+# ---------------------------------------------------------------- fixture tests
+
+class FixtureLibrary(unittest.TestCase):
+    """A good throwaway library; each test breaks one thing."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.assertTrue(os.path.isfile(TOOL), "tools/profile_lint.py does not exist yet")
+        self.lib = os.path.realpath(tempfile.mkdtemp(prefix="plint-"))
+        self.addCleanup(shutil.rmtree, self.lib, True)
+        self.profiles = {
+            "chief-of-staff": profile("chief-of-staff", "Read, Grep, Glob, Bash",
+                                      POINTER + "\n\n## Status report\n\n" + status_block()
+                                      + "\n\n" + INTERVIEW_LINE),
+            "shell-user": profile("shell-user", "Read, Grep, Glob, Write, Edit, Bash", POINTER),
+            "no-shell": profile("no-shell", "Read, Grep, Glob, Write, Edit", "Writes prose only."),
+            "recruiter": profile("recruiter", "Read, Grep, Glob, Write, Edit", INTERVIEW_LINE),
+            "product-manager": profile("product-manager", "Read, Grep, Glob, Write, Edit", INTERVIEW_LINE),
+        }
+        self.playbook = playbook()
+
+    def build(self):
+        for name, text in self.profiles.items():
+            write(os.path.join(self.lib, "agents", name + ".md"), text)
+        write(os.path.join(self.lib, "PLAYBOOK.md"), self.playbook)
+
+    def lint(self):
+        self.build()
+        return run_lint(self.lib)
+
+    def assertClean(self, r):
+        self.assertEqual(r.returncode, 0, "lint failed on a good library:\n" + r.stdout + r.stderr)
+
+    def assertProblem(self, r, *needles):
+        self.assertEqual(r.returncode, 1, "lint did not fail:\n" + r.stdout + r.stderr)
+        for n in needles:
+            self.assertIn(n, r.stdout, "problem output does not name %r:\n%s" % (n, r.stdout))
+
+    # (a) pointer line, keyed on the declared tools field
+
+    def test_a01_good_library_passes(self):
+        self.assertClean(self.lint())
+
+    def test_a02_bash_profile_without_pointer_fails(self):
+        self.profiles["shell-user"] = profile("shell-user", "Read, Grep, Glob, Write, Edit, Bash", "No pointer here.")
+        self.assertProblem(self.lint(), "agents/shell-user.md")
+
+    def test_a03_bash_profile_pointer_must_be_exact(self):
+        near = POINTER.replace("section 4.", "section 5.")
+        self.profiles["shell-user"] = profile("shell-user", "Read, Grep, Glob, Write, Edit, Bash", near)
+        self.assertProblem(self.lint(), "agents/shell-user.md")
+
+    def test_a04_bash_profile_pointer_must_be_its_own_line(self):
+        inline = "Remember: " + POINTER + " Also other text."
+        self.profiles["shell-user"] = profile("shell-user", "Read, Grep, Glob, Write, Edit, Bash", inline)
+        self.assertProblem(self.lint(), "agents/shell-user.md")
+
+    def test_a05_profile_without_bash_needs_no_pointer(self):
+        # no-shell has no pointer in the good library; it passes (a01). Its body may even talk about bash.
+        self.profiles["no-shell"] = profile("no-shell", "Read, Grep, Glob, Write, Edit",
+                                            "Never run Bash or bash commands; you have no shell.")
+        self.assertClean(self.lint())
+
+    def test_a06_lint_reads_tools_field_not_body(self):
+        # Bash declared, body never mentions a shell: a grep for "bash" in the body would miss it.
+        self.profiles["quiet-shell"] = profile("quiet-shell", "Read, Bash", "Reviews files.")
+        self.assertProblem(self.lint(), "agents/quiet-shell.md")
+
+    def test_a07_bash_mentioned_outside_tools_field_does_not_count(self):
+        text = profile("no-shell", "Read, Grep", "Reads only.").replace(
+            "status: approved\n", "status: approved\nnotes: \"Bash is not allowed here\"\n")
+        self.profiles["no-shell"] = text
+        self.assertClean(self.lint())
+
+    def test_a08_every_missing_pointer_is_reported(self):
+        self.profiles["shell-user"] = profile("shell-user", "Read, Bash", "No pointer.")
+        self.profiles["quiet-shell"] = profile("quiet-shell", "Bash", "No pointer either.")
+        self.assertProblem(self.lint(), "agents/shell-user.md", "agents/quiet-shell.md")
+
+    # (b) PLAYBOOK section 4 shell rule
+
+    def test_b01_missing_shell_rule_paragraph_fails(self):
+        self.playbook = playbook(section4_extra="2. Check git status.")
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Shell rule")
+
+    def test_b02_shell_rule_without_literal_relative_paths_fails(self):
+        self.playbook = playbook(section4_extra=SHELL_PARAGRAPH.replace("literal relative paths", "plain paths"))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "literal relative paths")
+
+    def test_b03_shell_rule_without_session_scratchpad_fails(self):
+        self.playbook = playbook(section4_extra=SHELL_PARAGRAPH.replace("session scratchpad", "temporary folder"))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "session scratchpad")
+
+    def test_b04_shell_rule_outside_section_4_does_not_count(self):
+        self.playbook = playbook(section4_extra="2. Check git status.", section5_extra=SHELL_PARAGRAPH)
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Shell rule")
+
+    # (c) status report markers
+
+    def test_c01_each_marker_missing_from_playbook_2_5_fails(self):
+        for marker in MARKERS:
+            with self.subTest(marker=marker):
+                block = item5_block([m for m in MARKERS if m != marker])
+                self.playbook = playbook(section2_item5=block)
+                self.assertProblem(self.lint(), "PLAYBOOK.md", marker)
+
+    def test_c02_markers_elsewhere_in_playbook_do_not_count(self):
+        # Markers moved out of section 2 item 5 into section 5: still a problem.
+        self.playbook = playbook(section2_item5="- " + INTERVIEW_LINE, section5_extra=status_block())
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Goal Summary")
+
+    def test_c03_each_marker_missing_from_chief_of_staff_fails(self):
+        for marker in MARKERS:
+            with self.subTest(marker=marker):
+                block = status_block([m for m in MARKERS if m != marker])
+                self.profiles["chief-of-staff"] = profile(
+                    "chief-of-staff", "Read, Grep, Glob, Bash", POINTER + "\n\n" + block + "\n\n" + INTERVIEW_LINE)
+                self.assertProblem(self.lint(), "agents/chief-of-staff.md", marker)
+
+    # (d) interview style: every question to the operator carries a recommended answer
+
+    def test_d01_playbook_2_5_without_recommended_answer_fails(self):
+        self.playbook = playbook(section2_item5=item5_block(interview=False))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", INTERVIEW_PHRASE)
+
+    def test_d02_recommended_answer_elsewhere_in_playbook_does_not_count(self):
+        # The real PLAYBOOK already says it in section 9; that must not satisfy 2.5.
+        self.playbook = playbook(section2_item5=item5_block(interview=False),
+                                 section5_extra="2. " + INTERVIEW_LINE)
+        self.assertProblem(self.lint(), "PLAYBOOK.md", INTERVIEW_PHRASE)
+
+    def test_d03_each_interview_profile_without_recommended_answer_fails(self):
+        for name in INTERVIEW_PROFILES:
+            with self.subTest(profile=name):
+                saved = self.profiles[name]
+                self.profiles[name] = saved.replace(INTERVIEW_LINE, "Ask the operator when unsure.")
+                self.assertNotIn(INTERVIEW_PHRASE, self.profiles[name])
+                self.assertProblem(self.lint(), "agents/%s.md" % name, INTERVIEW_PHRASE)
+                self.profiles[name] = saved
+
+    def test_d04_other_profiles_need_no_recommended_answer(self):
+        # shell-user and no-shell carry no interview line in the good library.
+        self.assertNotIn(INTERVIEW_PHRASE, self.profiles["shell-user"] + self.profiles["no-shell"])
+        self.assertClean(self.lint())
+
+
+# ---------------------------------------------------------------- live tests
+
+class LiveLibrary(unittest.TestCase):
+    """The real claude-library meets the rules. Read-only."""
+
+    maxDiff = None
+
+    def read(self, rel):
+        with open(os.path.join(LIBRARY, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def test_live01_lint_passes_on_real_library(self):
+        self.assertTrue(os.path.isfile(TOOL), "tools/profile_lint.py does not exist yet")
+        r = run_lint(LIBRARY)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_live02_every_bash_profile_has_pointer(self):
+        folder = os.path.join(LIBRARY, "agents")
+        missing, bash_profiles = [], 0
+        for fn in sorted(os.listdir(folder)):
+            if not fn.endswith(".md"):
+                continue
+            text = self.read(os.path.join("agents", fn))
+            if "Bash" not in front_tools(text):
+                continue
+            bash_profiles += 1
+            if POINTER not in [line.strip() for line in text.splitlines()]:
+                missing.append(fn)
+        self.assertGreater(bash_profiles, 0)
+        self.assertEqual(missing, [], "Bash profiles without the shell rule pointer")
+
+    def test_live03_playbook_section_4_shell_rule(self):
+        sec4 = section(self.read("PLAYBOOK.md"), 4)
+        hits = [p for p in paragraphs(sec4) if "Shell rule" in p]
+        self.assertTrue(hits, "PLAYBOOK section 4 has no 'Shell rule' paragraph")
+        for phrase in SHELL_PHRASES:
+            self.assertTrue(any(phrase in p for p in hits),
+                            "the Shell rule paragraph lacks %r" % phrase)
+
+    def test_live04_playbook_2_5_status_markers(self):
+        item = list_item(section(self.read("PLAYBOOK.md"), 2), 5)
+        self.assertTrue(item.strip(), "PLAYBOOK section 2 has no item 5")
+        missing = [m for m in MARKERS if m not in item]
+        self.assertEqual(missing, [], "PLAYBOOK 2.5 lacks status markers")
+
+    def test_live06_playbook_2_5_recommended_answer(self):
+        item = list_item(section(self.read("PLAYBOOK.md"), 2), 5)
+        self.assertIn(INTERVIEW_PHRASE, item, "PLAYBOOK 2.5 lacks the interview-style rule")
+
+    def test_live07_interview_profiles_recommended_answer(self):
+        missing = [n for n in INTERVIEW_PROFILES
+                   if INTERVIEW_PHRASE not in self.read(os.path.join("agents", n + ".md"))]
+        self.assertEqual(missing, [], "profiles without the interview-style rule")
+
+    def test_live05_chief_of_staff_status_markers(self):
+        text = self.read(os.path.join("agents", "chief-of-staff.md"))
+        missing = [m for m in MARKERS if m not in text]
+        self.assertEqual(missing, [], "chief-of-staff.md lacks status markers")
+
+
+if __name__ == "__main__":
+    unittest.main()
