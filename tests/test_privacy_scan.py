@@ -2511,7 +2511,7 @@ class PrivacyDigestTest(unittest.TestCase):
         token = self.fake_token()
         values = {"token": token}
         for label, slug, brk in (("form feed", "ff", "\x0c"), ("lone CR", "cr", "\r"),
-                                 ("U+2028", "u2028", " "), ("U+0085", "u0085", "\u0085")):
+                                 ("U+2028", "u2028", "\u2028"), ("U+0085", "u0085", "\u0085")):
             with self.subTest(label):
                 repo, h = self.planted_repo("split-" + slug,
                                             {"secret.txt": ("x" + brk + "token = %s\n" % token).encode("utf-8")})
@@ -2534,7 +2534,7 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertEqual(self.git_out(repo, "config", "--get", "i18n.logOutputEncoding"), "UTF-16", "fixture")
         # control: with the tenth amendment's list git prints no `commit ` header line at all
         old = self.tenth_amendment_patch(repo)
-        self.assertFalse([l for l in old.split(b"\n") if l.startswith(b"commit ")],
+        self.assertFalse(any(l.startswith(b"commit ") for l in old.split(b"\n")),
                          "fixture: the old list still prints commit headers under UTF-16")
         self.assert_fail_token(self.counted_scan(repo), {"token": token}, h, "secret.txt", "UTF-16 log output")
 
@@ -2546,7 +2546,7 @@ class PrivacyDigestTest(unittest.TestCase):
         self.fixture_git(repo, "config", "log.showRoot", "false")                 # the fixture's own .git/config
         # control: with the tenth amendment's list no added line holds the token (the root diff is hidden)
         old = self.tenth_amendment_patch(repo)
-        self.assertFalse([l for l in old.split(b"\n") if l.startswith(b"+") and token.encode() in l],
+        self.assertFalse(any(l.startswith(b"+") and token.encode() in l for l in old.split(b"\n")),
                          "fixture: the old list shows the root commit's diff")
         self.assert_fail_token(self.counted_scan(repo), {"token": token}, h, "secret.txt", "log.showRoot=false")
 
@@ -2586,7 +2586,7 @@ class PrivacyDigestTest(unittest.TestCase):
     def test_ac53g_a_name_with_a_space_loses_git_s_trailing_tab(self):
         token = self.fake_token()
         values = {"token": token}
-        quoted = "x yé.txt"
+        quoted = "x y\u00e9.txt"
         for label, slug, name, path, header in (
                 ("foo bar.txt", "plain", "foo bar.txt", "foo bar.txt", b"+++ b/foo bar.txt\t"),
                 ("a quoted name", "quoted", quoted, "x y\\303\\251.txt", b'+++ "b/x y\\303\\251.txt"\t')):
@@ -2596,7 +2596,7 @@ class PrivacyDigestTest(unittest.TestCase):
                 env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
                 patch = subprocess.run(["git", "-c", "core.quotePath=true"] + HISTORY_PATTERN_ARGS[1:], cwd=repo,
                                        env=env, check=True, capture_output=True, timeout=TIMEOUT).stdout
-                self.assertIn(header, patch.split(b"\n"), "fixture: no +++ line ending in a tab for %s" % label)
+                self.assertTrue(header in patch.split(b"\n"), "fixture: no +++ line ending in a tab for %s" % label)
                 out = self.assert_fail_token(self.counted_scan(repo), values, h, path, label)
                 self.assertNotIn("\\x09", out, "%s: an escaped tab in the output" % label)
                 self.assertNotIn("\t", out, "%s: a raw tab in the output" % label)
@@ -2608,7 +2608,7 @@ class PrivacyDigestTest(unittest.TestCase):
         from unittest import mock
         repo = self.history_repo("breaks-clean", 0)
         files = {"ff.txt": b"alpha\x0cbeta\n", "cr.txt": b"alpha\rbeta\n",
-                 "ls.txt": "alpha beta\n".encode("utf-8"), "crlf.txt": b"alpha\r\nbeta\r\n"}
+                 "ls.txt": "alpha\u2028beta\n".encode("utf-8"), "crlf.txt": b"alpha\r\nbeta\r\n"}
         for rel, data in files.items():
             with open(os.path.join(repo, rel), "wb") as f:
                 f.write(data)
