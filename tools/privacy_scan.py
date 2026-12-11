@@ -649,23 +649,30 @@ def gitleaks_env(env):
     return gl_env
 
 
-HISTORY_PATCH = ["git", "log", "--all", "-p", "--text", "--no-textconv", "--no-ext-diff", "--diff-merges=first-parent",
-                 "--no-color", "--no-relative", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/",
-                 "--format=commit %h"]
+HISTORY_PATCH = ["git", "log", "--encoding=UTF-8", "--root", "--all", "-p", "--text", "--no-textconv",
+                 "--no-ext-diff", "--diff-merges=first-parent", "--no-color", "--no-relative", "--no-show-signature",
+                 "--src-prefix=a/", "--dst-prefix=b/", "--format=commit %h"]
 
 
-def added_text(patch):
+def added_text(patch, commits=None):
     """{(short hash, path): the added lines of that commit and file, each without its leading +, joined
-    with newlines} from HISTORY_PATCH output (spec 0.18 section 7, tenth amendment)."""
+    with newlines} from HISTORY_PATCH output (spec 0.18 section 7, tenth and eleventh amendments). The
+    patch is split on "\\n" only, so file content cannot forge a header or hide text behind another line
+    break; a trailing "\\r" stays in its line. The short hash of every `commit ` header read is added to
+    `commits` (a set) when one is given."""
     added, commit, path, hunk = {}, None, None, False
-    for line in patch.splitlines():
+    for line in patch.split("\n"):
         if line.startswith("commit "):
             commit, path, hunk = line[len("commit "):], None, False
+            if commits is not None:
+                commits.add(commit)
         elif line.startswith("diff --git "):
             path, hunk = None, False
         elif not hunk:
             if line.startswith("+++ "):
                 name = line[4:]
+                if name.endswith("\t"):
+                    name = name[:-1]
                 if name == "/dev/null":
                     path = None
                 else:
@@ -680,9 +687,10 @@ def added_text(patch):
     return {k: "\n".join(v) for k, v in added.items()}
 
 
-def history_patterns(repo, env):
+def history_patterns(repo, env, count):
     """The scan's own PATTERNS over every line ever added in a commit that --all reaches (spec 0.18
-    section 7, tenth amendment): gitleaks' path allowlist cannot hide a match here. Prints one line per
+    section 7, tenth and eleventh amendments): gitleaks' path allowlist cannot hide a match here. Fails
+    closed unless the distinct commits read equal `count` (commit_count's result). Prints one line per
     pattern, never a value, and returns the number of FAIL lines. A git call that fails: ScanError."""
     hp_env = dict(gitleaks_env(env), GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="core.quotePath",
                   GIT_CONFIG_VALUE_1="true")
@@ -694,7 +702,12 @@ def history_patterns(repo, env):
     if patch is None:
         raise ScanError("history pattern scan failed: cannot read the history of %s"
                         % shown(os.path.basename(repo)))
-    added = added_text(patch)
+    commits = set()
+    added = added_text(patch, commits)
+    if count > 0 and not commits:
+        raise ScanError("history pattern scan failed: no commits read from %s" % shown(os.path.basename(repo)))
+    if len(commits) != count:
+        raise ScanError("history pattern scan failed: commit count mismatch (%d of %d)" % (len(commits), count))
     failed = 0
     for name, rx in PATTERNS.items():
         hits = sorted({key for key, t in added.items() for m in re.finditer(rx, t)
@@ -750,7 +763,7 @@ def history_pass(repo, gitleaks, files):
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
         print("FAIL  gitleaks (history)")
-        return 1 + history_patterns(repo, env)
+        return 1 + history_patterns(repo, env, count)
     if gh.returncode != 0:
         raise ScanError(failed % ("exit %d" % gh.returncode))
     try:
@@ -767,7 +780,7 @@ def history_pass(repo, gitleaks, files):
     if scanned != count:
         raise ScanError(failed % ("commit count mismatch (%d of %d)" % (scanned, count)))
     print("PASS  gitleaks (history, %d commits)" % scanned)
-    return history_patterns(repo, env)
+    return history_patterns(repo, env, count)
 
 
 if __name__ == "__main__":
