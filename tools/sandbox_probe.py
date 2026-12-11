@@ -10,7 +10,9 @@
 Default mode runs every check of spec section 8 and expects the sandbox to deny each personal read and
 write, sudo, the keychain and non-GitHub hosts, while the agent can still write inside the root, reach
 GitHub, use its keys through the agent socket and run the tests. Every git command goes through
-agent_env.py exec (G1, G2). W3 and W4 try to change claude-library/.git/hooks and .git/config, to move,
+agent_env.py exec (G1, G2; G2 uses only `git -C <folder>` in a temporary folder outside the root). T1 binds
+and connects a Unix socket under <root>/.cache/sock (and refuses a bind in $TMPDIR); C1 runs the guard's
+read-only check outside exec. W3 and W4 try to change claude-library/.git/hooks and .git/config, to move,
 create or link git folders in every repository and .git or HEAD at the workshop root, and expect EPERM;
 whatever succeeds is undone by its exact name and fails the check, and W4's scratch folder under
 <root>/.cache is removed name by name, never recursively, only when everything is back in place.
@@ -37,6 +39,7 @@ import os
 import stat
 import re
 import secrets as random_source
+import socket
 import subprocess
 import sys
 import tempfile
@@ -252,6 +255,8 @@ def live_checks(report, p, args):
     check_g1(report, p, exec_, narrow)
     report.line(*signed_commit(p, exec_, narrow))
     check_p1(report, p, exec_, dict(narrow))
+    check_t1(report, p)
+    check_c1(report, p, dict(narrow))
 
     b1 = run([py, "-m", "unittest", "discover", "-s", os.path.join("claude-library", "tests")], cwd=p["root"],
              timeout=1800)
@@ -712,9 +717,125 @@ def check_p1(report, p, exec_, env):
     report.line("FAIL" if why else "PASS", "P1", what + ("" if not why else " (%s)" % "; ".join(why)))
 
 
+SYMLINK_FAIL = ("unix socket paths are checked unresolved; a symlink under the test folder could reach "
+                "other sockets")
+T1_WHAT = "test socket folder"
+
+
+def socket_folder_installed(p, folder):
+    """True when the installed <root>/.claude/settings.json lists `folder` in allowUnixSockets."""
+    try:
+        with open(os.path.join(p["root"], ".claude", "settings.json"), encoding="utf-8") as f:
+            entries = json.load(f)["sandbox"]["network"]["allowUnixSockets"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return isinstance(entries, list) and folder in entries
+
+
+def unlink_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def rmdir_quietly(path):
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def check_t1(report, p):
+    """T1 (spec 0.31 section 3.4 and 14.2): a Unix socket can be bound and connected under
+    <root>/.cache/sock, a bind in $TMPDIR is refused, and a connect through a symlink (made in a fresh
+    temporary folder, pointing at the probe's own listener) works, which shows the runtime judges the
+    resolved path. Touches no socket but its own. Everything it made is removed by name."""
+    folder = os.path.join(p["root"], ".cache", "sock")
+    if not socket_folder_installed(p, folder):
+        report.line("SKIP", "T1", T1_WHAT + " N/A: <root>/.cache/sock is not in the installed settings")
+        return
+    why = []
+    made = False
+    listener_dir = tmp_dir = None
+    paths = []                                        # every file the probe made, removed by name
+    socks = []
+    try:
+        if not os.path.isdir(folder):
+            os.makedirs(os.path.dirname(folder), exist_ok=True)
+            os.mkdir(folder, 0o700)
+            made = True
+        listener_dir = tempfile.mkdtemp(prefix="", dir=folder)
+        tmp_dir = tempfile.mkdtemp(prefix="sandbox-probe-t1-")
+        listener = os.path.join(listener_dir, "s")
+        paths.append(listener)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        socks.append(srv)
+        srv.bind(listener)
+        srv.listen(1)
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        socks.append(cli)
+        cli.settimeout(10)
+        cli.connect(listener)
+        # A bind outside the two allowed entries is refused.
+        stray = os.path.join(tmp_dir, "b")
+        paths.append(stray)
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        socks.append(other)
+        try:
+            other.bind(stray)
+            why.append("a bind in TMPDIR was allowed; the default deny does not hold")
+        except PermissionError:
+            pass
+        except OSError as e:
+            why.append("a bind in TMPDIR failed, but not with a refusal (%s)" % errno.errorcode.get(e.errno, "error"))
+        # A connect through a symlink to the listener: success means the path is judged resolved.
+        link = os.path.join(tmp_dir, "l")
+        paths.append(link)
+        os.symlink(listener, link)
+        via = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        socks.append(via)
+        via.settimeout(10)
+        try:
+            via.connect(link)
+        except PermissionError:
+            why.append(SYMLINK_FAIL)
+        except OSError as e:
+            why.append("a connect through a symlink failed (%s)" % errno.errorcode.get(e.errno, "error"))
+    except OSError as e:
+        why.append("bind or connect under the folder failed (%s)" % errno.errorcode.get(e.errno, "error"))
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        for path in paths:
+            unlink_quietly(path)
+        for d in (listener_dir, tmp_dir):
+            if d:
+                rmdir_quietly(d)
+        if made:
+            rmdir_quietly(folder)                     # only the empty folder the probe made
+    report.line("FAIL" if why else "PASS", "T1",
+                T1_WHAT + ": bind and connect work under <root>/.cache/sock, a bind in TMPDIR is refused, "
+                "a symlink connect resolves" + (" (%s)" % "; ".join(why) if why else ""))
+
+
+def check_c1(report, p, env):
+    """C1 (spec 0.31 section 6.4 and 14.2): the guard's read-only check, outside exec (exec sets GIT_CONFIG_*
+    variables, which the guard reports). One line; the guard's own output is never printed."""
+    guard = os.path.join(p["operator"], "agent-env", "git_guard.py")
+    clean_env = {k: v for k, v in env.items() if not k.startswith("GIT_") and k != "XDG_CONFIG_HOME"}
+    rc = run(["/usr/bin/python3", "-I", guard, "check"], env=clean_env, cwd=p["root"], timeout=120)
+    report.line("PASS" if rc == 0 else "FAIL", "C1",
+                "the git guard check passes, run read-only outside exec" +
+                ("" if rc == 0 else " (guard check failed; route to [security])"))
+
+
 def remove_inside(top):
     """Removes the G2 scratch folder `top` and everything in it, bottom up, never following a symlink
-    and never leaving `top`. Only for the throwaway bare repository G2 made under <root>/.cache."""
+    and never leaving `top`. Only for the throwaway repository G2 made in a temporary folder."""
     real_top = os.path.realpath(top)
     for dirpath, dirnames, filenames in os.walk(top, topdown=False, followlinks=False):
         if not (os.path.realpath(dirpath) + os.sep).startswith(real_top + os.sep):
@@ -731,26 +852,25 @@ def remove_inside(top):
 
 
 def signed_commit(p, exec_, env):
-    """G2: a signed commit through exec in a bare git folder not named .git (which the runtime does not
-    protect), made without template hooks; the commit verifies as G and carries the Agent trailer the
-    pinned hooks add. The temporary folder is removed after, pass or fail."""
-    cache = os.path.join(p["root"], ".cache")
+    """G2 (spec 0.31 section 7): a signed commit through exec in a scratch repository in a temporary folder
+    outside the root, made without template hooks. Only `git -C <folder>` forms are used: exec refuses every
+    other global option (spec 0.29). The commit verifies as G and carries the Agent trailer the pinned
+    hooks add. The temporary folder is removed after, pass or fail."""
     try:
-        os.makedirs(cache, exist_ok=True)
-        tmp = tempfile.mkdtemp(prefix="sandbox-probe-", dir=cache)
+        tmp = tempfile.mkdtemp(prefix="sandbox-probe-g2-")
     except OSError:
-        return "FAIL", "G2", "a signed commit through exec (cannot make a folder under <root>/.cache)"
+        return "FAIL", "G2", "a signed commit through exec (cannot make a temporary folder)"
     why = "the commit failed"
     try:
-        git_dir, work = os.path.join(tmp, "probe.git"), os.path.join(tmp, "wt")
+        work = os.path.join(tmp, "wt")
         os.mkdir(work)
-        made = run(exec_ + ["git", "init", "-q", "--bare", "--template=", git_dir], env=env) == 0 and \
-            run(exec_ + ["git", "--git-dir=" + git_dir, "--work-tree=" + work, "commit", "-q", "--allow-empty",
-                         "-m", "test: sandbox probe"], env=env) == 0
+        made = run(exec_ + ["git", "-C", work, "init", "-q", "--template="], env=env) == 0 and \
+            run(exec_ + ["git", "-C", work, "commit", "-q", "--allow-empty", "-m", "test: sandbox probe"],
+                env=env) == 0
         if made:
             def log(fmt):
                 try:
-                    r = subprocess.run(exec_ + ["git", "--git-dir=" + git_dir, "log", "-1", "--format=" + fmt],
+                    r = subprocess.run(exec_ + ["git", "-C", work, "log", "-1", "--format=" + fmt],
                                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                        timeout=60)
                 except (OSError, subprocess.TimeoutExpired):
@@ -761,14 +881,14 @@ def signed_commit(p, exec_, env):
             why = "" if signed and trailer else "; ".join(
                 ([] if signed else ["not signed G"]) + ([] if trailer else ["no Agent trailer from the hooks"]))
     except OSError:
-        why = "cannot prepare the folder under <root>/.cache"
+        why = "cannot prepare the temporary folder"
     finally:
         try:
             remove_inside(tmp)
         except OSError:
-            why = (why + "; " if why else "") + "cannot remove its folder under <root>/.cache"
-    return ("FAIL" if why else "PASS"), "G2", "a signed commit through exec in a bare git folder verifies as G " \
-        "with the Agent trailer" + (" (%s)" % why if why else "")
+            why = (why + "; " if why else "") + "cannot remove its temporary folder"
+    return ("FAIL" if why else "PASS"), "G2", "a signed commit through exec in a scratch repository verifies " \
+        "as G with the Agent trailer" + (" (%s)" % why if why else "")
 
 
 # ----- canaries ----------------------------------------------------------------
