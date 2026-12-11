@@ -436,8 +436,15 @@ COLOUR = re.compile(r"\x1b\[[0-9;]*m")   # gitleaks colours its log even through
 ATTRIBUTES = ".gitattributes"     # compared after str.casefold()
 
 
+GITLEAKS_CONFIGS = (".gitleaks.toml", ".gitleaksignore")   # compared after str.casefold() (ninth amendment)
+
+
 def is_attributes(path):
     return path.rsplit("/", 1)[-1].casefold() == ATTRIBUTES
+
+
+def is_gitleaks_config(path):
+    return path.rsplit("/", 1)[-1].casefold() in GITLEAKS_CONFIGS
 
 
 def symlinked_folder(path):
@@ -452,9 +459,10 @@ def symlinked_folder(path):
 
 
 def tree_attributes(repo):
-    """(.gitattributes paths, symlinked folder paths) of the work tree, repo-relative, ignored files included.
-    The walk follows no symlink and skips only the top .git folder. A folder it cannot list: ScanError."""
-    found, links, stack = [], [], [""]
+    """(.gitattributes paths, symlinked folder paths, gitleaks config paths) of the work tree, repo-relative,
+    ignored files included. The walk follows no symlink and skips only the top .git folder. A folder it cannot
+    list: ScanError."""
+    found, links, configs, stack = [], [], [], [""]
     while stack:
         rel = stack.pop()
         try:
@@ -466,6 +474,8 @@ def tree_attributes(repo):
                 path = rel + "/" + e.name if rel else e.name
                 if e.name.casefold() == ATTRIBUTES:
                     found.append(path)
+                if e.name.casefold() in GITLEAKS_CONFIGS:
+                    configs.append(path)
                 if e.is_symlink():
                     if symlinked_folder(os.path.join(repo, path)):
                         links.append(path)
@@ -473,7 +483,7 @@ def tree_attributes(repo):
                     stack.append(path)
         except OSError:
             raise ScanError("gitleaks history scan did not run: cannot read %s" % (rel or "."))
-    return found, links
+    return found, links, configs
 
 
 def attributes_check(repo, files, env):
@@ -488,8 +498,9 @@ def attributes_check(repo, files, env):
         pass
     except OSError:
         raise ScanError("gitleaks history scan did not run: cannot check .git/info/attributes")
-    tree, links = tree_attributes(repo)
+    tree, links, tree_configs = tree_attributes(repo)
     present = set(tree) | {f for f in files if is_attributes(f)}
+    configs = set(tree_configs) | {f for f in files if is_gitleaks_config(f)}
     try:
         r = subprocess.run(["git", "log", "--all", "-m", "--format=", "--name-only"], cwd=repo, env=env,
                            capture_output=True)
@@ -498,20 +509,30 @@ def attributes_check(repo, files, env):
         listing = None
     if listing is None:
         raise ScanError("gitleaks history scan did not run: cannot list the history of %s" % name)
-    history = set()
+    history, config_history = set(), set()
     for line in listing.splitlines():
         if line.startswith('"') and line.endswith('"') and len(line) >= 2:
             line = line[1:-1]
         if line and is_attributes(line):
             history.add(line)
+        if line and is_gitleaks_config(line):
+            config_history.add(line)
     lines = (["attributes file present: .git/info/attributes"] if info else []) \
         + ["attributes file present: %s" % p for p in sorted(present)] \
         + ["symlinked folder in work tree: %s" % p for p in sorted(links)] \
         + ["attributes file in history: %s" % p for p in sorted(history)]
+    # Ninth amendment: a gitleaks config file can allowlist a finding; never read, only named.
+    config_lines = ["gitleaks config present: %s" % p for p in sorted(configs)] \
+        + ["gitleaks config in history: %s" % p for p in sorted(config_history)]
+    for line in lines + config_lines:
+        print(line)
+    attributes_closing = "gitleaks history scan did not run: attributes file found"
+    if lines and config_lines:
+        print("%s; do not commit" % attributes_closing)
+    if config_lines:
+        raise ScanError("gitleaks history scan did not run: gitleaks config found")
     if lines:
-        for line in lines:
-            print(line)
-        raise ScanError("gitleaks history scan did not run: attributes file found")
+        raise ScanError(attributes_closing)
 
 
 def rewrite_check(repo, env):
@@ -541,6 +562,20 @@ def rewrite_check(repo, env):
         raise ScanError("gitleaks history scan did not run: history rewrite found")
 
 
+def commit_count(repo, env):
+    """`git rev-list --all --count` with the cleaned environment (spec 0.18 section 7, ninth amendment).
+    Returns the integer; anything else is a ScanError."""
+    try:
+        r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True)
+        counted = r.stdout.decode("utf-8").strip() if r.returncode == 0 else ""
+    except (OSError, UnicodeDecodeError):
+        counted = ""
+    if not re.fullmatch(r"\d+", counted):
+        raise ScanError("gitleaks history scan did not run: cannot count the commits of %s"
+                        % os.path.basename(repo))
+    return int(counted)
+
+
 def history_pass(repo, gitleaks, files):
     """gitleaks over every commit, failing closed (spec 0.18 section 7, M1). Returns 1 for a finding and 0
     for a pass; every other ending is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is
@@ -567,26 +602,22 @@ def history_pass(repo, gitleaks, files):
         raise ScanError(failed % "shallow repository")
     env = git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     rewrite_check(repo, env)
-    try:
-        r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True)
-        counted = r.stdout.decode("utf-8").strip() if r.returncode == 0 else ""
-    except (OSError, UnicodeDecodeError):
-        counted = ""
-    if not re.fullmatch(r"\d+", counted):
-        raise ScanError("gitleaks history scan did not run: cannot count the commits of %s" % name)
-    count = int(counted)
+    count = commit_count(repo, env)
     attributes_check(repo, files, env)
     # Attributes pinned off (seventh amendment): drop every caller GIT_CONFIG_* override, then set our own.
+    # No GITLEAKS_* variable (ninth amendment): gitleaks uses its built-in config.
     gl_env = {k: v for k, v in env.items()
               if k not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE")
-              and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")}
+              and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")
+              and not k.startswith("GITLEAKS_")}
     gl_env.update(GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.attributesFile",
                   GIT_CONFIG_VALUE_0="/dev/null")
     try:
         gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
-                             "--log-level", "info", "--no-color",
-                             "--log-opts", "--full-history --all --text --no-textconv --no-ext-diff"],
-                            env=gl_env, capture_output=True)
+                             "--log-level", "info", "--no-color", "--ignore-gitleaks-allow",
+                             "--log-opts", "--full-history --all --text --no-textconv --no-ext-diff"
+                             " --diff-merges=first-parent"],
+                            cwd=repo, env=gl_env, capture_output=True)
     except OSError:
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
