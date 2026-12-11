@@ -74,6 +74,20 @@ GIT_CONFIG_VALUE_0=/dev/null. With the real gitleaks installed, history_pass
 with the attributes pre-check patched out must still report a made-up token
 hidden by .git/info/attributes.
 
+Eighth amendment (criterion 50): the --history order is the shallow check,
+the history-rewrite check (`privacy_scan.rewrite_check(repo)`), the commit
+count, the attributes check, then gitleaks. A ref under refs/replace/ (loose
+or packed) prints "history rewrite present: refs/replace/<sha>", and a
+.git/info/grafts of any type prints "history rewrite present:
+.git/info/grafts" (replace lines first), then "gitleaks history scan did not
+run: history rewrite found; do not commit": exit 2, no `gitleaks git` call. A
+failing `git for-each-ref` is "cannot list the refs of <repo folder name>".
+gitleaks and the scan's rev-list and log listing get GIT_NO_REPLACE_OBJECTS=1.
+Caller GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE never redirect the scan, and
+none of SCRUBBED_GIT_VARS reaches gitleaks. With the real gitleaks,
+history_pass with rewrite_check patched out must report a made-up token
+hidden behind a replace ref.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -109,6 +123,11 @@ ATTR_MARKER = "ATTR-CONTENT-MARKER-never-printed"
 ATTR_TEXT = "secret.txt -diff\n# %s\n" % ATTR_MARKER
 ATTR_CLOSING = "gitleaks history scan did not run: attributes file found; do not commit"
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+# Criterion 50 (eighth amendment).
+REWRITE_CLOSING = "gitleaks history scan did not run: history rewrite found; do not commit"
+SCRUBBED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+                     "GIT_GRAFT_FILE")
 
 
 def write(path, text, mode=None):
@@ -530,12 +549,18 @@ class PrivacyDigestTest(unittest.TestCase):
         shutil.rmtree(folder, ignore_errors=True)
         self.gl_log = os.path.join(self.world, "gitleaks.log")
         self.gl_argv = os.path.join(self.world, "gitleaks-argv.log")    # seventh amendment: one argument per line
-        for log in (self.gl_log, self.gl_argv):
+        self.gl_envlog = os.path.join(self.world, "gitleaks-env.log")   # eighth amendment: NAME=value per line
+        for log in (self.gl_log, self.gl_argv, self.gl_envlog):
             if os.path.exists(log):
                 os.remove(log)
         text = "%s\n%s\n" % (GL_MARKER, output) if output else GL_MARKER + "\n"
         redirect = ">&2 " if stream == "stderr" else ""
         raw_line = "printf '%s' %s\n" % ("".join("\\%03o" % b for b in raw), redirect) if raw else ""
+        # Eighth amendment: GIT_NO_REPLACE_OBJECTS by value, the scrubbed variables as "set" or "" (never a value).
+        env_lines = ("{ printf '%s\\n' '--GLCALL--' \"$1\"; "
+                     "printf 'GIT_NO_REPLACE_OBJECTS=%s\\n' \"${GIT_NO_REPLACE_OBJECTS-unset}\"; "
+                     + "".join("printf '%s=%%s\\n' \"${%s+set}\"; " % (v, v) for v in SCRUBBED_GIT_VARS)
+                     + "} >> " + shlex.quote(self.gl_envlog) + "\n")
         write(os.path.join(folder, "gitleaks"),
               "#!/bin/sh\n"
               "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s ATTRNOSYSTEM=%%s ATTRSOURCE=%%s "
@@ -545,9 +570,27 @@ class PrivacyDigestTest(unittest.TestCase):
               "\"${GIT_CONFIG_VALUE_0-unset}\" \"${GIT_CONFIG_KEY_1+set}\" \"${GIT_CONFIG_VALUE_1+set}\" "
               "\"${GIT_CONFIG_PARAMETERS+set}\"; } >> %s\n"
               "{ printf '%%s\\n' '--GLCALL--'; printf '%%s\\n' \"$@\"; } >> %s\n"
+              "%s"
               "if [ \"$1\" = git ]; then\n%scat %s<<'GLEOF'\n%sGLEOF\nexit %d\nfi\nexit 0\n"
-              % (shlex.quote(self.gl_log), shlex.quote(self.gl_argv), raw_line, redirect, text, code), mode)
+              % (shlex.quote(self.gl_log), shlex.quote(self.gl_argv), env_lines, raw_line, redirect, text, code),
+              mode)
         return folder
+
+    def gitleaks_env(self):
+        """[(first argument, {variable: logged value})] of every fake gitleaks call (eighth amendment)."""
+        if not os.path.exists(self.gl_envlog):
+            return []
+        calls = []
+        with open(self.gl_envlog, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if line == "--GLCALL--":
+                    calls.append([None, {}])
+                elif calls and calls[-1][0] is None:
+                    calls[-1][0] = line
+                elif calls:
+                    k, _, v = line.partition("=")
+                    calls[-1][1][k] = v
+        return [(c[0], c[1]) for c in calls]
 
     def gitleaks_argv(self):
         """[[argument, ...]] of every fake gitleaks call, each argument exactly as passed."""
@@ -1261,6 +1304,253 @@ class PrivacyDigestTest(unittest.TestCase):
             out = (r.stdout + r.stderr).replace(token, "<token>")      # the file scan names the token; never shown
             self.assertEqual(r.returncode, 2, out)
             self.assertIn("attributes file present: .git/info/attributes", out.splitlines())
+            self.assertNotIn("CLEAN", out)
+
+    # 50 (eighth amendment): history rewrites fail closed, and the caller's git environment is dropped ------
+    def rev(self, repo, spec):
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        return subprocess.run(["git", "-C", repo, "rev-parse", "--verify", spec + "^{commit}"], env=env, check=True,
+                              capture_output=True, text=True, timeout=TIMEOUT).stdout.strip()
+
+    def rewrite_lines(self, r):
+        """Every output line about a history rewrite (hit lines and the closing line)."""
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines() if "history rewrite" in l]
+
+    def assert_rewrite_refused(self, r, expected, label):
+        self.assert_history_fails_closed(r, REWRITE_CLOSING, label)
+        self.assertEqual(self.rewrite_lines(r), list(expected) + [REWRITE_CLOSING], "%s: the rewrite lines" % label)
+        self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+
+    def replaced_repo(self, name):
+        """Three commits; the middle one replaced by the root (no cycle). Returns (repo, replaced sha)."""
+        repo = self.history_repo(name, 3)
+        old, new = self.rev(repo, "HEAD~1"), self.rev(repo, "HEAD~2")
+        self.fixture_git(repo, "replace", old, new)
+        return repo, old
+
+    def test_ac50a_a_replace_ref_is_refused(self):
+        for label, packed in (("a loose replace ref", False), ("a packed replace ref", True)):
+            with self.subTest(label):
+                repo, old = self.replaced_repo("replace-%d" % len(os.listdir(self.world)))
+                if packed:
+                    self.fixture_git(repo, "pack-refs", "--all")
+                    self.assertFalse(os.path.lexists(os.path.join(repo, ".git", "refs", "replace", old)),
+                                     "fixture: the replace ref is still loose")
+                fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_rewrite_refused(r, ["history rewrite present: refs/replace/" + old], label)
+
+    def test_ac50b_grafts_of_any_type_is_refused(self):
+        for label, make in (("a file", lambda p, sha: write(p, sha + "\n")), ("an empty file", lambda p, sha: write(p, "")),
+                            ("a folder", lambda p, sha: os.makedirs(p))):
+            with self.subTest(label):
+                repo = self.history_repo("grafts-%d" % len(os.listdir(self.world)), 2)
+                os.makedirs(os.path.join(repo, ".git", "info"), exist_ok=True)
+                make(os.path.join(repo, ".git", "info", "grafts"), self.rev(repo, "HEAD"))
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_rewrite_refused(r, ["history rewrite present: .git/info/grafts"], label)
+        with self.subTest("a replace ref and grafts: the replace lines first"):
+            repo, old = self.replaced_repo("replace-and-grafts")
+            write(os.path.join(repo, ".git", "info", "grafts"), "")
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_rewrite_refused(r, ["history rewrite present: refs/replace/" + old,
+                                            "history rewrite present: .git/info/grafts"], "both")
+
+    @unittest.skipIf(ROOT, "mode 000 does not stop root")
+    def test_ac50b_grafts_that_cannot_be_checked_exits_2(self):
+        repo = self.history_repo("grafts-locked", 2)
+        info = os.path.join(repo, ".git", "info")
+        os.makedirs(info, exist_ok=True)
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        os.chmod(info, 0o600)          # listable, not searchable: lstat of info/grafts raises EACCES
+        try:
+            self.assertRaises(PermissionError, os.lstat, os.path.join(info, "grafts"))
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        finally:
+            os.chmod(info, 0o755)
+        self.assert_history_fails_closed(r, "gitleaks history scan did not run: cannot check .git/info/grafts",
+                                         "lstat of .git/info/grafts raises EACCES")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertEqual(self.git_calls_args(), [], "gitleaks git was started")
+
+    def test_ac50_refs_that_cannot_be_listed_exit_2(self):
+        repo = self.history_repo("repo", 2)
+        for label, body in (
+                ("for-each-ref exits 128", 'for a in "$@"; do [ "$a" = for-each-ref ] && exit 128; done\n'),
+                ("for-each-ref prints invalid UTF-8",
+                 'for a in "$@"; do [ "$a" = for-each-ref ] && { printf \'\\377\\376 refs/replace/x\\n\'; exit 0; }; done\n')):
+            with self.subTest(label):
+                fake_gl = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                fake_git = self.fake_git(body + 'exec %s "$@"\n' % shlex.quote(self.real_git()))
+                r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+                self.assert_history_fails_closed(r, "cannot list the refs of repo", label)
+                self.assertNotIn("Traceback", r.stdout + r.stderr, label)
+                self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+
+    def test_ac50_the_rewrite_check_runs_after_shallow_and_before_the_count_and_attributes(self):
+        with self.subTest("shallow wins: no rewrite line"):
+            repo, _ = self.replaced_repo("order-shallow")
+            write(os.path.join(repo, ".git", "shallow"), self.rev(repo, "HEAD") + "\n")
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_history_fails_closed(r, "shallow repository", "shallow")
+            self.assertEqual(self.rewrite_lines(r), [], "the rewrite check ran before the shallow check")
+        with self.subTest("rev-list fails: the rewrite refusal comes first"):
+            repo, old = self.replaced_repo("order-count")
+            fake_gl = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            fake_git = self.fake_git('for a in "$@"; do [ "$a" = rev-list ] && exit 128; done\nexec %s "$@"\n'
+                                     % shlex.quote(self.real_git()))
+            r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+            self.assert_rewrite_refused(r, ["history rewrite present: refs/replace/" + old], "rev-list fails")
+            self.assertNotIn("cannot count the commits", r.stdout + r.stderr, "the count ran before the rewrite check")
+        with self.subTest("a .gitattributes too: the rewrite refusal, no attributes line"):
+            repo, old = self.replaced_repo("order-attributes")
+            self.plant(os.path.join(repo, ".gitattributes"))
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_rewrite_refused(r, ["history rewrite present: refs/replace/" + old], "with attributes")
+            self.assertEqual(self.attributes_lines(r), [], "the attributes check ran before the rewrite check")
+
+    def test_ac50c_clean_repository_passes_with_replace_objects_off(self):
+        repo = self.history_repo("repo", 2)
+        log = os.path.join(self.world, "git-noreplace.log")
+        fake_git = self.fake_git('{ printf "%%s " "$@"; printf "| NOREPLACE=%%s\\n" "${GIT_NO_REPLACE_OBJECTS-unset}"; '
+                                 '} >> %s\nexec %s "$@"\n' % (shlex.quote(log), shlex.quote(self.real_git())))
+        fake_gl = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+        self.assertEqual(self.rewrite_lines(r), [])
+        git_env = [e for a, e in self.gitleaks_env() if a == "git"]
+        self.assertEqual(len(git_env), 1, self.gitleaks_env())
+        self.assertEqual(git_env[0].get("GIT_NO_REPLACE_OBJECTS"), "1", "gitleaks git ran with replace objects on")
+        with open(log, encoding="utf-8") as f:
+            calls = [l.split("|", 1) for l in f.read().splitlines()]
+        for label, pick in (("rev-list --count", lambda a: "rev-list" in a and "--count" in a),
+                            ("the log listing", lambda a: "log" in a and "--name-only" in a)):
+            picked = [c for c in calls if pick(c[0].split())]
+            self.assertTrue(picked, "the scan did not run %s" % label)
+            for c in picked:
+                self.assertEqual(c[1].strip(), "NOREPLACE=1", "%s ran with replace objects on" % label)
+
+    def other_repo(self):
+        """A fixture repository the caller's GIT_* variables point at: 5 commits and a committed .gitattributes."""
+        other = self.history_repo("other", 4)
+        self.commit_change(other, "add attributes", add=[".gitattributes"])
+        return other
+
+    def test_ac50d_caller_git_variables_do_not_redirect_the_history_scan(self):
+        other = self.other_repo()
+        repo = self.history_repo("named", 2)
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        count = int(subprocess.run(["git", "-C", repo, "rev-list", "--all", "--count"], env=env, check=True,
+                                   capture_output=True, text=True, timeout=TIMEOUT).stdout.strip())
+        other_count = int(subprocess.run(["git", "-C", other, "rev-list", "--all", "--count"], env=env, check=True,
+                                         capture_output=True, text=True, timeout=TIMEOUT).stdout.strip())
+        self.assertNotEqual(count, other_count, "fixture: the two repositories have the same count")
+        three = {"GIT_DIR": os.path.join(other, ".git"), "GIT_WORK_TREE": other,
+                 "GIT_INDEX_FILE": os.path.join(other, ".git", "index")}
+        nine = dict(three, GIT_OBJECT_DIRECTORY=os.path.join(repo, ".git", "objects"),
+                    GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(repo, ".git", "objects"),
+                    GIT_COMMON_DIR=os.path.join(repo, ".git"), GIT_NAMESPACE="fixture-namespace",
+                    GIT_REPLACE_REF_BASE="refs/replace/", GIT_GRAFT_FILE=os.path.join(repo, ".git", "info", "grafts"))
+        for label, changes in (("GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE at another repository", three),
+                               ("all nine variables set", nine)):
+            with self.subTest(label):
+                fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % count)
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""), env_changes=changes)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+                self.assertRegex(out, r"PASS\s+gitleaks \(history, %d commits\)" % count)
+                self.assertEqual(self.attributes_lines(r), [], "%s: the other repository was checked" % label)
+                git_env = [e for a, e in self.gitleaks_env() if a == "git"]
+                self.assertEqual(len(git_env), 1, self.gitleaks_env())
+                for var in SCRUBBED_GIT_VARS:
+                    self.assertEqual(git_env[0].get(var), "", "%s: gitleaks git got %s" % (label, var))
+
+    def test_ac50f_caller_git_variables_do_not_redirect_the_file_scan(self):
+        """Files are read from the named path, so the named repository holds a file the other does not."""
+        finding = "fixture.person" + "@" + "corp-fixture.net"        # an email finding, built at run time
+        other = self.raw_repo("other", {"notes.txt": b"nothing private here\n",
+                                        "leak.txt": ("contact %s\n" % finding).encode()})
+        three = {"GIT_DIR": os.path.join(other, ".git"), "GIT_WORK_TREE": other,
+                 "GIT_INDEX_FILE": os.path.join(other, ".git", "index")}
+        with self.subTest("the named repository is clean, the other is not"):
+            repo = self.raw_repo("named-clean", {"notes.txt": b"nothing private here\n",
+                                                 "named.txt": b"named only\n"})
+            r = self.scan_env(repo, **three)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 0, out)
+            self.assertIn("Scanning 2 files in named-clean", out, "the other repository's files were listed")
+            self.assertNotIn("leak.txt", out)
+        with self.subTest("the named repository has a finding the other has not"):
+            repo = self.raw_repo("named-dirty", {"notes.txt": b"nothing private here\n",
+                                                 "named.txt": ("contact %s\n" % finding).encode()})
+            r = self.scan_env(repo, **three)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, "the named repository's finding was missed: " + out)
+            self.assertIn("named.txt", out)
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "the real gitleaks is not installed")
+    def test_ac50e_real_gitleaks_sees_a_leak_behind_a_replace_ref(self):
+        """history_pass with rewrite_check patched out must report a token hidden by a replace ref. The token is
+        made up, built at run time, never printed."""
+        import contextlib
+        import io
+        import secrets
+        from unittest import mock
+        scan = self.load_scan()
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        token = "gh" + "p_" + "".join(secrets.choice(alphabet) for _ in range(36))
+        gitleaks = shutil.which("gitleaks")
+        repo = self.history_repo("replace-leak", 1)          # the clean commit
+        clean = self.rev(repo, "HEAD")
+        write(os.path.join(repo, "secret.txt"), "token = %s\n" % token)
+        self.fixture_git(repo, "add", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture secret")
+        secret_commit = self.rev(repo, "HEAD")
+        self.fixture_git(repo, "rm", "-q", "--", "secret.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture removal")
+        self.fixture_git(repo, "replace", secret_commit, clean)
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        for label, extra, listed in (("replace on", {}, False), ("replace off", {"GIT_NO_REPLACE_OBJECTS": "1"}, True)):
+            listing = subprocess.run(["git", "-C", repo, "log", "--all", "--format=", "--name-only"],
+                                     env=dict(env, **extra), check=True, capture_output=True, text=True,
+                                     timeout=TIMEOUT).stdout.splitlines()
+            self.assertEqual("secret.txt" in listing, listed, "fixture: %s" % label)
+        files = subprocess.run(["git", "-C", repo, "ls-files", "-c", "-o", "--exclude-standard", "-z"], env=env,
+                               check=True, capture_output=True, timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
+        files = [f for f in files if f]
+
+        with self.subTest("rewrite_check patched out: gitleaks reports the hidden token"):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, self.env(), clear=True), \
+                    mock.patch.object(scan, "rewrite_check", lambda *a, **k: None, create=True), \
+                    contextlib.redirect_stdout(out):
+                try:
+                    code = scan.history_pass(repo, gitleaks, files)
+                except scan.ScanError as e:
+                    code = "ScanError: %s" % e
+            self.assertFalse(token in out.getvalue(), "the token was printed")    # assertNotIn would show it
+            text = out.getvalue().replace(token, "<token>")
+            self.assertEqual(code, 1, "the leak behind the replace ref was not reported: %s" % text)
+            self.assertIn("FAIL  gitleaks (history)", text.splitlines())
+            self.assertNotRegex(text, r"PASS\s+gitleaks \(history")
+
+        with self.subTest("control: without the patch the full scan refuses the replace ref"):
+            run_env = self.env()
+            run_env["PATH"] = os.environ.get("PATH", "")
+            r = subprocess.run([sys.executable, TOOL, repo, "--config", self.config, "--history"], cwd=self.world,
+                               env=run_env, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertFalse(token in r.stdout + r.stderr, "the token was printed")
+            out = (r.stdout + r.stderr).replace(token, "<token>")
+            self.assertEqual(r.returncode, 2, out)
+            lines = [l.strip() for l in out.splitlines()]
+            self.assertIn("history rewrite present: refs/replace/" + secret_commit, lines)
+            self.assertIn(REWRITE_CLOSING, lines)
             self.assertNotIn("CLEAN", out)
 
 
