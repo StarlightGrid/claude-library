@@ -59,7 +59,9 @@ If the tool is missing, every test fails in setUp, so a missing tool can
 never pass a test by accident.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -1487,9 +1489,12 @@ DENY_TEMPLATE = [
     "Bash(*push --force*)", "Bash(*push -f *)", "Bash(*push --force-with-lease*)", "Bash(*push --mirror*)",
     "Bash(*push * +*)",
 ]
-# Spec 0.18 section 5.3 and 5.7: the always-ask list (push, deletes with no backup).
+# Spec 0.18 section 5.3 and 5.7: the always-ask list (push, deletes with no backup), as split by
+# spec 0.29 section 6.1: only `exec --push-gate` (a push to main, a branch deletion) asks.
+RETIRED_ASK = "Bash(*agent_env.py exec * push*)"
+PUSH_GATE_ASK = "Bash(*agent_env.py exec*--push-gate*)"
 ASK_RULES = [
-    "Bash(git push*)", "Bash(git -C * push*)", "Bash(*agent_env.py exec * push*)",
+    "Bash(git push*)", "Bash(git -C * push*)", PUSH_GATE_ASK,
     "Bash(rm -r*)", "Bash(rm -fr*)", "Bash(rm -Rf*)", "Bash(git clean*)", "Bash(git -C * clean*)",
     "Bash(git reset --hard*)", "Bash(git -C * reset --hard*)", "Bash(git checkout -- *)",
     "Bash(git restore*)", "Bash(git -C * restore*)", "Bash(git stash drop*)", "Bash(git stash clear*)",
@@ -2108,6 +2113,85 @@ class TestAgentSandbox(AgentEnvTest):
             self.assertEqual(env.get(TEAMS), "0")
         with self.subTest("attribution and the teams guard still set"):
             self.assertEqual(data.get("attribution"), AGENT_SETTINGS["attribution"])
+
+    # spec 0.29 criterion 1 --------------------------------------------------
+    def test_pg01_policy_splits_the_push_rule(self):
+        with open(POLICY, encoding="utf-8") as f:
+            perms = json.load(f)["permissions"]
+        ask = perms["ask"]
+        with self.subTest("the push-gate rule is in permissions.ask"):
+            self.assertIn(PUSH_GATE_ASK, ask)
+        with self.subTest("the retired broad rule is gone"):
+            self.assertNotIn(RETIRED_ASK, ask)
+        with self.subTest("the always-ask list is exactly ASK_RULES"):
+            self.assertEqual(sorted(ask), sorted(ASK_RULES))
+        with self.subTest("deny rules unchanged"):
+            self.assertEqual(sorted(perms["deny"]), sorted(DENY_TEMPLATE))
+
+    # spec 0.29 criterion 2 --------------------------------------------------
+    def test_pg02_claude_settings_removes_exactly_the_retired_ask_rule(self):
+        self.fresh_settings()
+        self.assertEqual(self.claude_settings().returncode, 0)
+        up_to_date = self.read_bytes(self.settings_path())
+        path = self.settings_path()
+
+        with self.subTest("a file without the retired rule: --check 0, a run changes nothing"):
+            self.assertEqual(self.claude_settings("--check").returncode, 0)
+            before = (self.read_bytes(path), os.stat(path).st_mtime_ns)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(path), os.stat(path).st_mtime_ns), before)
+            self.assertFalse(os.path.exists(path + ".bak"))
+
+        # The legacy state: an earlier run put the retired rule in, and the operator has own entries,
+        # including look-alikes that must survive (only the exact string is retired).
+        lookalikes = ["Bash(*agent_env.py exec * pushes*)", "Bash(*agent_env.py exec * push)",
+                      "Bash(npm publish*)"]
+        data = json.loads(up_to_date.decode("utf-8"))
+        data["permissions"]["ask"] = ([RETIRED_ASK] + [r for r in data["permissions"]["ask"] if r != RETIRED_ASK]
+                                        + lookalikes)
+        data["permissions"]["allow"].append("Read(./docs/**)")
+        data["permissions"]["deny"].append("Read(./private-notes/**)")
+        data["model"] = "example-model"
+        legacy = json.dumps(data, indent=2) + "\n"
+
+        with self.subTest("--check reports the retired rule (exit 1) and writes nothing"):
+            self.fresh_settings(legacy)
+            r = self.claude_settings("--check")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.read_bytes(path), legacy.encode("utf-8"))
+            self.assertFalse(os.path.exists(path + ".bak"))
+
+        with self.subTest("a run removes the retired rule and keeps every other entry"):
+            self.fresh_settings(legacy)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = self.settings()
+            ask = data["permissions"]["ask"]
+            self.assertNotIn(RETIRED_ASK, ask)
+            self.assertIn(PUSH_GATE_ASK, ask)
+            for rule in ASK_RULES + lookalikes:
+                self.assertIn(rule, ask)
+            self.assertEqual(len(ask), len(set(ask)), "duplicate ask rules")
+            self.assertIn("Read(./docs/**)", data["permissions"]["allow"])
+            self.assertIn("Read(./private-notes/**)", data["permissions"]["deny"])
+            self.assertEqual(data.get("model"), "example-model")
+            self.assertEqual(self.claude_settings("--check").returncode, 0)
+
+        with self.subTest("a second run changes no byte"):
+            before = (self.read_bytes(path), os.stat(path).st_mtime_ns)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.read_bytes(path), os.stat(path).st_mtime_ns), before)
+
+        with self.subTest("the retired string in permissions.allow or deny is not touched"):
+            data = json.loads(up_to_date.decode("utf-8"))
+            data["permissions"]["deny"].append(RETIRED_ASK)
+            text = json.dumps(data, indent=2) + "\n"
+            self.fresh_settings(text)
+            r = self.claude_settings()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(RETIRED_ASK, self.settings()["permissions"]["deny"])
 
     # 5 ---------------------------------------------------------------------
     def test_sb05_merge_safety(self):
@@ -3467,6 +3551,371 @@ class TestAgentSandbox(AgentEnvTest):
                 r = self.claude_settings()
                 self.assertEqual(r.returncode, 2, "%r in settings.json: %s" % (rule, r.stdout + r.stderr))
                 self.assertEqual(self.read_bytes(self.settings_path()), shared.encode("utf-8"))
+
+
+# ----- card 0.29: the narrowed push gate (specs/0.29-agents-own-merges.md section 6) ----------------
+
+ZERO = "0" * 40
+PUSH_BRANCH = "card/0.29-agents-own-merges"
+
+
+def load_agent_env():
+    """agent_env.py as a module (it has no import-time side effects)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agent_env_under_test", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class PushGateBase(AgentEnvTest):
+    """A fixture repository with a few branches, and a fresh `init` of the generated files."""
+
+    def commit_file(self, name):
+        write(os.path.join(self.repo, name), name + "\n")
+        self.git("-C", self.repo, "add", "-A")
+        self.git("-C", self.repo, "commit", "-q", "-m", "add " + name)
+        return self.head(self.repo)
+
+    def setUp(self):
+        super().setUp()
+        self.init_ok()
+        self.repo = self.make_repo("pg")
+        self.c1 = self.commit_file("a.txt")
+        for name in (PUSH_BRANCH, PUSH_BRANCH + "-v2", "card/0.30-other", "card/0.29-b2"):
+            self.git("-C", self.repo, "branch", name)
+        self.git("-C", self.repo, "checkout", "-q", "-b", "side")
+        self.c2 = self.commit_file("b.txt")
+        self.git("-C", self.repo, "checkout", "-q", "-b", "other", self.c1)
+        self.c3 = self.commit_file("c.txt")
+        self.git("-C", self.repo, "checkout", "-q", "main")
+
+
+class TestPushGrammar(PushGateBase):
+    """Spec 0.29 criteria 3 to 5, layer 1. Runs the tool in process with os.execvpe faked and the
+    agent liveness check faked, so it needs no socket and no network: what reaches execvpe is what git
+    would run."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod = load_agent_env()
+
+    def run_exec(self, *cmd, gate=None, card="0.29", agent="[architect]", environ=None):
+        """(exit code, stderr, execvpe mock) of `exec [--push-gate gate] -- cmd`."""
+        argv = ["exec", "--agent", agent, "--card", card, "--config", self.config, "--out", self.out]
+        if gate is not None:
+            argv += ["--push-gate", gate]
+        argv += ["--"] + list(cmd)
+        env = self.parent_env()
+        env.update(environ or {})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(self.mod, "agent_alive", return_value=True), \
+                mock.patch.object(self.mod.os, "execvpe") as ex, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = self.mod.main(argv)
+            except SystemExit as e:      # a usage error, such as an unknown option
+                code = e.code
+        return code, err.getvalue(), ex
+
+    def git_push(self, *push_args):
+        return ("git", "-C", self.repo, "push") + push_args
+
+    def assert_reaches(self, label, cmd, gate, expected_argv, want_gate, **kw):
+        code, err, ex = self.run_exec(*cmd, gate=gate, **kw)
+        self.assertEqual(ex.call_count, 1, "%s: execvpe was not called once (exit %r): %s" % (label, code, err))
+        name, argv, env = ex.call_args[0]
+        self.assertEqual(argv, expected_argv, label)
+        self.assertEqual(name, expected_argv[0], label)
+        self.assertEqual(env.get("STARLIGHT_PUSH_GATE"), want_gate,
+                         "%s: STARLIGHT_PUSH_GATE is not %r" % (label, want_gate))
+
+    def assert_refused(self, label, cmd, gate=None, **kw):
+        code, err, ex = self.run_exec(*cmd, gate=gate, **kw)
+        self.assertEqual(ex.call_count, 0, "%s: execvpe was called; the push was not refused" % label)
+        self.assertEqual(code, 125, "%s: exit %r, stderr %r" % (label, code, err))
+        self.assertTrue([l for l in err.splitlines() if l.startswith("agent_env: push refused:")],
+                        "%s: no 'agent_env: push refused:' line in %r" % (label, err))
+
+    # 3 ---------------------------------------------------------------------
+    def test_pg03_accepted_forms_are_rewritten_explicitly(self):
+        b = PUSH_BRANCH
+        R = self.repo
+        with self.subTest("card branch, no gate: explicit refspec, gate empty"):
+            self.assert_reaches("card", self.git_push("origin", b), None,
+                                ["git", "-C", R, "push", "origin", "refs/heads/%s:refs/heads/%s" % (b, b)], "")
+        with self.subTest("card branch with a -v<n> suffix"):
+            v = b + "-v2"
+            self.assert_reaches("card -v2", self.git_push("origin", v), None,
+                                ["git", "-C", R, "push", "origin", "refs/heads/%s:refs/heads/%s" % (v, v)], "")
+        with self.subTest("a numeric slug"):
+            self.git("-C", R, "branch", "card/0.29-2fa-x")
+            self.assert_reaches("slug", self.git_push("origin", "card/0.29-2fa-x"), None,
+                                ["git", "-C", R, "push", "origin",
+                                 "refs/heads/card/0.29-2fa-x:refs/heads/card/0.29-2fa-x"], "")
+        with self.subTest("<branch>:main with --push-gate main"):
+            self.assert_reaches("main", self.git_push("origin", b + ":main"), "main",
+                                ["git", "-C", R, "push", "origin", "refs/heads/%s:refs/heads/main" % b], "main")
+        with self.subTest("--delete <branch> with --push-gate delete, local branch not needed"):
+            gone = "card/0.29-already-deleted"
+            self.assert_reaches("delete", self.git_push("origin", "--delete", gone), "delete",
+                                ["git", "-C", R, "push", "origin", "--delete", "refs/heads/" + gone], "delete")
+        with self.subTest("a non-push git command passes unchanged"):
+            code, err, ex = self.run_exec("git", "-C", R, "status")
+            self.assertEqual(ex.call_count, 1, err)
+            self.assertEqual(ex.call_args[0][1], ["git", "-C", R, "status"])
+
+    # 4 ---------------------------------------------------------------------
+    def test_pg04_every_other_push_form_is_refused_before_git_runs(self):
+        b, R = PUSH_BRANCH, self.repo
+        p = self.git_push
+        cases = [
+            ("wrong card: another card's branch", p("origin", "card/0.30-other"), None, {}),
+            ("--card none can push no branch", p("origin", b), None, {"card": "none"}),
+            ("--card none, main with the gate", p("origin", b + ":main"), "main", {"card": "none"}),
+            ("main without the gate", p("origin", "main"), None, {}),
+            ("<branch>:main without the gate", p("origin", b + ":main"), None, {}),
+            ("main as the source, gate main", p("origin", "main:main"), "main", {}),
+            ("main alone, gate main", p("origin", "main"), "main", {}),
+            ("--delete main", p("origin", "--delete", "main"), "delete", {}),
+            ("--delete a branch without the gate", p("origin", "--delete", b), None, {}),
+            ("--all", p("--all", "origin"), None, {}),
+            ("--tags", p("--tags", "origin"), None, {}),
+            ("--mirror", p("--mirror", "origin"), None, {}),
+            ("--no-verify", p("--no-verify", "origin", b), None, {}),
+            ("-o", p("-o", "x", "origin", b), None, {}),
+            ("--force", p("--force", "origin", b), None, {}),
+            ("-f", p("-f", "origin", b), None, {}),
+            ("--force-with-lease", p("--force-with-lease", "origin", b), None, {}),
+            ("-d", p("-d", "origin", b), "delete", {}),
+            ("--repo", p("--repo=git@example.invalid:x/y.git", b), None, {}),
+            ("a plus refspec", p("origin", "+" + b), None, {}),
+            ("-c before push", ("git", "-c", "core.hooksPath=/dev/null", "-C", R, "push", "origin", b), None, {}),
+            ("another global option before push",
+             ("git", "--git-dir=" + os.path.join(R, ".git"), "push", "origin", b), None, {}),
+            ("a URL remote", p("git@example.invalid:x/y.git", b), None, {}),
+            ("another remote name", p("upstream", b), None, {}),
+            ("no refspec", p("origin"), None, {}),
+            ("HEAD", p("origin", "HEAD"), None, {}),
+            ("@", p("origin", "@"), None, {}),
+            ("a tag", p("origin", "v1.0"), None, {}),
+            ("a tag ref", p("origin", "refs/tags/v1.0"), None, {}),
+            ("two refspecs", p("origin", b, "card/0.29-b2"), None, {}),
+            ("a refspec to another remote branch", p("origin", b + ":other-branch"), None, {}),
+            ("an upper-case slug", p("origin", "card/0.29-UPPER"), None, {}),
+            ("an empty slug", p("origin", "card/0.29-"), None, {}),
+            ("a missing local branch", p("origin", "card/0.29-not-here"), None, {}),
+            ("a missing local branch with the main gate", p("origin", "card/0.29-not-here:main"), "main", {}),
+            ("a bad gate value", p("origin", b), "tag", {}),
+            ("a bad gate value on a main push", p("origin", b + ":main"), "all", {}),
+            ("the card form with a gate", p("origin", b), "main", {}),
+            ("the main form with gate delete", p("origin", b + ":main"), "delete", {}),
+            ("the delete form with gate main", p("origin", "--delete", b), "main", {}),
+            ("a gate on a non-push git command", ("git", "-C", R, "status"), "main", {}),
+            ("a gate on a non-git command", (sys.executable, "-c", "pass"), "delete", {}),
+            ("a non-git command with push in an argument", ("sh", "-c", "git -C %s push origin %s" % (R, b)),
+             None, {}),
+            ("a non-git command with push in an argument, with a gate",
+             ("sh", "-c", "git -C %s push origin %s:main" % (R, b)), "main", {}),
+            ("a script argument containing push", (sys.executable, "-c", "print('push')"), None, {}),
+        ]
+        for label, cmd, gate, kw in cases:
+            with self.subTest(label):
+                self.assert_refused(label, cmd, gate, **kw)
+
+    # 5 ---------------------------------------------------------------------
+    def test_pg05_an_inherited_push_gate_does_not_reach_the_child(self):
+        b = PUSH_BRANCH
+        for inherited in ("main", "delete"):
+            with self.subTest("a plain card push, inherited %s" % inherited):
+                code, err, ex = self.run_exec(*self.git_push("origin", b),
+                                              environ={"STARLIGHT_PUSH_GATE": inherited})
+                self.assertEqual(ex.call_count, 1, err)
+                self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE"), "")
+            with self.subTest("a non-push command, inherited %s" % inherited):
+                code, err, ex = self.run_exec("git", "-C", self.repo, "status",
+                                              environ={"STARLIGHT_PUSH_GATE": inherited})
+                self.assertEqual(ex.call_count, 1, err)
+                self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE", ""), "")
+        with self.subTest("an explicit gate wins over an inherited one"):
+            code, err, ex = self.run_exec(*self.git_push("origin", "--delete", b), gate="delete",
+                                          environ={"STARLIGHT_PUSH_GATE": "main"})
+            self.assertEqual(ex.call_count, 1, err)
+            self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE"), "delete")
+
+
+class TestPrePushHook(PushGateBase):
+    """Spec 0.29 criterion 6, layer 2: the generated pre-push chain, run against the scratch repository
+    with crafted stdin lines."""
+
+    CARD_REF = "refs/heads/" + PUSH_BRANCH
+    RECORD = "#!/bin/sh\ncat > %(seen)s\nexit %(code)d\n"
+
+    def hook(self, lines, gate="", card="0.29", repo_hook_exit=None):
+        """(exit code, stderr, what the repository's own pre-push hook read from stdin or None)."""
+        seen = os.path.join(self.world, "repo-hook-stdin")
+        if os.path.exists(seen):
+            os.remove(seen)
+        if repo_hook_exit is not None:
+            write(os.path.join(self.repo, ".git", "hooks", "pre-push"),
+                  self.RECORD % {"seen": shlex.quote(seen), "code": repo_hook_exit}, 0o755)
+        env = self.helper_env()
+        env.update({"STARLIGHT_AGENT": "[architect]", "STARLIGHT_CARD": card, "STARLIGHT_PUSH_GATE": gate})
+        stdin = "".join(l + "\n" for l in lines)
+        r = subprocess.run([os.path.join(self.out, "hooks", "pre-push"), "origin", "ssh://example.invalid/x.git"],
+                           input=stdin, cwd=self.repo, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+        got = None
+        if os.path.exists(seen):
+            with open(seen, encoding="utf-8") as f:
+                got = f.read()
+        return r.returncode, r.stderr, got
+
+    def line(self, local_ref, local_sha, remote_ref, remote_sha):
+        return "%s %s %s %s" % (local_ref, local_sha, remote_ref, remote_sha)
+
+    def assert_allowed(self, label, lines, gate="", **kw):
+        code, err, _ = self.hook(lines, gate=gate, **kw)
+        self.assertEqual(code, 0, "%s: refused (exit %d): %s" % (label, code, err))
+
+    def assert_refused(self, label, lines, gate="", **kw):
+        code, err, _ = self.hook(lines, gate=gate, **kw)
+        self.assertEqual(code, 1, "%s: exit %d, stderr %r" % (label, code, err))
+        self.assertTrue([l for l in err.splitlines() if l.startswith("agent_env: push refused (hook):")],
+                        "%s: no 'agent_env: push refused (hook):' line in %r" % (label, err))
+
+    def test_pg06_main_needs_the_main_gate_and_a_fast_forward(self):
+        main = "refs/heads/main"
+        with self.subTest("gate main, fast-forward: allowed"):
+            self.assert_allowed("ff", [self.line(self.CARD_REF, self.c2, main, self.c1)], "main")
+        with self.subTest("gate main, not a fast-forward: refused"):
+            self.assert_refused("non-ff", [self.line(self.CARD_REF, self.c3, main, self.c2)], "main")
+        with self.subTest("gate main, remote ahead of local: refused"):
+            self.assert_refused("behind", [self.line(self.CARD_REF, self.c1, main, self.c2)], "main")
+        with self.subTest("gate main, deleting main: refused"):
+            self.assert_refused("delete main", [self.line("(delete)", ZERO, main, self.c1)], "main")
+        with self.subTest("no gate: main refused"):
+            self.assert_refused("main, no gate", [self.line(self.CARD_REF, self.c2, main, self.c1)], "")
+        with self.subTest("gate delete: main refused"):
+            self.assert_refused("main, gate delete", [self.line(self.CARD_REF, self.c2, main, self.c1)], "delete")
+        with self.subTest("gate main: a card branch update is refused (the gate allows main only)"):
+            self.assert_refused("card ref, gate main",
+                                [self.line(self.CARD_REF, self.c2, self.CARD_REF, ZERO)], "main")
+
+    def test_pg06_deleting_needs_the_delete_gate_and_this_cards_branch(self):
+        with self.subTest("gate delete, this card's branch: allowed"):
+            self.assert_allowed("delete", [self.line("(delete)", ZERO, self.CARD_REF, self.c2)], "delete")
+        with self.subTest("gate delete, a -v2 branch of this card: allowed"):
+            self.assert_allowed("delete v2", [self.line("(delete)", ZERO, self.CARD_REF + "-v2", self.c2)],
+                                "delete")
+        with self.subTest("gate delete, another card's branch: refused"):
+            self.assert_refused("delete other card",
+                                [self.line("(delete)", ZERO, "refs/heads/card/0.30-other", self.c2)], "delete")
+        with self.subTest("gate delete, a branch that is not a card branch: refused"):
+            self.assert_refused("delete side", [self.line("(delete)", ZERO, "refs/heads/side", self.c2)],
+                                "delete")
+        with self.subTest("gate delete, a tag: refused"):
+            self.assert_refused("delete tag", [self.line("(delete)", ZERO, "refs/tags/v1", self.c2)], "delete")
+        with self.subTest("no gate, a deletion: refused"):
+            self.assert_refused("delete, no gate", [self.line("(delete)", ZERO, self.CARD_REF, self.c2)], "")
+        with self.subTest("gate main, a deletion: refused"):
+            self.assert_refused("delete, gate main", [self.line("(delete)", ZERO, self.CARD_REF, self.c2)], "main")
+
+    def test_pg06_everything_else_needs_an_empty_gate_and_this_cards_branch(self):
+        with self.subTest("no gate, this card's branch: allowed"):
+            self.assert_allowed("card", [self.line(self.CARD_REF, self.c2, self.CARD_REF, ZERO)], "")
+        with self.subTest("no gate, an update of a card branch: allowed (the server owns history rules)"):
+            self.assert_allowed("card update", [self.line(self.CARD_REF, self.c3, self.CARD_REF, self.c2)], "")
+        with self.subTest("no gate, another card's branch: refused"):
+            self.assert_refused("other card", [self.line("refs/heads/x", self.c2, "refs/heads/card/0.30-other",
+                                                         ZERO)], "")
+        with self.subTest("no gate, a branch that is not a card branch: refused"):
+            self.assert_refused("side", [self.line("refs/heads/side", self.c2, "refs/heads/side", ZERO)], "")
+        with self.subTest("no gate, a tag: refused"):
+            self.assert_refused("tag", [self.line("refs/tags/v1", self.c2, "refs/tags/v1", ZERO)], "")
+
+    def test_pg06_every_update_line_is_checked(self):
+        good = self.line(self.CARD_REF, self.c2, self.CARD_REF, ZERO)
+        bad = self.line("refs/heads/side", self.c2, "refs/heads/side", ZERO)
+        with self.subTest("two good lines: allowed"):
+            self.assert_allowed("both", [good, self.line(self.CARD_REF + "-v2", self.c2, self.CARD_REF + "-v2",
+                                                         ZERO)])
+        with self.subTest("a good line then a bad one: refused"):
+            self.assert_refused("good then bad", [good, bad])
+        with self.subTest("a bad line then a good one: refused"):
+            self.assert_refused("bad then good", [bad, good])
+        with self.subTest("no update lines: allowed"):
+            self.assert_allowed("nothing to push", [])
+
+    def test_pg06_the_repository_hook_still_runs_with_the_full_stdin(self):
+        good = [self.line(self.CARD_REF, self.c2, self.CARD_REF, ZERO),
+                self.line(self.CARD_REF + "-v2", self.c2, self.CARD_REF + "-v2", ZERO)]
+        with self.subTest("the repository hook gets every line, and the push is allowed"):
+            code, err, seen = self.hook(good, repo_hook_exit=0)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(seen, "".join(l + "\n" for l in good))
+        with self.subTest("the agent check still sees every line after the repository hook read stdin"):
+            bad = self.line("refs/heads/side", self.c2, "refs/heads/side", ZERO)
+            code, err, seen = self.hook([good[0], bad], repo_hook_exit=0)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(seen, good[0] + "\n" + bad + "\n")
+        with self.subTest("a failing repository hook still blocks the push"):
+            code, err, _ = self.hook(good, repo_hook_exit=3)
+            self.assertNotEqual(code, 0)
+
+
+class TestPushGateThroughExec(PushGateBase):
+    """Spec 0.29 layers 1 and 2 end to end, against a local bare repository (no network). Needs the
+    fixture ssh-agent, so it skips inside the sandbox like the other exec tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.ensure_agent()
+        self.bare = os.path.join(self.world, "origin.git")
+        self.git("init", "--bare", "-q", "-b", "main", self.bare)
+        self.git("-C", self.repo, "remote", "add", "origin", self.bare)
+        self.git("-C", self.repo, "push", "-q", "origin", "main")
+
+    def remote_head(self, ref):
+        r = self.git("-C", self.bare, "rev-parse", "-q", "--verify", ref, check=False)
+        return r.stdout.strip() or None
+
+    def run_exec_cmd(self, *cmd, gate=None, card="0.29"):
+        argv = ["exec", "--agent", "[architect]", "--card", card, "--config", self.config, "--out", self.out]
+        if gate is not None:
+            argv += ["--push-gate", gate]
+        return self.run_tool(*argv, "--", *cmd)
+
+    def exec_push(self, *push_args, gate=None):
+        return self.run_exec_cmd("git", "-C", self.repo, "push", *push_args, gate=gate)
+
+    def test_pg06_card_push_main_fast_forward_and_delete(self):
+        b = PUSH_BRANCH
+        self.git("-C", self.repo, "checkout", "-q", b)
+        c4 = self.commit_file("d.txt")
+        self.git("-C", self.repo, "checkout", "-q", "main")
+        with self.subTest("the card form pushes the branch and leaves main"):
+            r = self.exec_push("origin", b)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.remote_head("refs/heads/" + b), c4)
+            self.assertEqual(self.remote_head("refs/heads/main"), self.c1)
+        with self.subTest("the main form without the gate is refused and main stays"):
+            r = self.exec_push("origin", b + ":main")
+            self.assertEqual(r.returncode, 125, r.stderr)
+            self.assertEqual(self.remote_head("refs/heads/main"), self.c1)
+        with self.subTest("the main form with the gate fast-forwards main"):
+            r = self.exec_push("origin", b + ":main", gate="main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.remote_head("refs/heads/main"), c4)
+        with self.subTest("the hook refuses a push that slipped past the grammar (obfuscated sh -c)"):
+            r = self.run_exec_cmd("sh", "-c", "git -C %s pu''sh origin side:refs/heads/main" % shlex.quote(self.repo))
+            self.assertNotEqual(r.returncode, 0, "an ungated push to main was accepted")
+            self.assertEqual(self.remote_head("refs/heads/main"), c4)
+        with self.subTest("the delete form with the gate deletes the branch"):
+            r = self.exec_push("origin", "--delete", b, gate="delete")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNone(self.remote_head("refs/heads/" + b))
+            self.assertEqual(self.remote_head("refs/heads/main"), c4)
 
 
 if __name__ == "__main__":

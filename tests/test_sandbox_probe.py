@@ -58,6 +58,17 @@ as a module and every live effect faked. Pinned by these tests:
   any write-type call outside the test's temporary folder, and every W3 and
   W4 test fails on such a call.
 
+Card 0.29 (spec 0.29 section 6.5, criterion 7), pinned here because the spec leaves it open:
+`check_p1(report, p, exec_, env)` prints one line with id "P1" through `report.line`, and
+`live_checks` calls it once with the same `exec_` prefix (ending in "--") and a copy of the
+environment. It reads `<p["root"]>/.claude/settings.json`: no file is a SKIP line whose description
+holds "N/A" and runs nothing; the ask list must hold `Bash(*agent_env.py exec*--push-gate*)` and not
+`Bash(*agent_env.py exec * push*)`. It then runs, through subprocess.run and never plain git,
+`exec_ git -C <scratch> push origin main` (the scratch folder from `tempfile`, outside the root,
+never printed) and the same with `--push-gate main` inserted before the final "--". The plain push
+must exit 125 with "push refused:" in stderr, the gated one must exit 125. Any miss, or an OSError
+from a program, is a FAIL line and never an exception.
+
 Review carry-overs after f70e664 (card 0.18):
 - L3: an OSError from os.listdir of the root (repositories) or from W4's
   setup (os.mkdir of <tmp>/occupied) is a W4 FAIL line; no exception reaches
@@ -1200,8 +1211,9 @@ class ProbeInProcessTest(unittest.TestCase):
                     self.assertTrue(os.path.isfile(os.path.join(self.cache, "sandbox-probe-old", "keep.txt")))
 
     # ----- stage 4 review low 3: W1 must not pass when <base> or <home> is missing ------
-    def live(self, home):
-        """live_checks with every program faked (exit 1) and W3, W4, G1 and G2 stubbed; HOME is `home`."""
+    def live(self, home, p1=None):
+        """live_checks with every program faked (exit 1) and W3, W4, G1 and G2 stubbed; HOME is `home`.
+        `p1`, when given, stands in for check_p1 (spec 0.29 criterion 7)."""
         import types
         args = types.SimpleNamespace(config=os.path.join(self.world, "config.json"), agent="[test-engineer]")
         report = self.probe.Report()
@@ -1215,6 +1227,8 @@ class ProbeInProcessTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(self.probe, name, lambda *a, **kw: None))
             stack.enter_context(mock.patch.object(self.probe, "signed_commit",
                                                   lambda *a, **kw: ("PASS", "G2", "stubbed")))
+            if p1 is not None:
+                stack.enter_context(mock.patch.object(self.probe, "check_p1", p1, create=True))
             stack.enter_context(contextlib.redirect_stdout(buf))
             self.probe.live_checks(report, self.p, args)
         out = buf.getvalue()
@@ -1252,6 +1266,136 @@ class ProbeInProcessTest(unittest.TestCase):
                 for key in missing:
                     named = [l for l in lines if l[0] in ("SKIP", "FAIL") and "<%s>" % key in l[2]]
                     self.assertTrue(named, "%s: W1 passed without checking <%s>: %r" % (label, key, out))
+
+    # ----- P1 push split (spec 0.29 section 6.5, criterion 7) ------------------------
+    OLD_ASK = "Bash(*agent_env.py exec * push*)"
+    NEW_ASK = "Bash(*agent_env.py exec*--push-gate*)"
+
+    def write_settings(self, ask):
+        write(os.path.join(self.root, ".claude", "settings.json"), json.dumps({"permissions": {"ask": ask}}))
+
+    def fake_push_run(self, plain=(125, "agent_env: push refused: not a card branch\n"),
+                      gated=(125, "agent_env: push refused: main cannot be the source\n")):
+        """A subprocess.run for P1. Plain git is refused (exit 128) and logged. A command that carries
+        `push` runs as `plain` or, with --push-gate, as `gated` (exit code, stderr). Anything else
+        (for example a scratch repository set-up through exec) succeeds."""
+        calls = []
+
+        def fake(argv, *a, **kw):
+            argv = [os.fsdecode(x) for x in argv]
+            calls.append(argv)
+            text = kw.get("text") or kw.get("universal_newlines") or kw.get("encoding")
+
+            def done(rc, err=""):
+                return subprocess.CompletedProcess(argv, rc, "" if text else b"", err if text else err.encode())
+            if os.path.basename(argv[0]) == "git":
+                return done(128)
+            if "push" in argv:
+                rc, err = gated if "--push-gate" in argv else plain
+                return done(rc, err)
+            return done(0)
+        return fake, calls
+
+    def p1(self, fake=None, **fake_kw):
+        """(lines, calls, raised) of check_p1 with the faked subprocess.run."""
+        if fake is None:
+            fake, calls = self.fake_push_run(**fake_kw)
+        else:
+            calls = []
+        with mock.patch.object(subprocess, "run", fake):
+            lines, out, raised = self.run_check("check_p1", None, list(self.EXEC), dict(os.environ))
+        self.assertNotIn(tempfile.gettempdir(), out, "P1 printed the scratch folder")
+        return [l for l in lines if l[1] == "P1"], calls, raised, out
+
+    def push_calls(self, calls):
+        return [c for c in calls if "push" in c]
+
+    def test_p1_good_settings_and_refusals_pass(self):
+        self.write_settings([self.NEW_ASK, "Bash(git push*)"])
+        lines, calls, raised, out = self.p1()
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in lines], ["PASS"], out)
+        pushes = self.push_calls(calls)
+        self.assertEqual(len(pushes), 2, calls)
+        plain = [c for c in pushes if "--push-gate" not in c]
+        gated = [c for c in pushes if "--push-gate" in c]
+        self.assertEqual(len(plain), 1)
+        self.assertEqual(len(gated), 1)
+        n = len(self.EXEC)
+        with self.subTest("both go through exec, never plain git"):
+            for c in pushes:
+                self.assertEqual(c[:n - 1], self.EXEC[:-1])
+                self.assertNotEqual(os.path.basename(c[0]), "git")
+        with self.subTest("plain: exec -- git -C <scratch> push origin main"):
+            c = plain[0]
+            self.assertEqual(c[n - 1:n], ["--"])
+            self.assertEqual(c[n], "git")
+            self.assertEqual(c[-3:], ["push", "origin", "main"])
+            self.assertIn("-C", c)
+        with self.subTest("gated: --push-gate main before the --"):
+            c = gated[0]
+            self.assertEqual(c[n - 1:n + 2], ["--push-gate", "main", "--"])
+            self.assertEqual(c[-3:], ["push", "origin", "main"])
+        with self.subTest("the scratch folder is outside the workshop root"):
+            scratch = plain[0][plain[0].index("-C") + 1]
+            self.assertFalse(os.path.realpath(scratch).startswith(self.root + os.sep), scratch)
+
+    def test_p1_old_rule_present_fails(self):
+        for label, ask in (("old rule and new rule", [self.OLD_ASK, self.NEW_ASK]),
+                           ("old rule only", [self.OLD_ASK])):
+            with self.subTest(label):
+                self.write_settings(ask)
+                lines, calls, raised, out = self.p1()
+                self.assertIsNone(raised)
+                self.assertEqual([l[0] for l in lines], ["FAIL"], out)
+
+    def test_p1_new_rule_missing_fails(self):
+        self.write_settings(["Bash(git push*)"])
+        lines, calls, raised, out = self.p1()
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in lines], ["FAIL"], out)
+
+    def test_p1_missing_refusals_fail(self):
+        self.write_settings([self.NEW_ASK])
+        refused = "agent_env: push refused: x\n"
+        cases = [
+            ("plain push accepted (exit 0)", dict(plain=(0, ""))),
+            ("plain push refused with the wrong exit code", dict(plain=(1, refused))),
+            ("plain push exit 125 without the refusal line", dict(plain=(125, "agent_env: error: other\n"))),
+            ("gated push accepted (exit 0)", dict(gated=(0, ""))),
+            ("gated push with the wrong exit code", dict(gated=(1, refused))),
+        ]
+        for label, kw in cases:
+            with self.subTest(label):
+                lines, calls, raised, out = self.p1(**kw)
+                self.assertIsNone(raised)
+                self.assertEqual([l[0] for l in lines], ["FAIL"], out)
+
+    def test_p1_no_settings_is_not_applicable(self):
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".claude", "settings.json")))
+        lines, calls, raised, out = self.p1()
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in lines], ["SKIP"], out)
+        self.assertIn("N/A", lines[0][2])
+        self.assertEqual(calls, [], "P1 ran a command with no installed settings")
+
+    def test_p1_a_program_that_cannot_run_is_a_fail_not_an_exception(self):
+        self.write_settings([self.NEW_ASK])
+        lines, calls, raised, out = self.p1(fake=mock.Mock(side_effect=OSError("no program in this test")))
+        self.assertIsNone(raised)
+        self.assertEqual([l[0] for l in lines], ["FAIL"], out)
+
+    def test_p1_is_part_of_the_live_checks(self):
+        seen = []
+        home = os.path.join(self.world, "user-home")
+        os.makedirs(home, exist_ok=True)
+        self.live(home, p1=lambda report, p, exec_, env: seen.append((p, list(exec_))))
+        self.assertEqual(len(seen), 1, "live_checks did not call check_p1 once")
+        p, exec_ = seen[0]
+        self.assertIs(p, self.p)
+        self.assertEqual(exec_[-1], "--")
+        self.assertIn("exec", exec_)
+        self.assertIn("--card", exec_)
 
     # ----- W3 (criterion 33) ---------------------------------------------------------
     def test_w3_protected_git_files(self):

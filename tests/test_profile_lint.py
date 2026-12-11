@@ -76,6 +76,23 @@ INTERVIEW_PHRASE = "recommended answer"
 INTERVIEW_PROFILES = ("chief-of-staff", "recruiter", "product-manager")
 INTERVIEW_LINE = "Ask the operator one question at a time, each with a recommended answer."
 
+# Card 0.29 (spec 0.29 criteria 8 to 11). Phrases are matched case-insensitively, outside code fences.
+RELEASE_PHRASES = ("fast-forward", "never force-push", "merge commit", "only agent that moves `main`")
+QA_FORBIDDEN = ("merges PRs", "Merge approved PRs")
+QA_REQUIRED = "never moves main"
+COS_PHRASES = ("`[release-operations]` for the merge", "never to the operator")
+MERGING_HEADING = "### Merging into main"
+AFTER_HEADING = "### After a card is merged"
+MERGING_PHRASES = ("the operator never merges", "--push-gate main")
+RELEASE_BODY = ("It is the only agent that moves `main`. Fast-forward only. It never makes a merge commit. "
+                "Never force-push.")
+QA_BODY = "Builds the release candidate on a throwaway integration branch; it never moves main."
+COS_MERGE = ("When every gate has passed, route the card to `[release-operations]` for the merge, "
+             "never to the operator.")
+MERGING_BODY = ("The operator never merges. Run: python3 claude-library/tools/agent_env.py exec "
+                "--push-gate main --agent '[release-operations]' --card <id> -- git -C <repo> push "
+                "origin <branch>:main")
+
 
 # ---------------------------------------------------------------- fixtures
 
@@ -109,7 +126,17 @@ SHELL_ITEM = (
 )
 
 
-def playbook(section2_item5=None, section4_extra=None, section5_extra=""):
+def section6(merging=MERGING_BODY, order="merging-first"):
+    merging_part = MERGING_HEADING + "\n\n" + merging + "\n"
+    after_part = AFTER_HEADING + "\n\n1. Delete the branch.\n"
+    if order == "merging-first":
+        return "Only with approval.\n\n" + merging_part + "\n" + after_part
+    if order == "after-first":
+        return "Only with approval.\n\n" + after_part + "\n" + merging_part
+    return "Only with approval.\n\n" + after_part   # no merging subsection
+
+
+def playbook(section2_item5=None, section4_extra=None, section5_extra="", section6_text=None):
     item5 = item5_block() if section2_item5 is None else section2_item5
     extra4 = SHELL_ITEM if section4_extra is None else section4_extra
     return (
@@ -146,7 +173,7 @@ def playbook(section2_item5=None, section4_extra=None, section5_extra=""):
         "\n"
         "## 6. Pushing\n"
         "\n"
-        "Only with approval.\n" % (item5, extra4, section5_extra)
+        "%s" % (item5, extra4, section5_extra, section6() if section6_text is None else section6_text)
     )
 
 
@@ -237,8 +264,12 @@ class FixtureLibrary(unittest.TestCase):
         self.profiles = {
             "chief-of-staff": profile("chief-of-staff", "Read, Grep, Glob, Bash",
                                       POINTER + "\n\n## Status report\n\n" + status_block()
-                                      + "\n\n" + INTERVIEW_LINE),
+                                      + "\n\n" + INTERVIEW_LINE + "\n\n" + COS_MERGE),
             "shell-user": profile("shell-user", "Read, Grep, Glob, Write, Edit, Bash", POINTER),
+            "release-operations": profile("release-operations", "Read, Grep, Glob, Bash",
+                                          POINTER + "\n\n" + RELEASE_BODY),
+            "quality-assurance": profile("quality-assurance", "Read, Grep, Glob, Bash",
+                                         POINTER + "\n\n" + QA_BODY),
             "no-shell": profile("no-shell", "Read, Grep, Glob, Write, Edit", "Writes prose only."),
             "recruiter": profile("recruiter", "Read, Grep, Glob, Write, Edit", INTERVIEW_LINE),
             "product-manager": profile("product-manager", "Read, Grep, Glob, Write, Edit", INTERVIEW_LINE),
@@ -425,6 +456,103 @@ class FixtureLibrary(unittest.TestCase):
         self.assertClean(self.lint())
 
 
+    # (e) card 0.29: agents own merges (spec 0.29 criteria 8 to 11)
+
+    def test_g01_release_operations_missing_each_phrase_fails(self):
+        for phrase in RELEASE_PHRASES:
+            with self.subTest(phrase):
+                body = RELEASE_BODY.replace(phrase, "xxxx").replace(phrase.capitalize(), "Xxxx")
+                body = body.replace("Fast-forward", "Xxxx") if phrase == "fast-forward" else body
+                body = body.replace("Never force-push", "Xxxx") if phrase == "never force-push" else body
+                body = body.replace("only agent that moves `main`", "xxxx") if phrase.startswith("only") else body
+                self.assertNotIn(phrase, body.lower())
+                self.profiles["release-operations"] = profile("release-operations", "Read, Grep, Glob, Bash",
+                                                              POINTER + "\n\n" + body)
+                self.assertProblem(self.lint(), "agents/release-operations.md", phrase)
+
+    def test_g02_release_operations_phrases_are_case_insensitive(self):
+        body = RELEASE_BODY.upper()
+        self.profiles["release-operations"] = profile("release-operations", "Read, Grep, Glob, Bash",
+                                                      POINTER + "\n\n" + body)
+        self.assertClean(self.lint())
+
+    def test_g03_release_operations_phrases_inside_a_code_fence_do_not_count(self):
+        fenced = "```\n" + RELEASE_BODY + "\n```"
+        self.profiles["release-operations"] = profile("release-operations", "Read, Grep, Glob, Bash",
+                                                      POINTER + "\n\n" + fenced)
+        r = self.lint()
+        self.assertProblem(r, "agents/release-operations.md")
+        for phrase in RELEASE_PHRASES:
+            self.assertIn(phrase, r.stdout)
+
+    def test_g04_missing_release_operations_profile_is_a_problem(self):
+        del self.profiles["release-operations"]
+        self.assertProblem(self.lint(), "agents/release-operations.md")
+
+    def test_g05_quality_assurance_forbidden_wording_fails(self):
+        for phrase in QA_FORBIDDEN:
+            with self.subTest(phrase):
+                self.profiles["quality-assurance"] = profile("quality-assurance", "Read, Grep, Glob, Bash",
+                                                             POINTER + "\n\n" + QA_BODY + " It " + phrase + ".")
+                self.assertProblem(self.lint(), "agents/quality-assurance.md", phrase)
+
+    def test_g06_quality_assurance_forbidden_wording_is_case_insensitive(self):
+        self.profiles["quality-assurance"] = profile("quality-assurance", "Read, Grep, Glob, Bash",
+                                                     POINTER + "\n\n" + QA_BODY + " It MERGES PRS.")
+        self.assertProblem(self.lint(), "agents/quality-assurance.md", "merges PRs")
+
+    def test_g07_quality_assurance_without_never_moves_main_fails(self):
+        self.profiles["quality-assurance"] = profile("quality-assurance", "Read, Grep, Glob, Bash",
+                                                     POINTER + "\n\nBuilds the release candidate.")
+        self.assertProblem(self.lint(), "agents/quality-assurance.md", QA_REQUIRED)
+
+    def test_g08_missing_quality_assurance_profile_is_a_problem(self):
+        del self.profiles["quality-assurance"]
+        self.assertProblem(self.lint(), "agents/quality-assurance.md")
+
+    def test_g09_chief_of_staff_missing_each_merge_phrase_fails(self):
+        for phrase in COS_PHRASES:
+            with self.subTest(phrase):
+                cos = self.profiles["chief-of-staff"]
+                self.profiles["chief-of-staff"] = cos.replace(phrase, "xxxx")
+                self.assertNotIn(phrase, self.profiles["chief-of-staff"])
+                self.assertProblem(self.lint(), "agents/chief-of-staff.md", phrase)
+                self.profiles["chief-of-staff"] = cos
+
+    def test_h01_playbook_without_merging_heading_fails(self):
+        self.playbook = playbook(section6_text=section6(order="none"))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Merging into main")
+
+    def test_h02_merging_heading_after_the_after_merged_heading_fails(self):
+        self.playbook = playbook(section6_text=section6(order="after-first"))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Merging into main")
+
+    def test_h03_merging_subsection_missing_each_phrase_fails(self):
+        for phrase in MERGING_PHRASES:
+            with self.subTest(phrase):
+                self.playbook = playbook(section6_text=section6(merging=MERGING_BODY.replace(
+                    phrase, "xxxx").replace(phrase.capitalize(), "Xxxx")))
+                self.assertProblem(self.lint(), "PLAYBOOK.md", phrase)
+
+    def test_h04_phrases_in_another_subsection_do_not_count(self):
+        text = section6(merging="Nothing to see here.") + "\n" + MERGING_BODY + "\n"
+        self.playbook = playbook(section6_text=text)
+        r = self.lint()
+        self.assertProblem(r, "PLAYBOOK.md")
+        for phrase in MERGING_PHRASES:
+            self.assertIn(phrase, r.stdout)
+
+    def test_h05_merging_phrases_may_start_a_sentence(self):
+        self.playbook = playbook(section6_text=section6())     # "The operator never merges." is capitalised
+        self.assertClean(self.lint())
+
+    def test_h06_merging_heading_in_a_code_fence_does_not_count(self):
+        text = "Only with approval.\n\n```\n" + MERGING_HEADING + "\n" + MERGING_BODY + "\n```\n\n" \
+            + AFTER_HEADING + "\n\n1. Delete the branch.\n"
+        self.playbook = playbook(section6_text=text)
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "Merging into main")
+
+
 # ---------------------------------------------------------------- helper self-tests
 
 class Helpers(unittest.TestCase):
@@ -499,6 +627,42 @@ class LiveLibrary(unittest.TestCase):
         text = self.read(os.path.join("agents", "chief-of-staff.md"))
         missing = [m for m in MARKERS if m not in text]
         self.assertEqual(missing, [], "chief-of-staff.md lacks status markers")
+
+    # card 0.29: the real files carry the merge rules (spec 0.29 criteria 8 to 11)
+
+    @staticmethod
+    def prose(text):
+        out, fence = [], False
+        for line in text.splitlines():
+            if line.strip().startswith("```"):
+                fence = not fence
+            elif not fence:
+                out.append(line)
+        return "\n".join(out).lower()
+
+    def test_live08_release_operations_owns_the_merge(self):
+        text = self.prose(self.read(os.path.join("agents", "release-operations.md")))
+        missing = [x for x in RELEASE_PHRASES if x.lower() not in text]
+        self.assertEqual(missing, [], "release-operations.md lacks the merge rules")
+
+    def test_live09_quality_assurance_no_longer_merges(self):
+        text = self.prose(self.read(os.path.join("agents", "quality-assurance.md")))
+        self.assertEqual([x for x in QA_FORBIDDEN if x.lower() in text], [], "quality-assurance.md still merges")
+        self.assertIn(QA_REQUIRED, text)
+
+    def test_live10_chief_of_staff_routes_the_merge_to_release_operations(self):
+        text = self.prose(self.read(os.path.join("agents", "chief-of-staff.md")))
+        self.assertEqual([x for x in COS_PHRASES if x.lower() not in text], [])
+
+    def test_live11_playbook_has_the_merging_subsection(self):
+        text = self.read("PLAYBOOK.md")
+        sec = section(text, 6)
+        self.assertIn(MERGING_HEADING, sec, "PLAYBOOK section 6 has no '### Merging into main'")
+        self.assertIn(AFTER_HEADING, sec)
+        self.assertLess(sec.index(MERGING_HEADING), sec.index(AFTER_HEADING))
+        body = sec[sec.index(MERGING_HEADING) + len(MERGING_HEADING):sec.index(AFTER_HEADING)].lower()
+        for phrase in MERGING_PHRASES:
+            self.assertIn(phrase, body)
 
 
 if __name__ == "__main__":
