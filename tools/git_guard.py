@@ -32,8 +32,11 @@ the record. A failed check means: stop, do not start the session or run git ther
 Both commands also check invariants (spec 0.18 5.4.2), on every run, which make check exit 1 and record
 exit 2: a nested .git or a .gitmodules anywhere in a work tree; a gitlink or a .git/.gitmodules path in
 .git/index (parsed read-only: versions 2 to 4, a split index fails closed); info/grafts,
-objects/info/alternates, replace refs and .git/config.worktree; a nested .git, a bare-shaped folder
-(HEAD, objects and refs) or a symlink leaving the root or into a top .git anywhere below the root. The
+objects/info/alternates, replace refs and .git/config.worktree; an operation in progress in .git
+(rebase-merge, rebase-apply, sequencer, MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD, BISECT_LOG); a GIT_*
+variable that redirects git set in the guard's own environment (the value is never printed); a nested
+.git, a bare-shaped folder (HEAD with objects and refs, or HEAD with commondir, which is never read) or a
+symlink leaving the root or into a top .git anywhere below the root. The
 walks never follow a symlink and stop at MAX_DEPTH or MAX_ENTRIES with a finding. Every run that walked
 ends with `walked <n> entries in <s> s`.
 
@@ -55,6 +58,16 @@ RECORD = os.path.join(HERE, "git-guard.json")
 ROOT_NAMES = (".git", "head")             # compared after str.casefold()
 GIT_NAMES = ("commondir", "modules", "config.worktree")   # compared after fold()
 ROOT_LABEL = "workshop root"
+# Spec 0.18 5.4.2 item 7: matched exactly, case-sensitive, as git reads them.
+ENV_NAMES = frozenset((
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+    "GIT_CEILING_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE"))
+ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+# Spec 0.18 5.4.2 item 8: in .git, compared after fold(); printed as spelled here.
+OPERATIONS = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+              "BISECT_LOG")
 
 # Spec 0.18 section 5.4.2 (fourth amendment). Changing these is a reviewed change.
 MAX_DEPTH = 64                  # folder levels below <root>
@@ -403,6 +416,32 @@ def history_findings(name, git):
     return lines
 
 
+# ----- 5.4.2 item 8: in-progress operation state --------------------------------------------------------
+
+def operation_findings(name, git):
+    """One line per in-progress operation in .git (lstat, or a folded name in the .git listing), spelled
+    as OPERATIONS spells it. Nothing in them is read."""
+    label = shown(name)
+    try:
+        listed = {fold(n) for n in os.listdir(git)}
+        lines = []
+        for op in OPERATIONS:
+            if fold(op) in listed or lstat_or_none(os.path.join(git, op)) is not None:
+                lines.append("%s: operation in progress: %s" % (label, op))
+        return lines
+    except OSError as e:
+        return ["%s: cannot read: .git (%s)" % (label, type(e).__name__)]
+
+
+# ----- 5.4.2 item 7: GIT_* variables in the guard's own environment -------------------------------------
+
+def environment_findings():
+    """`environment sets <NAME>` for each listed variable present, sorted; the value is never used."""
+    found = [n for n in os.environ
+             if n in ENV_NAMES or any(n.startswith(p) for p in ENV_PREFIXES)]
+    return ["environment sets %s" % shown(n) for n in sorted(found)]
+
+
 # ----- 5.4.2 items 1, 4, 5 and 6: the walks ------------------------------------------------------------
 
 def parts_of(path):
@@ -445,6 +484,7 @@ class Walker:
         git = os.path.join(self.root, name, ".git")
         self.findings += index_findings(name, git)
         self.findings += history_findings(name, git)
+        self.findings += operation_findings(name, git)
         self.folder(os.path.join(self.root, name), [name], name)
 
     def folder(self, path, parts, repo):
@@ -487,7 +527,8 @@ class Walker:
                     below.append((full, child))
             except OSError as e:
                 self.add(repo, child, "cannot read: %s", e)
-        if {"head", "objects", "refs"} <= names:
+        # Item 5: HEAD with objects and refs, or HEAD with commondir (never read or followed).
+        if "head" in names and ({"objects", "refs"} <= names or "commondir" in names):
             self.findings.append("bare-shaped folder: %s" % shown("/".join(parts) or "."))
         for full, child in below:
             if self.stopped:
@@ -568,6 +609,7 @@ def cmd_record(names):
     reason = root_entry(root)
     if reason:
         problems.append("%s: %s" % (ROOT_LABEL, reason))
+    problems += environment_findings()
     repos, bad = repositories(root)
     problems += ["%s: .git is not a folder" % shown(n) for n in bad]
     for n in names:
@@ -612,6 +654,7 @@ def cmd_check(names):
     reason = root_entry(root)
     if reason:
         lines.append("%s: %s" % (ROOT_LABEL, reason))
+    lines += environment_findings()
     try:
         record = load_record()
         repos, bad = repositories(root)

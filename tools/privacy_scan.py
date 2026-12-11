@@ -13,7 +13,8 @@ the scan denylist in the secrets file, your global git name and email, your macO
 and this Mac's name. Commit messages are checked separately for format and AI attribution lines. Private values are read at run time and are never printed or stored. gitleaks runs too,
 when it is installed. Exit code 0 means clean; anything else means do not commit: 1 a finding; 2 a usage
 error, or the file list or a listed file cannot be read (never a silent CLEAN), or the --history pass did
-not run or scanned nothing (gitleaks missing, .git not a folder, 0 commits scanned, an error line); 3 a
+not run or did not scan every commit (gitleaks missing, .git not a folder, a shallow repository, a commit
+count different from git rev-list --all --count, an error line); 3 a
 private source is unreadable and there is no digest. Without --history a missing gitleaks is a SKIP.
 --help prints this text.
 
@@ -411,6 +412,7 @@ def main():
 
 SUMMARY = re.compile(r"\b(\d+) commits? scanned")
 LOG_ERROR = re.compile(r"\b(ERR|FTL)\b")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")   # gitleaks colours its log even through a pipe
 
 
 def history_pass(repo, gitleaks):
@@ -427,6 +429,16 @@ def history_pass(repo, gitleaks):
         pass
     if st is None or not stat.S_ISDIR(st.st_mode):
         raise ScanError("gitleaks history scan did not run: .git is not a folder")
+    failed = "gitleaks history scan failed: %s"
+    try:
+        os.lstat(os.path.join(repo, ".git", "shallow"))
+        shallow = True      # commits missing from both counts: never start gitleaks
+    except FileNotFoundError:
+        shallow = False
+    except OSError:
+        raise ScanError("gitleaks history scan did not run: cannot check .git/shallow")
+    if shallow:
+        raise ScanError(failed % "shallow repository")
     env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     try:
         r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True,
@@ -438,27 +450,23 @@ def history_pass(repo, gitleaks):
     count = int(r.stdout.strip())
     try:
         gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
-                             "--log-level", "info"], env=env, capture_output=True, text=True)
+                             "--log-level", "info", "--no-color"], env=env, capture_output=True, text=True)
     except OSError:
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
         print("FAIL  gitleaks (history)")
         return 1
-    failed = "gitleaks history scan failed: %s"
     if gh.returncode != 0:
         raise ScanError(failed % ("exit %d" % gh.returncode))
-    output = (gh.stdout or "") + "\n" + (gh.stderr or "")
+    output = COLOUR.sub("", gh.stdout or "") + "\n" + COLOUR.sub("", gh.stderr or "")
     if LOG_ERROR.search(output):
         raise ScanError(failed % "error reported")
-    if count > 0:
-        m = SUMMARY.search(output)
-        if m is None:
-            raise ScanError(failed % "no commit count")
-        scanned = int(m.group(1))
-        if scanned == 0:
-            raise ScanError(failed % "0 commits scanned")
-    else:
-        scanned = 0
+    m = SUMMARY.search(output)
+    if m is None and count > 0:
+        raise ScanError(failed % "no commit count")
+    scanned = count if m is None else int(m.group(1))
+    if scanned != count:
+        raise ScanError(failed % ("commit count mismatch (%d of %d)" % (scanned, count)))
     print("PASS  gitleaks (history, %d commits)" % scanned)
     return 0
 
