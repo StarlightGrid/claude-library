@@ -776,9 +776,12 @@ def push_plan(command, gate, card):
     repo = None
     if args[:1] == ["-C"] and len(args) >= 2:
         repo, args = args[1], args[2:]
+    # Any other global option (-c alias.x=push, --git-dir, ...) could hide a push or switch its hooks off.
+    if args[:1] and args[0].startswith("-") and args[0] not in ("--version", "--help", "-h"):
+        raise PushRefused("only -C <repo> may come before the git subcommand")
+    if args[:1] in (["send-pack"], ["http-push"]):
+        raise PushRefused("git %s is a push transport; use git push" % args[0])
     if args[:1] != ["push"]:
-        if "push" in args and args[:1] and args[0].startswith("-"):
-            raise PushRefused("only -C <repo> may come before push")
         if gate is not None:
             raise PushRefused("--push-gate only applies to a git push")
         return command
