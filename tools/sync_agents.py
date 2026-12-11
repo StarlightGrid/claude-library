@@ -52,17 +52,26 @@ def operator_config():
         return {}
 
 
-def build(cfg):
+def read_folder(folder):
+    """{file name: text} for every file in the folder, read as UTF-8 text (universal newlines)."""
+    files = {}
+    for fn in sorted(os.listdir(folder)):
+        if fn.endswith(".md"):
+            with open(os.path.join(folder, fn), encoding="utf-8") as f:
+                files[fn] = f.read()
+    return files
+
+
+def build(cfg, files):
+    """Render the profiles in `files` ({file name: text}); returns (out, skipped, problems)."""
     tiers = dict(DEFAULT_TIERS)
     tiers.update(cfg.get("modelTiers") or {})
     switched_off = {t for t, a in (cfg.get("agents") or {}).items() if isinstance(a, dict) and a.get("enabled") is False}
     out, skipped, problems = {}, [], []
-    folder = os.path.join(LIBRARY, "agents")
-    for fn in sorted(os.listdir(folder)):
+    for fn in sorted(files):
         if not fn.endswith(".md"):
             continue
-        with open(os.path.join(folder, fn), encoding="utf-8") as f:
-            text = f.read()
+        text = files[fn]
         try:
             meta, body = split(text)
         except ValueError as e:
@@ -90,7 +99,7 @@ def main():
     ap.add_argument("--target", default=WORKSPACE, help="folder that gets .claude/agents (default: the workspace)")
     ap.add_argument("--check", action="store_true", help="report what would change and write nothing")
     args = ap.parse_args()
-    out, skipped, problems = build(operator_config())
+    out, skipped, problems = build(operator_config(), read_folder(os.path.join(LIBRARY, "agents")))
     for p in problems:
         print("problem: " + p)
     dest = os.path.join(os.path.abspath(args.target), ".claude", "agents")
