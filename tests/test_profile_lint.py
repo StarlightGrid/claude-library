@@ -46,6 +46,7 @@ never pass a test by accident.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -676,15 +677,81 @@ class LiveLibrary(unittest.TestCase):
     def plain(text):
         return text.replace("`", "").lower()
 
+    # Card 0.31 review fixup: `merge --ff-only origin/main` may stay in an explicit recovery or stop-rule sentence
+    # (spec 5.3 itself names it as the operator's way out), but not as a merge step. A merge step is a numbered or
+    # bulleted line, a fenced command line, or the old PLAYBOOK paragraph "fast-forward local main with ...". A line
+    # that holds one of RECOVERY_MARKERS is a recovery or stop-rule sentence. The order is read from the step
+    # list (numbered lines and fenced lines), so an earlier mention of `request sync-agents` in a stop rule
+    # cannot move a step.
+    RECOVERY_MARKERS = ("stop", "never", "recover", "if ", "when ", "behind", "stale")
+    LIST_ITEM = re.compile(r"^\s*(\d+[.)]|[-*])\s")
+    OLD_STEP_PROSE = re.compile(r"fast-forward local main with .*merge --ff-only origin/main")
+
+    def step_lines(self, text, numbered_only=False):
+        """(lines that are steps, in order). Fenced lines count as steps."""
+        out, fence = [], False
+        for line in text.splitlines():
+            if line.strip().startswith("```"):
+                fence = not fence
+                continue
+            plain = self.plain(line)
+            if fence:
+                out.append(plain)
+            elif re.match(r"^\s*\d+[.)]\s", line) or (not numbered_only and self.LIST_ITEM.match(line)):
+                out.append(plain)
+        return out
+
+    def merge_step_uses_the_old_form(self, text):
+        fence, found = False, []
+        for line in text.splitlines():
+            if line.strip().startswith("```"):
+                fence = not fence
+                continue
+            plain = self.plain(line)
+            if self.OLD_MERGE_STEP not in plain:
+                continue
+            recovery = any(m in plain for m in self.RECOVERY_MARKERS)
+            if fence or self.OLD_STEP_PROSE.search(plain) and not recovery or \
+                    self.LIST_ITEM.match(line) and not recovery:
+                found.append(plain.strip())
+        return found
+
     def assert_merge_order(self, text, where):
-        text = self.plain(text)
-        missing = [x for x in self.MERGE_PHRASES + self.MERGE_ORDER if x not in text]
+        whole = self.plain(text)
+        missing = [x for x in self.MERGE_PHRASES if x not in whole]
         self.assertEqual(missing, [], "%s lacks the 0.31 merge steps" % where)
-        self.assertNotIn(self.OLD_MERGE_STEP, text, "%s still has merge --ff-only origin/main as the merge step" % where)
-        at = [text.index(x) for x in self.MERGE_ORDER]
+        self.assertEqual(self.merge_step_uses_the_old_form(text), [],
+                         "%s still has merge --ff-only origin/main as a merge step" % where)
+        steps = "\n".join(self.step_lines(text))
+        missing = [x for x in self.MERGE_ORDER if x not in steps]
+        self.assertEqual(missing, [], "%s: these are not in the step list (numbered, bulleted or fenced lines): %s"
+                         % (where, missing))
+        at = [steps.index(x) for x in self.MERGE_ORDER]
         self.assertEqual(at, sorted(at), "%s: the steps are out of order (fetch, rev-parse, prune, sync)" % where)
-        self.assertGreater(text.rindex("git_guard.py check"), at[-1],
+        self.assertGreater(steps.rindex("git_guard.py check"), at[-1],
                            "%s: the guard check does not come after the sync request" % where)
+
+    def test_live12a_the_old_form_is_forbidden_only_as_a_merge_step(self):
+        step = "5. After the push, fast-forward local `main` with `git -C <repo> merge --ff-only origin/main`.\n"
+        prose = ("Old way: fast-forward local `main` with `git -C <repo> merge --ff-only origin/main`, then clean up.\n")
+        fenced = "```sh\ngit -C <repo> merge --ff-only origin/main\n```\n"
+        ok = ("- If `main` is behind and the merge is done, the operator may run `git -C <repo> merge --ff-only "
+              "origin/main`.\nStop rule: never run request sync-agents before the push.\n")
+        for label, text, bad in (("a numbered step", step, True), ("old prose", prose, True), ("a fence", fenced, True),
+                                 ("a recovery bullet", ok, False)):
+            with self.subTest(label):
+                self.assertEqual(bool(self.merge_step_uses_the_old_form(text)), bad)
+
+    def test_live12b_an_earlier_stop_rule_mention_does_not_move_a_step(self):
+        steps = ("Stop rules: if request sync-agents says refused, stop.\n\n1. fetch origin main:main\n"
+                 "2. rev-parse main origin/main HEAD\n3. request prune-branch-sections <repo>\n"
+                 "4. request sync-agents, then sync_agents.py --check\n5. git_guard.py check <repo>\n"
+                 "Never switch main while main is behind.\n")
+        self.assert_merge_order(steps, "a fixture")
+        swapped = steps.replace("3. request prune-branch-sections <repo>\n4. request sync-agents, then sync_agents.py --check",
+                                "3. request sync-agents, then sync_agents.py --check\n4. request prune-branch-sections <repo>")
+        with self.assertRaises(AssertionError):
+            self.assert_merge_order(swapped, "a fixture")
 
     def test_live12_release_operations_has_the_0_31_merge_order(self):
         self.assert_merge_order(self.read(os.path.join("agents", "release-operations.md")), "release-operations.md")

@@ -2029,6 +2029,109 @@ class GitGuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([l for l in self.lines(r) if ".git/config: added" in l], [])
 
+    # ----- criterion 32 (spec 0.31 section 14.7): the `removed` lines ------------------------------------
+    # The record stores (masked header, key) pairs per repository; `check` compares them as multisets and
+    # prints, for each masked header that differs, at most one `added` and one `removed` line. Keys are lower
+    # case, any character outside [a-z0-9-] shows as `?`, repeats are listed again, and no value or
+    # subsection name is ever printed. Where the spec leaves the order of an `added` and a `removed` line of
+    # one header open, the test does not pin it. The record's layout is the tool's: a record "from before D4"
+    # is made by keeping only the `config` and `hooks` keys of every entry.
+
+    def config_path(self):
+        return os.path.join(self.r1, ".git", "config")
+
+    def append_config(self, text):
+        with open(self.config_path(), "a", encoding="utf-8") as f:
+            f.write(text)
+
+    def set_config(self, text):
+        with open(self.config_path(), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def removed_lines(self, r):
+        return [l for l in self.lines(r) if l.startswith("r1: .git/config: removed ")]
+
+    def added_lines(self, r):
+        return [l for l in self.lines(r) if l.startswith("r1: .git/config: added ")]
+
+    D4_SECRETS = ("card/0.98-gone", "secret-host.example", "SECRETVALUE", "SECRETURL", "SECRETREMOTE",
+                  "origin/main-secretvalue", "SECRETODD")
+
+    def test_d4_removed_sections_and_keys_are_named_masked_lowercase_and_without_values(self):
+        base = read_bytes(self.config_path()).decode()
+        self.append_config(
+            '[branch "card/0.98-gone"]\n\tvscode-merge-base = origin/main-secretvalue\n\tremote = SECRETREMOTE\n'
+            '[remote "origin"]\n\turl = SECRETURL\n\tpushurl = SECRETVALUE\n\tpushurl = SECRETVALUE\n'
+            '[url "https://secret-host.example/"]\n\tinsteadOf = SECRETVALUE\n'
+            '[odd]\n\tbad_key = SECRETODD\n')
+        self.record_ok()
+        self.set_config(base + '[remote "origin"]\n\turl = SECRETURL\n')
+        for names in ((), ("r1",)):
+            with self.subTest(names=names):
+                r = self.check(*names)
+                self.assertEqual(r.returncode, 1, "the exit code changed: " + r.stdout + r.stderr)
+                self.assert_has_line(r, "r1: .git/config changed", "the existing line stays")
+                self.assertEqual(self.added_lines(r), [])
+                self.assertEqual(self.removed_lines(r), [
+                    'r1: .git/config: removed [branch "<name>"] vscode-merge-base, remote',
+                    'r1: .git/config: removed [remote "<name>"] pushurl, pushurl',
+                    'r1: .git/config: removed [url "<name>"] insteadof',
+                    'r1: .git/config: removed [odd] bad?key'], "in file order, lower case, repeats listed again")
+                out = r.stdout + r.stderr
+                for secret in self.D4_SECRETS:
+                    self.assertNotIn(secret, out, "the guard printed a name or value it must mask: " + secret)
+
+    def test_d4_added_and_removed_keys_of_one_header_are_both_reported(self):
+        self.append_config('[remote "origin"]\n\tpushurl = SECRETVALUE\n\tfetch = +refs/heads/*:refs/remotes/o/*\n')
+        self.record_ok()
+        base = read_bytes(self.config_path()).decode()
+        self.set_config(base.replace("\tpushurl = SECRETVALUE\n", "\ttagopt = --no-tags\n"))
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.added_lines(r), ['r1: .git/config: added [remote "<name>"] tagopt'])
+        self.assertEqual(self.removed_lines(r), ['r1: .git/config: removed [remote "<name>"] pushurl'])
+        self.assertNotIn("SECRETVALUE", r.stdout + r.stderr)
+
+    def test_d4_a_header_that_lost_one_of_two_equal_sections_is_reported_by_multiset(self):
+        base = read_bytes(self.config_path()).decode()
+        one = '[branch "a"]\n\tvscode-merge-base = x\n'
+        self.set_config(base + one + one.replace('"a"', '"b"'))
+        self.record_ok()
+        self.set_config(base + one)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.removed_lines(r), ['r1: .git/config: removed [branch "<name>"] vscode-merge-base'])
+        self.assertEqual(self.added_lines(r), [])
+
+    def test_d4_a_changed_value_alone_prints_neither_an_added_nor_a_removed_line(self):
+        self.append_config('[branch "x"]\n\tremote = SECRETOLD\n')
+        self.record_ok()
+        self.set_config(read_bytes(self.config_path()).decode().replace("SECRETOLD", "SECRETNEW"))
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assert_has_line(r, "r1: .git/config changed")
+        self.assertEqual((self.added_lines(r), self.removed_lines(r)), ([], []))
+        self.assertNotIn("SECRET", r.stdout + r.stderr)
+
+    def test_d4_a_record_from_before_d4_prints_neither_line_but_still_fails(self):
+        self.record_ok()
+        with open(self.record_file, encoding="utf-8") as f:
+            data = json.load(f)
+        for name, entry in data["repositories"].items():
+            data["repositories"][name] = {k: v for k, v in entry.items() if k in ("config", "hooks")}
+        with open(self.record_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+        self.append_config('[branch "card/0.98-gone"]\n\tvscode-merge-base = x\n')
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assert_has_line(r, "r1: .git/config changed")
+        self.assertEqual((self.added_lines(r), self.removed_lines(r)), ([], []))
+        with self.subTest("a record with no change still passes"):
+            self.set_config(read_bytes(self.config_path()).decode().replace(
+                '[branch "card/0.98-gone"]\n\tvscode-merge-base = x\n', ""))
+            self.assertEqual(self.check().returncode, 0)
+
 
 def shown_like(name):
     """A name as the guard prints it: characters outside printable ASCII as ?."""

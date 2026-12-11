@@ -4192,6 +4192,13 @@ class TestSettingsChecks(SettingsChecksBase):
             self.assertIs(rendered["allowLocalBinding"], False)
             self.assertNotIn("test socket folder path too long", r.stdout + r.stderr)
 
+    def test_rc04_policy_holds_the_one_managed_hook(self):
+        """The policy file's own `hooks` key (spec 0.31 section 4.4): exactly the managed PostToolUse entry, with
+        the {operator} placeholder in the command (the rendered result is tested in criterion 4)."""
+        with open(POLICY, encoding="utf-8") as f:
+            policy = json.load(f)
+        self.assertEqual(policy.get("hooks"), HOOK_TEMPLATE)
+
     # 2 ---------------------------------------------------------------------
     def test_rc02_a_root_too_long_for_the_fixture_socket_leaves_the_entry_out(self):
         base = short_dir(self)
@@ -4441,6 +4448,15 @@ class TestExecChecks(ExecInProcess):
         with self.subTest("passes: main and HEAD diverged (main is not an ancestor of HEAD)"):
             self.checkout("side")
             self.assert_passes("diverged", "git", "-C", R, "switch", "main")
+
+    def test_rc07_other_spellings_are_not_refused_by_the_new_rule(self):
+        """Spec 5.2: a safety net, not a boundary. `checkout main -- <path>` and `switch --detach main` are not
+        covered, and a normal switch to another branch passes, even while main is behind HEAD."""
+        R = self.repo
+        self.checkout("side")
+        self.assert_passes("checkout main -- <path>", "git", "-C", R, "checkout", "main", "--", "m.txt")
+        self.assert_passes("switch --detach main", "git", "-C", R, "switch", "--detach", "main")
+        self.assert_passes("switch to another branch", "git", "-C", R, "switch", PUSH_BRANCH)
 
     # 8 ---------------------------------------------------------------------
     def test_rc08_the_refusal_comes_before_the_staleness_check(self):

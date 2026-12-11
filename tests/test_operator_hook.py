@@ -37,6 +37,11 @@ in the RED handoff):
   "nothing to prune"; the masked report line holds `[branch "<card branch>"]` and the number removed; the guard
   verdict after a write holds "passed" (the guard's own `git_guard: check passed`).
 
+Amendment 1 (spec 0.31 section 14, in particular 14.3 to 14.5 and criteria 27 to 31) pins the rest: no bytecode
+is ever written (`sys.dont_write_bytecode` is set before a copy is loaded), the work-tree layout of request
+mode, a network failure in request mode, the SHA and profile-text rules, the `.claude` folder rules, and the
+request exit codes (0, 1, 2). Those tests are named rc27 to rc31.
+
 Tests named rc12 to rc16 follow the acceptance criteria of spec 0.31 section 8. If the tool is missing, every
 test fails in setUp, so a missing tool can never pass a test by accident.
 """
@@ -502,6 +507,9 @@ class TestSyncAgents(SyncBase):
         self.assertEqual(tree(self.root), before)
 
     def test_rc13_the_tar_is_never_extracted_and_other_members_are_ignored(self):
+        """Spec 14 is silent on members other than the kept `<top>/agents/<name>.md` ones (4.3 step 4 says only
+        those are kept), so this pins the existing, plain reading: other files, bad names and nested paths are
+        ignored, never extracted and never a refusal. A different ruling in a later amendment changes this test."""
         self.expected_agents()
         net = self.good_net(good_members({"docs/guide.md": b"x", "agents/README.txt": b"x",
                                           "agents/Bad Name.md": b"x", "agents/sub/deep.md": b"x"}))
@@ -901,7 +909,9 @@ class TestPruneBranchSections(PruneBase):
         self.record()
         code, out, lines = self.hook(PRUNE % "claude-library")
         self.assertNotIn(self.world, out)
-        self.assertNotIn(os.path.expanduser("~"), out)
+        home = os.path.expanduser("~")
+        if home and home != "/":            # an empty or root HOME would match every path
+            self.assertNotIn(home, out)
         self.assertNotIn("0.18", out)
         self.assertNotIn("agent-sandbox", out)
 
@@ -1004,6 +1014,366 @@ class TestRequestMode(SyncBase, PruneBase):
                 self.assertNotEqual(code, 0, out + err)
                 self.assertEqual(tree(self.world), before)
                 self.assertEqual(self.net.calls, [])
+
+
+# ----- 27 to 31: amendment 1 (spec 0.31 section 14) ------------------------------------------------------
+
+def pycaches(top):
+    return sorted(os.path.join(d, n) for d, ns, fs in os.walk(top) for n in ns if n == "__pycache__")
+
+
+def purge_pycaches(top):
+    for p in pycaches(top):
+        shutil.rmtree(p, ignore_errors=True)
+
+
+FAKE_NET_WRAPPER = """
+import importlib.util, json, sys
+sys.dont_write_bytecode = False        # the tool itself must turn bytecode off before it loads a copy
+spec = importlib.util.spec_from_file_location("operator_hook_wrapped", %(hook)r)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+with open(%(flag)r, "w") as f:
+    f.write(repr(sys.dont_write_bytecode))
+with open(%(tar)r, "rb") as f:
+    TAR = f.read()
+class R:
+    def __init__(self, b): self.b, self.p = b, 0
+    def __enter__(self): return self
+    def __exit__(self, *e): return False
+    def read(self, n=-1):
+        n = len(self.b) - self.p if n is None or n < 0 else n
+        c = self.b[self.p:self.p + n]; self.p += len(c); return c
+def fake(req, timeout=None, **kw):
+    url = getattr(req, "full_url", req)
+    if url.split("/")[2] == "api.github.com":
+        return R(json.dumps({"sha": %(sha)r}).encode())
+    return R(TAR)
+mod.urlopen = fake
+sys.exit(mod.main(["--hook"]))
+"""
+
+
+class TestAmendment(SyncBase, PruneBase):
+
+    def hook_payload(self, command):
+        return json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                           "tool_input": {"command": command}}).encode()
+
+    def load_worktree(self):
+        """The tool as the trigger command runs it: <workspace>/claude-library/tools/operator_hook.py, where
+        <workspace> is the world (so <workspace>/operator is self.operator and its copies are in self.out)."""
+        import importlib.util
+        path = os.path.join(self.world, "claude-library", "tools", "operator_hook.py")
+        write(path, read(os.path.join(LIBRARY, "tools", "operator_hook.py")))
+        spec = importlib.util.spec_from_file_location("operator_hook_worktree", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def use_worktree(self):
+        self.installed = self.mod
+        self.mod = self.load_worktree()
+
+    def use_installed(self):
+        self.mod = self.installed
+
+    # --- 13, frozen (code-reviewer note on the build refactor of section 14.4) -------------------------------
+    GOLDEN_MARK = ("<!-- Generated from claude-library/agents/%s by tools/sync_agents.py. Do not edit: change the "
+                   "source and sync again. -->")
+    GOLDEN_LINE = ("**Before any work, read `claude-library/PLAYBOOK.md`:** how work is done here, step by step "
+                   "(branches, tests first, committing, pushing, deleting safely, and what to do when stuck).")
+    GOLDEN = {
+        "alpha.md": ("---\nname: alpha\ndescription: \"A fixture profile.\"\ntools: Read, Bash\nmodel: haiku\n---\n"
+                    + GOLDEN_MARK % "alpha.md" + "\n\n" + GOLDEN_LINE + "\n\n# Fixture (`[alpha]`)\n\nBody.\n"),
+        "beta.md": ("---\nname: beta\ndescription: \"A fixture profile.\"\ntools: Read, Bash\nmodel: opus\n---\n"
+                   + GOLDEN_MARK % "beta.md" + "\n\n" + GOLDEN_LINE + "\n\n# Fixture (`[beta]`)\n\nMore.\n"),
+    }
+
+    def test_rc13_golden_the_hook_and_sync_agents_both_write_these_exact_bytes(self):
+        """The expected bytes are stored here, not computed, so a regression in the shared build() that hits the
+        hook and sync_agents.py alike is still caught (the two-path comparison alone could not see it)."""
+        self.assertEqual(self.expected_agents(), self.GOLDEN, "sync_agents.py itself no longer writes the golden")
+        self.context(self.good_net())
+        self.assertEqual(sorted(os.listdir(self.agents)), sorted(self.GOLDEN))
+        for name, text in self.GOLDEN.items():
+            self.assertEqual(read(os.path.join(self.agents, name)), text.encode("utf-8"), name)
+
+    # --- 27: no bytecode -------------------------------------------------------------------------------
+
+    def test_rc27_no_pycache_is_written_by_real_runs_of_the_hook(self):
+        self.make_repo("claude-library", CL_BASE + noise(B18))
+        self.record()
+        tar = os.path.join(self.world, "fake.tar.gz")
+        write(tar, make_tar(good_members()))
+        flag = os.path.join(self.world, "flag")
+        wrapper = os.path.join(self.world, "wrapper.py")
+        write(wrapper, FAKE_NET_WRAPPER % {"hook": self.hook_file, "flag": flag, "tar": tar, "sha": SHA})
+        purge_pycaches(self.world)          # the in-process load of setUp may have written one
+        r = subprocess.run([sys.executable, "-I", self.hook_file, "--hook"], input=self.hook_payload(PRUNE % "claude-library"),
+                           cwd=self.world, env=clean_environ(), capture_output=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(self.config_path("claude-library")).decode(), CL_BASE, "the prune did not run")
+        r = subprocess.run([sys.executable, "-I", wrapper], input=self.hook_payload(SYNC), cwd=self.world,
+                           env=clean_environ(), capture_output=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.agents, "alpha.md")), "the sync did not run: %r" % r.stdout)
+        with self.subTest("sys.dont_write_bytecode is set by the tool's own code"):
+            self.assertEqual(read(flag), b"True")
+        with self.subTest("no __pycache__ anywhere in the world, <out> included"):
+            self.assertEqual(pycaches(self.world), [])
+
+    # --- 28: the work-tree layout ----------------------------------------------------------------------
+
+    def test_rc28_the_work_tree_copy_finds_config_record_and_copies_and_agrees_with_the_hook(self):
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        self.set_config("claude-library", CL_BASE + noise(B18) + noise(B28))
+        self.use_worktree()
+        before = tree(self.world)
+        code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(tree(self.world), before, "request wrote")
+        self.assertIn("would remove", out)
+        want = self.masked_count(out.splitlines())
+        self.assertEqual(want, 2)
+        self.use_installed()
+        lines = self.prune("claude-library")
+        self.assertEqual(self.masked_count(lines), want, "the dry run and the hook disagree")
+        self.assertEqual(read(self.config_path("claude-library")).decode(), CL_BASE)
+
+    def test_rc28_the_work_tree_copy_refuses_what_the_hook_refuses(self):
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        self.set_config("claude-library", CL_BASE + "[user]\n\tname = somebody\n" + noise(B18))
+        self.use_worktree()
+        code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+        self.assertEqual(code, 1, out + err)
+        self.use_installed()
+        self.assertIn("config differs from the guard record beyond prunable sections", out)
+        self.assertIn("config differs from the guard record beyond prunable sections",
+                      " ".join(self.prune("claude-library")))
+
+    def test_rc28_the_work_tree_copy_never_loads_code_from_its_own_work_tree(self):
+        marker = os.path.join(self.world, "decoy-ran")
+        decoy = "open(%r, 'w').close()\nraise SystemExit(99)\n" % marker
+        for name in ("git_guard.py", "sync_agents.py"):
+            write(os.path.join(self.world, "claude-library", "tools", name), decoy)
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        self.set_config("claude-library", CL_BASE + noise(B18))
+        self.use_worktree()
+        code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_main(["request", "sync-agents"], net=self.good_net())
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(marker), "the work-tree copy loaded code from its own work tree")
+
+    def test_rc28_request_sync_in_the_work_tree_layout_prints_the_pinned_dry_run_line(self):
+        self.use_worktree()
+        before = tree(self.world)
+        code, out, err = self.run_main(["request", "sync-agents"], net=self.good_net())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines(), ["operator_hook: sync-agents: would sync 2 profiles from main %s: "
+                                            "2 to write, 0 to remove" % SHA[:12]])
+        self.assertEqual(tree(self.world), before)
+
+    def test_rc28_a_missing_copy_refuses_with_run_init_in_both_layouts(self):
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        self.set_config("claude-library", CL_BASE + noise(B18))
+        os.remove(os.path.join(self.out, "git_guard.py"))
+        os.remove(os.path.join(self.out, "sync_agents.py"))
+        for layout in ("installed", "work-tree"):
+            if layout == "work-tree":
+                self.use_worktree()
+            for argv in (["request", "prune-branch-sections", "claude-library"], ["request", "sync-agents"]):
+                with self.subTest(layout=layout, argv=argv[1]):
+                    before = tree(self.world)
+                    code, out, err = self.run_main(argv, net=self.good_net())
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn("run agent_env.py init", out)
+                    self.assertEqual(tree(self.world), before)
+        self.use_installed()
+        code, out, lines = self.hook(PRUNE % "claude-library")
+        self.assertIn("run agent_env.py init", " ".join(lines))
+
+    # --- 29: a network failure in request mode ---------------------------------------------------------
+
+    def test_rc29_a_network_failure_in_request_mode_exits_0_and_the_hook_still_refuses(self):
+        good_tar = make_tar(good_members())
+        failures = [("URLError", urllib.error.URLError("no route")), ("TimeoutError", TimeoutError("timed out")),
+                    ("OSError", OSError("refused")),
+                    ("HTTPError", urllib.error.HTTPError(API_URL, 403, "forbidden", {}, None))]
+        for exc_name, exc in failures:
+            for where in ("the commit lookup", "the download"):
+                label = "%s in %s" % (exc_name, where)
+                net = (lambda: FakeNet(api=exc, tar=good_tar)) if where == "the commit lookup" else \
+                      (lambda: FakeNet(tar=exc))
+                with self.subTest(label):
+                    before = tree(self.world)
+                    code, out, err = self.run_main(["request", "sync-agents"], net=net())
+                    self.assertEqual(code, 0, out + err)
+                    self.assertEqual(tree(self.world), before, "request wrote")
+                    self.assertIn("operator_hook: sync-agents: dry run: GitHub not reachable from here (%s); "
+                                  "the hook fetches outside the sandbox" % type(exc).__name__, out)
+                    if where == "the download":
+                        self.assertIn(SHA[:12], out)
+                    else:
+                        self.assertNotIn(SHA[:12], out)
+                    self.assertNotIn(self.world, out + err)
+                    lines = self.assert_hook_refuses(label, net())
+                    self.assertNotIn("not reachable from here", " ".join(lines))
+
+    def assert_hook_refuses(self, label, net):
+        before = tree(self.world)
+        code, out, lines = self.hook(SYNC, net=net)
+        self.assertEqual(code, 0)
+        self.lines_with(lines, "sync-agents")
+        self.assertTrue(lines, "%s: the hook reported nothing" % label)
+        self.assertFalse([l for l in lines if " synced " in l], lines)
+        self.assertEqual(tree(self.world), before, "%s: the hook wrote" % label)
+        return lines
+
+    def test_rc29_a_content_refusal_in_request_mode_still_exits_1(self):
+        net = FakeNet(tar=make_tar(good_members({"agents/evil.md": ("symlink", "/etc/hosts")})))
+        code, out, err = self.run_main(["request", "sync-agents"], net=net)
+        self.assertEqual(code, 1, out + err)
+        self.assertNotIn("not reachable from here", out)
+
+    # --- 30: sha, profile text, folders ------------------------------------------------------------------
+
+    def test_rc30_an_upper_case_sha_is_refused(self):
+        net = FakeNet(sha=SHA.upper(), tar=make_tar(good_members()))
+        write(os.path.join(self.agents, "alpha.md"), "an earlier alpha\n")
+        before = tree(self.world)
+        lines = self.context(net)
+        self.assertTrue(lines)
+        self.assertFalse([l for l in lines if " synced " in l], lines)
+        self.assertEqual(tree(self.world), before)
+        self.assertEqual(net.urls, [API_URL], "the archive was downloaded for an upper-case sha")
+        code, out, err = self.run_main(["request", "sync-agents"], net=FakeNet(sha=SHA.upper(), tar=make_tar(good_members())))
+        self.assertEqual(code, 1, out + err)
+
+    def test_rc30_a_missing_claude_folder_is_refused_and_not_created(self):
+        shutil.rmtree(os.path.join(self.root, ".claude"))
+        before = tree(self.world)
+        lines = self.context(self.good_net())
+        text = " ".join(lines)
+        self.assertIn(".claude is missing", text)
+        self.assertIn("run agent_env.py claude-settings", text)
+        self.assertEqual(tree(self.world), before)
+        self.assertFalse(os.path.lexists(os.path.join(self.root, ".claude")))
+        code, out, err = self.run_main(["request", "sync-agents"], net=self.good_net())
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(tree(self.world), before)
+
+    def test_rc30_a_missing_agents_folder_under_a_real_claude_folder_is_created_with_one_mkdir_and_synced(self):
+        self.expected_agents()
+        shutil.rmtree(self.agents)
+        with self.subTest("the dry run says would create and writes nothing"):
+            before = tree(self.world)
+            code, out, err = self.run_main(["request", "sync-agents"], net=self.good_net())
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("would create", out)
+            self.assertEqual(tree(self.world), before)
+            self.assertFalse(os.path.lexists(self.agents))
+        with self.subTest("the hook creates it with one mkdir(0o755), never makedirs"):
+            made = []
+            real_mkdir = os.mkdir
+
+            def mkdir(path, *a, **kw):
+                if os.fspath(path) == self.agents:
+                    made.append((a, kw))
+                return real_mkdir(path, *a, **kw)
+            with mock.patch.object(os, "mkdir", mkdir), \
+                    mock.patch.object(os, "makedirs", side_effect=AssertionError("makedirs is not allowed")):
+                lines = self.context(self.good_net())
+            self.assertEqual(len(made), 1, made)
+            mode = made[0][0][0] if made[0][0] else made[0][1].get("mode")
+            self.assertEqual(mode, 0o755)
+            self.assertIn("created <root>/.claude/agents", " ".join(lines))
+            self.assertEqual(sorted(os.listdir(self.agents)), ["alpha.md", "beta.md"])
+            self.assertTrue(stat.S_ISDIR(os.lstat(self.agents).st_mode))
+
+    def test_rc30_the_new_folder_is_checked_again_after_the_mkdir(self):
+        elsewhere = os.path.join(self.world, "elsewhere")
+        os.makedirs(elsewhere)
+        shutil.rmtree(self.agents)
+
+        def racy_mkdir(path, *a, **kw):                 # a symlink appears where the folder should be
+            os.symlink(elsewhere, path)
+        with mock.patch.object(os, "mkdir", racy_mkdir):
+            lines = self.context(self.good_net())
+        self.assertFalse([l for l in lines if " synced " in l], lines)
+        self.assertEqual(os.listdir(elsewhere), [], "the hook wrote through a symlink")
+
+    def test_rc30_a_profile_that_is_not_utf8_refuses_the_whole_action(self):
+        members = good_members({"agents/delta.md": b"---\nname: delta\n\xff\xfe\n---\n"})
+        self.assert_refused("not utf-8", FakeNet(tar=make_tar(members)))
+        self.assertFalse(os.path.exists(os.path.join(self.agents, "beta.md")))
+
+    def test_rc30_a_profile_with_a_problem_refuses_the_whole_action(self):
+        for label, bad in (("an unknown tier", profile("delta", tier="Bogus")),
+                           ("a name that differs from the file", profile("other")),
+                           ("no front matter", "no front matter here\n")):
+            with self.subTest(label):
+                members = good_members({"agents/delta.md": bad.encode()})
+                lines = self.assert_refused(label, FakeNet(tar=make_tar(members)))
+                self.assertIn("profile problems on main %s; nothing written" % SHA[:12], " ".join(lines))
+                self.assertFalse(os.path.exists(os.path.join(self.agents, "beta.md")))
+                code, out, err = self.run_main(["request", "sync-agents"], net=FakeNet(tar=make_tar(members)))
+                self.assertEqual(code, 1, out + err)
+
+    def test_rc30_crlf_profiles_give_the_same_bytes_as_sync_agents(self):
+        crlf = {n: t.replace("\n", "\r\n").encode() for n, t in PROFILES.items()}
+        cr = {"alpha.md": PROFILES["alpha.md"].replace("\n", "\r").encode()}
+        expected = self.expected_agents()
+        for label, files in (("CRLF", crlf), ("CR", dict(crlf, **cr))):
+            with self.subTest(label):
+                shutil.rmtree(self.agents)
+                os.makedirs(self.agents)
+                members = {"agents/" + n: d for n, d in files.items()}
+                members["README.md"] = b"x\n"
+                self.context(FakeNet(tar=make_tar(members)))
+                for name, text in expected.items():
+                    self.assertEqual(read(os.path.join(self.agents, name)), text.encode("utf-8"), name)
+
+    # --- 31: request exit codes --------------------------------------------------------------------------
+
+    def test_rc31_request_exit_codes(self):
+        self.make_repo("claude-library", CL_BASE)
+        self.record()
+        before = tree(self.world)
+        usage = [["request"], ["request", "format-disk"], ["request", "sync-agents", "extra"],
+                 ["request", "prune-branch-sections"], ["request", "prune-branch-sections", "a", "b"],
+                 ["request", "prune-branch-sections", "../x"], ["request", "prune-branch-sections", "Bad Name"],
+                 ["request", "prune-branch-sections", "-x"], ["request", "prune-branch-sections", ""]]
+        for argv in usage:
+            with self.subTest(argv=argv):
+                net = FakeNet()
+                code, out, err = self.run_main(argv, net=net)
+                self.assertEqual(code, 2, out + err)
+                self.assertEqual(net.calls, [])
+                self.assertEqual(tree(self.world), before)
+        with self.subTest("a pattern-valid name that is not in the record is 1"):
+            code, out, err = self.run_main(["request", "prune-branch-sections", "not-in-the-record"])
+            self.assertEqual(code, 1, out + err)
+        with self.subTest("a missing guard record is 1"):
+            os.remove(self.record_file)
+            code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("no guard record", out)
+        with self.subTest("nothing to do is 0"):
+            self.record()
+            code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+            self.assertEqual(code, 0, out + err)
+        with self.subTest("a missing guard copy in <out> is 1 for the work-tree copy"):
+            self.use_worktree()
+            os.remove(os.path.join(self.out, "git_guard.py"))
+            code, out, err = self.run_main(["request", "prune-branch-sections", "claude-library"])
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("run agent_env.py init", out)
 
 
 if __name__ == "__main__":
