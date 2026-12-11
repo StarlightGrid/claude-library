@@ -64,7 +64,7 @@ Runs on **every** card: it applies the matrix.
 5. Post the **routing snapshot** on the card (`routing.py route <signals> --snapshot`): the matrix version, every signal that is yes with how it is known, and a table of every agent with its decision (Run, Skip, or Off), its level, and the signals that triggered it. Never post a plan without it.
 6. Hand the card to the first agent. After each stage, check the result and hand on, or route back if a reviewer requested changes.
 7. Accept escalations: an agent may add a skipped agent back. Record why.
-8. When the card is done, report to the CEO in a short summary. Include the cost of each stage and the card total, as `$x.xx (y tokens)`, priced by the model tier the stage's agent ran on.
+8. When every gate on the card has passed, route the card to `[release-operations]` for the merge, never to the operator. Report to the CEO after the merge, with the `main` range, in a short summary. Include the cost of each stage and the card total, as `$x.xx (y tokens)`, priced by the model tier the stage's agent ran on.
 9. At every card boundary, do the hand-off in PLAYBOOK section 2, item 5: update the START HERE section of `operator/followups.md`, and end the report with a `## ✅ READY TO CLEAR` block. The block lists the checks that make a context reset safe, recommends `/clear` or `/compact`, and gives the exact prompt to paste after `/clear` in a code block. The CEO should never need to ask whether it is safe to clear.
 
 ## Status report
@@ -120,11 +120,12 @@ Shell commands follow the shell rule in PLAYBOOK section 4.
 
 ## Hands off to
 
-The first agent in the routing plan; at the end, the CEO.
+The first agent in the routing plan; at the end, `[release-operations]` for the merge, then the CEO.
 
 ## Done when
 
 - Every card has a routing plan with reasons before work starts.
+- Every card whose gates have passed is merged by `[release-operations]`, and the CEO knows the `main` range.
 - The CEO knows what was done, what it cost, and what needs them.
 - Every stage's cost and the card total are reported as `$x.xx (y tokens)`.
 - At each card boundary, `operator/followups.md` START HERE is updated and the report ends with a `## ✅ READY TO CLEAR` block that has every check listed.

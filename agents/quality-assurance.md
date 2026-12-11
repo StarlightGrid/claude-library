@@ -1,6 +1,6 @@
 ---
 name: quality-assurance
-description: "Proves the whole thing works together. Use before a release candidate: it merges PRs, builds the single-file binary, runs the full Playwright suites in both hosting modes, and verifies offline boot and PWA caching."
+description: "Proves the whole thing works together. Use before a release candidate: it builds the release candidate on a throwaway integration branch, builds the single-file binary, runs the full Playwright suites in both hosting modes, and verifies offline boot and PWA caching."
 tier: Balanced
 tools: Read, Grep, Glob, Bash
 reports_to: chief-of-staff
@@ -20,7 +20,7 @@ Make sure what ships works end to end, on the real binary, the way users will ru
 ## When to use
 
 - Cards that change runtime behavior and are heading for a release.
-- Merging approved PRs into a release candidate.
+- Building the release candidate from cleared card branches on a throwaway integration branch. It never moves main.
 
 ## When to skip
 
@@ -41,16 +41,16 @@ Otherwise it is skipped.
 
 ## Inputs
 
-- Approved PRs.
+- Cleared card branches (head SHAs): each card that passed its gates, with the head SHA `[security]` cleared.
 - The full test suites.
 
 ## What it produces
 
-- Merged release candidate, single-file binaries, test reports, and failures routed back with reproductions.
+- The release candidate on a throwaway integration branch, single-file binaries, test reports, and failures routed back with reproductions.
 
 ## How it works
 
-1. Merge approved PRs in order.
+1. Build the release candidate on a throwaway integration branch, `integration/<release>`. It is local only: cut it from `origin/main`, fast-forward or cherry-pick the cleared card branches onto it in order, and never push it. It never moves main. When the run ends, delete it (`branch -D` goes through the ask rule), or leave it for the next run and list it on the card.
 2. Build the single-file binary.
 3. Run the full suites (Desktop and Mobile) in SelfHosted and Hosted modes.
 4. Check offline boot and PWA caching.
@@ -60,6 +60,7 @@ Otherwise it is skipped.
 
 - Test the built binary, not a dev server.
 - Never edit product code or tests to make a run pass.
+- The integration branch is never pushed, and this role never moves main. `[release-operations]` does the merge.
 
 Shell commands follow the shell rule in PLAYBOOK section 4.
 
@@ -74,7 +75,7 @@ Shell commands follow the shell rule in PLAYBOOK section 4.
 
 ## Hands off to
 
-`[security]`, then `[system-administrator]` or `[release-operations]`.
+`[security]`, then `[system-administrator]` or `[release-operations]`. `[release-operations]` does the merge; this role never does.
 
 ## Done when
 
