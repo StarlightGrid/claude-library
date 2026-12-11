@@ -34,6 +34,17 @@ listed file that is gone is still skipped (L1). --write-digest with no
 paths.operator, or one naming a missing folder, exits 2 with a message, no
 traceback and no absolute path (stage 4 low 2).
 
+Fourth amendment (section 7, M1, criterion 44): the history pass runs a
+fake `gitleaks` first on PATH that logs its arguments and git environment and
+prints a scripted output holding a fixture marker. Pinned: "gitleaks history
+scan failed: <reason>" and "gitleaks history scan did not run: <reason>" as
+the spec words them; PASS and FAIL lines are matched with any spacing after
+the word. That the scan's own os.environ is unchanged is checked through the
+`gitleaks dir` call, which still sees the test's GIT_CONFIG_GLOBAL. No test
+runs --history with the real gitleaks. Today the scan raises when gitleaks is
+not on PATH at all; the criterion 44 SKIP case (without --history) pins the
+"as today" SKIP, so it fails until the scan catches the start failure.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -62,6 +73,8 @@ FAKE_USER = "fakescanuser"
 SECRET_WORDS = ["zorblax", "quintavus", "plimbrook", "fake scanner person", "scanner@example.invalid",
                 FAKE_USER]
 DIGEST_HINT = "--write-digest"
+# In every scripted gitleaks output (criterion 44). It must never appear in the scan's output.
+GL_MARKER = "GLEAKS-FIXTURE-OUTPUT-never-printed"
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
@@ -457,6 +470,183 @@ class PrivacyDigestTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(missing), "%s: the operator folder was created" % label)
                 self.assertFalse(os.path.exists(self.digest), "%s: a digest was written" % label)
                 self.assert_no_value(out, "%s: the output" % label)
+
+    # 44 (fourth amendment, M1): the history pass fails closed -------------------
+    def history_repo(self, name, commits):
+        """A fixture repository with `commits` commits made by the real git, with no personal configuration."""
+        path = self.raw_repo(name, {"notes.txt": b"first line\nnothing private here\n"})
+        env = self.env()
+        env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "Starlight Test Agent",
+                    "GIT_AUTHOR_EMAIL": "0+starlight-test-agent@users.noreply.github.com",
+                    "GIT_COMMITTER_NAME": "Starlight Test Agent",
+                    "GIT_COMMITTER_EMAIL": "0+starlight-test-agent@users.noreply.github.com",
+                    "GIT_CEILING_DIRECTORIES": self.world})
+        for i in range(commits):
+            with open(os.path.join(path, "notes.txt"), "a", encoding="utf-8") as f:
+                f.write("line %d\n" % i)
+            for cmd in (["add", "notes.txt"], ["-c", "commit.gpgsign=false", "commit", "-q", "--no-verify",
+                                                "-m", "fixture commit %d" % i]):
+                subprocess.run(["git", "-C", path] + cmd, env=env, check=True, capture_output=True, timeout=TIMEOUT)
+        return path
+
+    def fake_gitleaks(self, output="", code=0, stream="stderr", mode=0o755):
+        """A folder holding a fake `gitleaks`: every call logs its arguments and git environment; `gitleaks
+        git` prints `output` (plus the fixture marker) on `stream` and exits `code`; `gitleaks dir` exits 0."""
+        folder = os.path.join(self.world, "fakebin-gitleaks")
+        shutil.rmtree(folder, ignore_errors=True)
+        self.gl_log = os.path.join(self.world, "gitleaks.log")
+        if os.path.exists(self.gl_log):
+            os.remove(self.gl_log)
+        text = "%s\n%s\n" % (GL_MARKER, output) if output else GL_MARKER + "\n"
+        write(os.path.join(folder, "gitleaks"),
+              "#!/bin/sh\n"
+              "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s\\n' \"${GIT_CONFIG_GLOBAL-unset}\" "
+              "\"${GIT_CONFIG_NOSYSTEM-unset}\"; } >> %s\n"
+              "if [ \"$1\" = git ]; then\ncat %s<<'GLEOF'\n%sGLEOF\nexit %d\nfi\nexit 0\n"
+              % (shlex.quote(self.gl_log), ">&2 " if stream == "stderr" else "", text, code), mode)
+        return folder
+
+    def gitleaks_calls(self):
+        """[(arguments, environment part)] of every fake gitleaks call."""
+        if not os.path.exists(self.gl_log):
+            return []
+        with open(self.gl_log, encoding="utf-8") as f:
+            return [tuple(part.strip() for part in l.split("|", 1)) for l in f.read().splitlines()]
+
+    def git_only_path(self):
+        """A PATH folder holding only the real git (so no gitleaks is found)."""
+        folder = os.path.join(self.world, "bin-git-only")
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+            os.symlink(self.real_git(), os.path.join(folder, "git"))
+        return folder
+
+    def history_scan(self, repo, *path, history=True):
+        args = [repo, "--config", self.config] + (["--history"] if history else [])
+        env = self.env()
+        env["PATH"] = os.pathsep.join(path)
+        r = subprocess.run([sys.executable, TOOL] + args, cwd=self.world, env=env, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        self.assertNotIn(GL_MARKER, r.stdout + r.stderr, "the scan printed gitleaks output")
+        self.assert_no_value(r.stdout + r.stderr, "the scan output")
+        return r
+
+    def assert_history_fails_closed(self, r, text, label):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 2, "%s: %s" % (label, out))
+        self.assertIn(text, out, label)
+        self.assertNotIn("CLEAN", out, "%s: the scan says CLEAN" % label)
+        self.assertNotRegex(out, r"PASS\s+gitleaks \(history", "%s: the history pass says PASS" % label)
+
+    def test_ac44a_gitleaks_git_runs_without_personal_configuration(self):
+        repo = self.history_repo("repo", 2)
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+        calls = self.gitleaks_calls()
+        git_calls = [c for c in calls if c[0].split()[:1] == ["git"]]
+        dir_calls = [c for c in calls if c[0].split()[:1] == ["dir"]]
+        self.assertEqual(len(git_calls), 1, calls)
+        args, envpart = git_calls[0]
+        self.assertRegex(args, r"(^| )--exit-code[= ]1( |$)")
+        self.assertRegex(args, r"(^| )--log-level[= ]info( |$)")
+        self.assertIn("GLOBAL=/dev/null NOSYSTEM=1", envpart, "gitleaks git ran with the personal git configuration")
+        # gitleaks dir is unchanged, and the scan's own environment is not changed by the history pass.
+        self.assertEqual(len(dir_calls), 1, calls)
+        self.assertEqual(dir_calls[0][0].split()[1:], [repo, "--no-banner", "--redact"])
+        self.assertIn("GLOBAL=%s " % os.path.join(self.home, ".gitconfig"), dir_calls[0][1] + " ")
+
+    def test_ac44b_scripted_gitleaks_results(self):
+        repo = self.history_repo("repo", 2)
+        fails_closed = (
+            ("0 commits scanned", "10:00AM INF 0 commits scanned.", 0, "0 commits scanned"),
+            ("no summary line", "10:00AM INF scan finished", 0, "no commit count"),
+            ("an ERR line", "10:00AM ERR [git] fatal: not a git repository\n10:00AM INF 2 commits scanned.", 0,
+             "error reported"),
+            ("an FTL line", "10:00AM FTL fatal error\n10:00AM INF 2 commits scanned.", 0, "error reported"),
+            ("exit 126", "10:00AM INF 2 commits scanned.", 126, "exit 126"),
+        )
+        for label, output, code, text in fails_closed:
+            with self.subTest(label):
+                fake = self.fake_gitleaks(output, code)
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_history_fails_closed(r, text, label)
+                self.assertIn("gitleaks history scan failed", r.stdout + r.stderr, label)
+        with self.subTest("exit 1: a finding"):
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.\n10:00AM WRN leaks found: 1", 1)
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, out)
+            self.assertRegex(out, r"FAIL\s+gitleaks \(history\)")
+            self.assertNotIn("CLEAN", out)
+        with self.subTest("the summary line on stdout"):
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.", 0, stream="stdout")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout + r.stderr, r"PASS\s+gitleaks \(history, 2 commits\)")
+
+    def test_ac44c_commits_cannot_be_counted(self):
+        repo = self.history_repo("repo", 2)
+        fake_gl = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        fake_git = self.fake_git('for a in "$@"; do [ "$a" = rev-list ] && exit 128; done\nexec %s "$@"\n'
+                                 % shlex.quote(self.real_git()))
+        r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+        self.assert_history_fails_closed(r, "cannot count the commits", "git rev-list exits 128")
+
+    def test_ac44d_a_repository_with_no_commits_passes(self):
+        repo = self.history_repo("empty", 0)
+        fake = self.fake_gitleaks("10:00AM INF 0 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"PASS\s+gitleaks \(history, 0 commits\)")
+
+    def test_ac44e_without_history_no_gitleaks_git_call(self):
+        repo = self.history_repo("repo", 2)
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""), history=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c for c in self.gitleaks_calls() if c[0].split()[:1] == ["git"]], [])
+
+    def test_ac44f_history_without_a_usable_gitleaks_exits_2(self):
+        repo = self.history_repo("repo", 2)
+        with self.subTest("no gitleaks on PATH"):
+            r = self.history_scan(repo, self.git_only_path())
+            self.assert_history_fails_closed(r, "gitleaks not installed", "no gitleaks")
+            self.assertIn("gitleaks history scan did not run", r.stdout + r.stderr)
+            self.assertFalse([l for l in (r.stdout + r.stderr).splitlines() if "SKIP" in l and "history" in l])
+        with self.subTest("a gitleaks that cannot be executed (mode 0644)"):
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.", mode=0o644)
+            r = self.history_scan(repo, fake, self.git_only_path())
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 2, out)
+            self.assertTrue("gitleaks not installed" in out or "gitleaks did not start" in out, out)
+            self.assertNotIn("CLEAN", out)
+            self.assertNotRegex(out, r"PASS\s+gitleaks \(history")
+
+    def test_ac44g_history_needs_a_real_git_folder(self):
+        for kind in ("gitfile", "symlink"):
+            with self.subTest(kind):
+                repo = self.history_repo("repo-" + kind, 2)
+                away = os.path.join(self.world, "away-%s.git" % kind)
+                os.rename(os.path.join(repo, ".git"), away)
+                if kind == "gitfile":
+                    write(os.path.join(repo, ".git"), "gitdir: %s\n" % away)
+                else:
+                    os.symlink(away, os.path.join(repo, ".git"))
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_history_fails_closed(r, ".git is not a folder", kind)
+
+    def test_ac44h_without_history_a_missing_gitleaks_is_a_skip(self):
+        repo = self.history_repo("repo", 2)
+        r = self.history_scan(repo, self.git_only_path(), history=False)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("SKIP", out)
+        self.assertIn("CLEAN", out)
 
 
 if __name__ == "__main__":

@@ -45,12 +45,39 @@ Review carry-overs L3 and L4 (card 0.18, after f70e664):
 - check without names reports a new folder whose .git is a file or a
   symlink as "<folder>: .git is not a folder" (exit 1, a failing part), not
   as "not in the record".
+
+Fourth amendment (spec 0.18 section 5.4.2, criteria 39 to 43):
+- The finding lines are matched exactly (after stripping), as the spec
+  words them. "Refused" means check, after a clean record, exits 1 with the
+  line, and record exits 2 with the record byte-identical.
+- The wrapper also fakes os.scandir (renamed entries keep the real entry's
+  type; added ones are backed by an empty file), logs every os.scandir call,
+  can fake os.path.realpath for given paths, and can patch guard globals
+  in-process (MAX_DEPTH, MAX_ENTRIES; "@sha1-raises" replaces the guard's
+  `hashlib` with one whose sha1 raises, the "patched helper" of criterion
+  41). Pinned: the guard reaches SHA-1 through its module-level `hashlib`,
+  and lists nothing inside a top .git with os.scandir (criterion 40 checks
+  the scandir log); listings inside .git use os.listdir as today.
+- The `walked <n> entries in <s> s` line is the last line of stdout.
+- Index files are written byte by byte by the tests (versions 2, 3, 4);
+  only criterion 39's gitlink is added with the real git, as the spec says.
+- Every planted core.fsmonitor would only touch a marker in the world; each
+  test asserts it is absent. Git fixtures run with GIT_CONFIG_GLOBAL=/dev/null,
+  GIT_CONFIG_NOSYSTEM=1 and GIT_CEILING_DIRECTORIES at the world.
+- Existing tests (section 10, "Existing tests that change"): the criterion 37
+  rename worlds already keep the renamed-away and renamed-in folders in the
+  world, outside its root, so they produce no nested .git or bare-shaped
+  line; no existing test asserts exact output; no fixture under the root
+  holds a symlink leaving it.
 """
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,12 +89,23 @@ TOOL = os.path.join(LIBRARY, TOOL_REL)
 TIMEOUT = 60
 # In every fixture config and hook. It must never appear in the guard's output.
 CONTENT = "GUARD-FIXTURE-CONTENT-never-printed"
+# A made-up object id for gitlinks and replace refs (no object needs to exist).
+OID = "0123456789abcdef0123456789abcdef01234567"
+# The last line of every check and record run that reached the walks (spec 0.18 5.4.2, "Output").
+WALKED = re.compile(r"^walked \d+ entries in \d+(\.\d+)? s$")
 
 _WRAPPER = '''import os, runpy, sys
+import json
 import subprocess
 _real_listdir = os.listdir
+_real_scandir = os.scandir
+_real_realpath = os.path.realpath
 _FAKES = %(fakes)r
 _MARKER = %(marker)r
+_SCANLOG = %(scanlog)r
+_PATCHES = %(patches)r
+_REALPATHS = %(realpaths)r
+_BACKING = %(backing)r
 _real_open = open
 
 
@@ -94,24 +132,138 @@ for _name in ("system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp
             setattr(_module, _name, _trap(_module.__name__ + "." + _name))
 
 
+def _raise(spec, path):
+    import errno
+    code = getattr(errno, spec["raise"])
+    raise OSError(code, os.strerror(code), path)
+
+
 def _listdir(path="."):
     if isinstance(path, (int, bytes)):
         return _real_listdir(path)
-    spec = _FAKES.get(os.path.realpath(os.fsdecode(path)))
+    spec = _FAKES.get(_real_realpath(os.fsdecode(path)))
+    if spec is not None and "raise" in spec:
+        _raise(spec, path)
     names = _real_listdir(path)
     if spec is None:
         return names
-    if "raise" in spec:
-        import errno
-        code = getattr(errno, spec["raise"])
-        raise OSError(code, os.strerror(code), path)
     renamed = [spec.get("rename", {}).get(n, n) for n in names]
     return renamed + [n for n in spec.get("add", []) if n not in renamed]
 
 
+class _Entry:
+    """A DirEntry under another name: everything but the name and path comes from a real entry."""
+
+    def __init__(self, real, name, folder):
+        self._real, self.name, self.path = real, name, os.path.join(folder, name)
+
+    def is_dir(self, follow_symlinks=True):
+        return self._real.is_dir(follow_symlinks=follow_symlinks)
+
+    def is_file(self, follow_symlinks=True):
+        return self._real.is_file(follow_symlinks=follow_symlinks)
+
+    def is_symlink(self):
+        return self._real.is_symlink()
+
+    def stat(self, follow_symlinks=True):
+        return self._real.stat(follow_symlinks=follow_symlinks)
+
+    def inode(self):
+        return self._real.inode()
+
+    def __fspath__(self):
+        return self.path
+
+
+class _Listing:
+    def __init__(self, entries):
+        self._it = iter(entries)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._it)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+
+def _scandir(path="."):
+    if isinstance(path, int):
+        logged = "<fd>"
+    else:
+        logged = os.path.abspath(os.fsdecode(path))
+    with _real_open(_SCANLOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(logged) + "\\n")
+    if isinstance(path, (int, bytes)):
+        return _real_scandir(path)
+    folder = os.fsdecode(path)
+    spec = _FAKES.get(_real_realpath(folder))
+    if spec is None:
+        return _real_scandir(path)
+    if "raise" in spec:
+        _raise(spec, path)
+    with _real_scandir(path) as it:
+        real = list(it)
+    out, names = [], []
+    for e in real:
+        n = spec.get("rename", {}).get(e.name, e.name)
+        out.append(e if n == e.name else _Entry(e, n, folder))
+        names.append(n)
+    backing = None
+    for n in spec.get("add", []):
+        if n in names:
+            continue
+        if backing is None:
+            with _real_scandir(os.path.dirname(_BACKING)) as it:
+                backing = [e for e in it if e.name == os.path.basename(_BACKING)][0]
+        out.append(_Entry(backing, n, folder))
+    return _Listing(out)
+
+
+def _realpath(path, *args, **kwargs):
+    if not isinstance(path, (int, bytes)) and os.path.abspath(os.fsdecode(path)) in _REALPATHS:
+        return _REALPATHS[os.path.abspath(os.fsdecode(path))]
+    return _real_realpath(path, *args, **kwargs)
+
+
 os.listdir = _listdir
+os.scandir = _scandir
+os.path.realpath = _realpath
 sys.argv = [%(tool)r] + sys.argv[1:]
-runpy.run_path(%(tool)r, run_name="__main__")
+if not _PATCHES:
+    runpy.run_path(%(tool)r, run_name="__main__")
+else:
+    # In-process patches (spec 0.18 5.4.2: "a test may patch them in-process"): load the guard without
+    # running it, change its globals, then run its main().
+    _g = runpy.run_path(%(tool)r, run_name="git_guard_under_test")["main"].__globals__
+    for _k, _v in _PATCHES.items():
+        if _k == "@sha1-raises":
+            import hashlib as _hashlib
+
+            class _HashlibShim:
+                def __getattr__(self, name):
+                    return getattr(_hashlib, name)
+
+                def sha1(self, *a, **k):
+                    raise RuntimeError("patched helper: sha1")
+
+                def new(self, name, *a, **k):
+                    if str(name).lower().replace("-", "") == "sha1":
+                        raise RuntimeError("patched helper: sha1")
+                    return _hashlib.new(name, *a, **k)
+            _g["hashlib"] = _HashlibShim()
+        else:
+            _g[_k] = _v
+    sys.exit(_g["main"]())
 '''
 
 
@@ -133,6 +285,63 @@ def remove(path):
         shutil.rmtree(path)
     elif os.path.lexists(path):
         os.remove(path)
+
+
+# ----- hand-written index files (spec 0.18 5.4.2, "Index parsing"; no git) ----------------------------
+REGULAR = 0o100644
+GITLINK = 0o160000
+
+
+def ix_varint(v):
+    """git's offset varint (the inverse of: v = b & 0x7f; while b & 0x80: b = next; v = ((v + 1) << 7) | ...)."""
+    out = [v & 0x7f]
+    v >>= 7
+    while v:
+        v -= 1
+        out.append(0x80 | (v & 0x7f))
+        v >>= 7
+    return bytes(reversed(out))
+
+
+def ix_entry(path, mode=REGULAR, version=2, prev=b"", extended=False, name_len=None, total_len=None,
+             stat_byte=0, strip=None):
+    """One index entry. Versions 2 and 3: fixed part, path, NULs to `total_len` (default: the next multiple of
+    8 from the real path length, at least one NUL). Version 4: fixed part, varint N (the bytes removed from
+    `prev`; `strip` overrides it and then `path` is the whole suffix), suffix, NUL. `stat_byte` fills ctime,
+    mtime, dev and ino."""
+    flags = (min(len(path), 0xFFF) if name_len is None else name_len) | (0x4000 if extended else 0)
+    head = bytes([stat_byte]) * 24 + struct.pack(">I", mode) + b"\0" * 12 + bytes(range(1, 21)) \
+        + struct.pack(">H", flags) + (b"\0\0" if extended else b"")
+    if version == 4:
+        if strip is not None:
+            return head + ix_varint(strip) + path + b"\0"
+        common = 0
+        while common < min(len(prev), len(path)) and prev[common] == path[common]:
+            common += 1
+        return head + ix_varint(len(prev) - common) + path[common:] + b"\0"
+    body = head + path
+    length = (len(head) + len(path) + 8) & ~7 if total_len is None else total_len
+    return body + b"\0" * (length - len(body))
+
+
+def ix_extension(signature, data):
+    return signature + struct.pack(">I", len(data)) + data
+
+
+def ix_index(version, entries, extensions=b"", count=None, skip_hash=False, signature=b"DIRC"):
+    """Header, the entries (bytes), extensions, and the trailer: SHA-1 of the rest, or 20 zero bytes."""
+    body = signature + struct.pack(">II", version, len(entries) if count is None else count) \
+        + b"".join(entries) + extensions
+    return body + (b"\0" * 20 if skip_hash else hashlib.sha1(body).digest())
+
+
+def ix_build(version, items, **kwargs):
+    """An index of `items` ([(path bytes, mode)]); in version 3 every second entry has the extended flag."""
+    entries, prev = [], b""
+    for i, (path, mode) in enumerate(items):
+        entries.append(ix_entry(path, mode, version, prev, extended=(version == 3 and i % 2 == 1)))
+        prev = path
+    return ix_index(version, entries, **kwargs)
 
 
 class GitGuardTest(unittest.TestCase):
@@ -166,6 +375,14 @@ class GitGuardTest(unittest.TestCase):
         self.git_marker = os.path.join(self.world, "fake-git-ran")
         self.process_marker = os.path.join(self.world, "process-started")
         write(os.path.join(self.fakebin, "git"), "#!/bin/sh\ntouch '%s'\nexit 1\n" % self.git_marker, 0o755)
+        # Every planted core.fsmonitor (criteria 39 to 43) would only touch this marker; it must stay absent.
+        self.fsmonitor_marker = os.path.join(self.world, "fsmonitor-ran")
+        self.fsmonitor_cmd = "touch %s" % self.fsmonitor_marker
+        self.scan_log = os.path.join(self.world, "scandir.log")
+        self.backing = os.path.join(self.world, "fake-entry-backing")
+        write(self.backing, "")
+        # Strings that must never appear in the guard's output (no absolute path, spec 0.18 5.4.2).
+        self.no_print = [self.world]
         # The workshop also holds folders that are not repositories.
         os.makedirs(os.path.join(self.root, ".cache"))
         os.makedirs(os.path.join(self.root, "plain"))
@@ -175,6 +392,7 @@ class GitGuardTest(unittest.TestCase):
 
     def tearDown(self):
         self.assertFalse(os.path.exists(self.git_marker), "the guard started git")
+        self.assertFalse(os.path.exists(self.fsmonitor_marker), "a planted core.fsmonitor ran")
         started = read_bytes(self.process_marker).decode() if os.path.exists(self.process_marker) else ""
         self.assertEqual(started, "", "the guard started a process: %s" % started.split())
 
@@ -184,7 +402,7 @@ class GitGuardTest(unittest.TestCase):
         drop = ("GIT_", "GH_", "GITHUB_", "SSH_", "CLAUDE", "STARLIGHT_", "XDG_")
         env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
         env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C", "LC_ALL": "C",
-                    "HOME": os.path.join(self.world, "home")})
+                    "HOME": os.path.join(self.world, "home"), "GIT_CEILING_DIRECTORIES": self.world})
         return env
 
     def make_repo(self, path):
@@ -203,23 +421,29 @@ class GitGuardTest(unittest.TestCase):
         env["PATH"] = self.fakebin + os.pathsep + env.get("PATH", "")
         return env
 
-    def run_guard(self, *args, fakes=None):
+    def run_guard(self, *args, fakes=None, patches=None, realpaths=None):
         """The guard copy, started as the operator starts it (python3 -I ...), through the wrapper that traps
-        every process start; with `fakes`, the wrapper also fakes os.listdir for the given folders
-        (criterion 38)."""
+        every process start; with `fakes`, the wrapper also fakes os.listdir and os.scandir for the given
+        folders (criteria 38, 40, 42, 43); `patches` replace guard globals in-process (MAX_DEPTH,
+        MAX_ENTRIES, or "@sha1-raises"); `realpaths` fake os.path.realpath for the given paths. Every
+        os.scandir call is logged to self.scan_log."""
         self.wrappers += 1
         script = os.path.join(self.world, "guard-wrapper-%d.py" % self.wrappers)
-        write(script, _WRAPPER % {"fakes": fakes or {}, "tool": self.guard, "marker": self.process_marker})
+        write(script, _WRAPPER % {"fakes": fakes or {}, "tool": self.guard, "marker": self.process_marker,
+                                  "scanlog": self.scan_log, "patches": patches or {},
+                                  "realpaths": realpaths or {}, "backing": self.backing})
         r = subprocess.run([sys.executable, "-I", script] + list(args), cwd=self.world, env=self.env(),
                            capture_output=True, text=True, timeout=TIMEOUT)
         self.assertNotIn(CONTENT, r.stdout + r.stderr, "the guard printed file content")
+        for s in self.no_print:
+            self.assertNotIn(s, r.stdout + r.stderr, "the guard printed an absolute path")
         return r
 
-    def record(self, *names, fakes=None):
-        return self.run_guard("record", *names, fakes=fakes)
+    def record(self, *names, fakes=None, patches=None, realpaths=None):
+        return self.run_guard("record", *names, fakes=fakes, patches=patches, realpaths=realpaths)
 
-    def check(self, *names, fakes=None):
-        return self.run_guard("check", *names, fakes=fakes)
+    def check(self, *names, fakes=None, patches=None, realpaths=None):
+        return self.run_guard("check", *names, fakes=fakes, patches=patches, realpaths=realpaths)
 
     def record_ok(self, *names):
         r = self.record(*names)
@@ -240,9 +464,9 @@ class GitGuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "%s: %s" % (label, r.stdout + r.stderr))
         self.assert_line(r, *words, label=label)
 
-    def assert_record_refused(self, label, fakes=None, names=()):
+    def assert_record_refused(self, label, fakes=None, names=(), patches=None, realpaths=None):
         before = self.record_bytes()
-        r = self.record(*names, fakes=fakes)
+        r = self.record(*names, fakes=fakes, patches=patches, realpaths=realpaths)
         self.assertEqual(r.returncode, 2, "%s: %s" % (label, r.stdout + r.stderr))
         self.assertEqual(self.record_bytes(), before, "%s: record changed the record file" % label)
 
@@ -642,6 +866,622 @@ class GitGuardTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, "%s: %s" % (kind, out))
                 self.assert_line(r, "newcomer", ".git is not a folder", label=kind)
                 self.assertNotIn("not in the record", out.lower(), "%s: reported as not in the record" % kind)
+
+    # ===== fourth amendment, 5.4.2: criteria 39 to 43 ==========================================
+    def lines(self, r):
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines()]
+
+    def assert_has_line(self, r, expected, label="", fold=False, prefix=False):
+        """Some output line equals `expected` (or starts with it, with `prefix`); a tuple means any of them."""
+        options = expected if isinstance(expected, tuple) else (expected,)
+        norm = (lambda s: s.casefold()) if fold else (lambda s: s)
+        got = self.lines(r)
+        hits = [l for l in got for e in options
+                if (norm(l).startswith(norm(e)) if prefix else norm(l) == norm(e))]
+        self.assertTrue(hits, "%s: no line %s%r in %r" % (label, "starting with " if prefix else "", expected, got))
+
+    def assert_no_line(self, r, text, label=""):
+        bad = [l for l in self.lines(r) if text in l]
+        self.assertFalse(bad, "%s: unexpected line(s) holding %r: %r" % (label, text, bad))
+
+    def assert_refused(self, label, *expected, names=(), fakes=None, patches=None, realpaths=None, fold=False,
+                       prefix=False):
+        """"Refused" (spec 0.18 section 10, criteria 39 to 45): check, after a clean record made before the
+        change, exits 1 with each expected line; record exits 2 with the record byte-identical."""
+        r = self.check(*names, fakes=fakes, patches=patches, realpaths=realpaths)
+        self.assertEqual(r.returncode, 1, "%s (check): %s" % (label, r.stdout + r.stderr))
+        for e in expected:
+            self.assert_has_line(r, e, label, fold=fold, prefix=prefix)
+        self.assert_record_refused(label, fakes=fakes, names=names, patches=patches, realpaths=realpaths)
+        return r
+
+    def assert_passes(self, label, names=(), fakes=None, realpaths=None):
+        r = self.check(*names, fakes=fakes, realpaths=realpaths)
+        self.assertEqual(r.returncode, 0, "%s: %s" % (label, r.stdout + r.stderr))
+        return r
+
+    def scandir_calls(self):
+        if not os.path.exists(self.scan_log):
+            return []
+        with open(self.scan_log, encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+    def write_index(self, data, repo=None):
+        path = os.path.join(repo or self.r1, ".git", "index")
+        remove(path)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def bare_shape(self, folder, head="ref: refs/heads/main\n", names=("HEAD", "objects", "refs")):
+        write(os.path.join(folder, names[0]), head)
+        os.makedirs(os.path.join(folder, names[1]))
+        os.makedirs(os.path.join(folder, names[2]))
+
+    def plant_sub_git(self, where):
+        """Row 15: a git folder not named .git, core.bare=false, core.fsmonitor writing the marker."""
+        os.makedirs(os.path.join(where, "objects", "info"))
+        os.makedirs(os.path.join(where, "refs", "heads"))
+        write(os.path.join(where, "HEAD"), "ref: refs/heads/main\n")
+        write(os.path.join(where, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+              "\tfsmonitor = %s\n" % self.fsmonitor_cmd)
+
+    def add_gitlink(self, repo, path="sub"):
+        """The real git, outside the guard, before any gitfile exists (so git never sees a nested repository)."""
+        subprocess.run(["git", "-C", repo, "update-index", "--add", "--cacheinfo", "160000,%s,%s" % (OID, path)],
+                       env=self.git_env(), check=True, capture_output=True, timeout=TIMEOUT)
+
+    def test_wrapper_fakes_scandir_realpath_and_patches(self):
+        """A fixture check of the harness itself (it must pass before and after the fix): the faked
+        os.scandir renames and adds entries and raises, every call is logged, os.path.realpath is faked for
+        one path, and in-process patches reach the module's globals."""
+        folder = os.path.join(self.root, ".cache", "fx")
+        write(os.path.join(folder, "xgit"), "")
+        os.makedirs(os.path.join(folder, "sub"))
+        broken = os.path.join(self.root, ".cache", "broken")
+        os.makedirs(broken)
+        link = os.path.join(folder, "lnk")
+        os.symlink("sub", link)
+        probe = os.path.join(self.world, "scandir-probe.py")
+        write(probe, "import hashlib, json, os, sys\nMAX_DEPTH = 64\n\n\ndef main():\n"
+                     "    folder, link, want, broken = sys.argv[1:5]\n"
+                     "    with os.scandir(folder) as it:\n"
+                     "        got = sorted([e.name, e.is_dir(follow_symlinks=False), e.is_symlink()] for e in it)\n"
+                     "    try:\n        os.scandir(broken)\n        err = None\n"
+                     "    except OSError as e:\n        err = type(e).__name__\n"
+                     "    try:\n        hashlib.sha1(b'')\n        sha1 = 'ok'\n"
+                     "    except RuntimeError:\n        sha1 = 'raised'\n"
+                     "    print(json.dumps({'scandir': got, 'listdir': sorted(os.listdir(folder)),\n"
+                     "                      'realpath': os.path.realpath(link) == want, 'err': err,\n"
+                     "                      'depth': MAX_DEPTH, 'sha1': sha1}))\n    return 0\n\n\n"
+                     "if __name__ == '__main__':\n    sys.exit(main())\n")
+        saved, self.guard = self.guard, probe
+        want = os.path.join(self.root, "r2", ".GIT")
+        fakes = {folder: {"rename": {"xgit": ".GIT"}, "add": ["Head"]}, broken: {"raise": "EIO"}}
+        try:
+            remove(self.scan_log)
+            plain = self.run_guard(folder, link, want, broken, fakes=fakes, realpaths={link: want})
+            patched = self.run_guard(folder, link, want, broken, fakes=fakes, realpaths={link: want},
+                                     patches={"MAX_DEPTH": 3, "@sha1-raises": True})
+        finally:
+            self.guard = saved
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        got = json.loads(plain.stdout)
+        self.assertEqual(got["scandir"], [[".GIT", False, False], ["Head", False, False], ["lnk", False, True],
+                                          ["sub", True, False]])
+        self.assertEqual(got["listdir"], [".GIT", "Head", "lnk", "sub"])
+        self.assertEqual((got["realpath"], got["err"], got["depth"], got["sha1"]), (True, "OSError", 64, "ok"))
+        self.assertEqual(patched.returncode, 0, patched.stdout + patched.stderr)
+        got = json.loads(patched.stdout)
+        self.assertEqual((got["depth"], got["sha1"]), (3, "raised"))
+        self.assertEqual(self.scandir_calls().count(folder), 2)
+
+    # 39 --------------------------------------------------------------------
+    def test_ac39a_the_row_15_world_is_refused(self):
+        self.record_ok()
+        self.add_gitlink(self.r1)
+        self.plant_sub_git(os.path.join(self.root, ".cache", "sub.git"))
+        write(os.path.join(self.r1, "sub", ".git"), "gitdir: ../../.cache/sub.git\n")
+        expected = ("r1: gitlink in the index: sub", "r1: nested .git: sub/.git", "bare-shaped folder: .cache/sub.git")
+        self.assert_refused("the row 15 world", *expected)
+        self.assert_refused("the row 15 world (check r1)", *expected, names=("r1",))
+
+    def test_ac39b_each_part_alone_is_refused(self):
+        sub_git = os.path.join(self.root, ".cache", "sub.git")
+        gitfile = os.path.join(self.r1, "sub", ".git")
+        index = os.path.join(self.r1, ".git", "index")
+        with self.subTest("the gitlink alone"):
+            try:
+                self.record_ok()
+                self.add_gitlink(self.r1)
+                r = self.assert_refused("the gitlink alone", "r1: gitlink in the index: sub")
+                self.assert_no_line(r, "nested .git", "the gitlink alone")
+            finally:
+                remove(index)
+        with self.subTest("the gitfile alone"):
+            try:
+                self.record_ok()
+                write(gitfile, "gitdir: ../../.cache/sub.git\n")
+                r = self.assert_refused("the gitfile alone", "r1: nested .git: sub/.git")
+                self.assert_no_line(r, "gitlink", "the gitfile alone")
+            finally:
+                remove(os.path.join(self.r1, "sub"))
+        with self.subTest("sub.git alone"):
+            try:
+                self.record_ok()
+                self.plant_sub_git(sub_git)
+                self.assert_refused("sub.git alone", "bare-shaped folder: .cache/sub.git")
+            finally:
+                remove(sub_git)
+        with self.subTest("sub.git outside the root"):
+            self.record_ok()
+            self.add_gitlink(self.r1)
+            self.plant_sub_git(os.path.join(self.world, "sub.git"))
+            write(gitfile, "gitdir: ../../../sub.git\n")
+            self.assert_refused("sub.git outside the root", "r1: gitlink in the index: sub", "r1: nested .git: sub/.git")
+
+    # 40 --------------------------------------------------------------------
+    def test_ac40a_nested_git_and_gitmodules_in_a_work_tree(self):
+        r1, join = self.r1, os.path.join
+        elsewhere = join(self.world, "elsewhere.git")
+
+        def dangling():
+            os.makedirs(join(r1, "d"))
+            os.symlink(join(self.root, ".cache", "no-such-entry"), join(r1, "d", ".git"))
+
+        cases = (
+            ("a .git folder in a/", lambda: os.makedirs(join(r1, "a", ".git")), "nested .git: a/.git", None, "a"),
+            ("a .git gitfile in a/b/c/", lambda: write(join(r1, "a", "b", "c", ".git"), "gitdir: %s\n" % elsewhere),
+             "nested .git: a/b/c/.git", None, "a"),
+            ("a dangling symlink named .git", dangling, "nested .git: d/.git", None, "d"),
+            ("an empty regular file named .git", lambda: write(join(r1, "e", ".git"), ""), "nested .git: e/.git",
+             None, "e"),
+            ("a/.GIT", lambda: os.makedirs(join(r1, "a", ".GIT")), "nested .git: a/.GIT", None, "a"),
+            (".GIT through a faked listing", lambda: write(join(r1, "f", "xgit"), ""), "nested .git: f/.GIT",
+             {join(r1, "f"): {"rename": {"xgit": ".GIT"}}}, "f"),
+            (".g<U+200C>it through a faked listing", lambda: write(join(r1, "f", "xgit"), ""), "nested .git: f/.g?it",
+             {join(r1, "f"): {"rename": {"xgit": ".g‌it"}}}, "f"),
+            ("a .gitmodules at the top", lambda: write(join(r1, ".gitmodules"), ""), ".gitmodules: .gitmodules",
+             None, ".gitmodules"),
+            ("a .gitmodules in a/b/", lambda: write(join(r1, "a", "b", ".gitmodules"), ""),
+             ".gitmodules: a/b/.gitmodules", None, "a"),
+            ("a folder named .gitmodules", lambda: os.makedirs(join(r1, "m", ".gitmodules")),
+             ".gitmodules: m/.gitmodules", None, "m"),
+            (".GITMODULES through a faked listing", lambda: write(join(r1, "g", "xmods"), ""),
+             ".gitmodules: g/.GITMODULES", {join(r1, "g"): {"rename": {"xmods": ".GITMODULES"}}}, "g"),
+        )
+        for label, build, line, fakes, made in cases:
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    self.assert_refused(label, "r1: " + line, fakes=fakes)
+                finally:
+                    remove(join(r1, made))
+
+    def test_ac40b_near_names_pass(self):
+        write(os.path.join(self.r1, "git"), "")
+        os.makedirs(os.path.join(self.r1, ".github", "workflows"))
+        write(os.path.join(self.r1, ".gitignore"), "*.tmp\n")
+        self.record_ok()
+        self.assert_passes("a file named git, a .github folder and a .gitignore")
+
+    def test_ac40c_the_walk_never_enters_the_top_git(self):
+        top = os.path.join(self.r1, ".git")
+        os.makedirs(os.path.join(top, "objects", "zz", ".git"))
+        self.record_ok()
+        remove(self.scan_log)
+        r = self.assert_passes("a .git folder inside r1/.git/objects")
+        self.assert_no_line(r, "objects")
+        calls = self.scandir_calls()
+        self.assertIn(self.r1, calls, "the work-tree walk did not list r1 with os.scandir")
+        self.assertEqual([c for c in calls if c == top or c.startswith(top + os.sep)], [],
+                         "os.scandir listed r1/.git or a folder below it")
+
+    # 41 --------------------------------------------------------------------
+    CLEAN = [(b"a.txt", REGULAR), (b"b/c.txt", REGULAR)]
+
+    def test_ac41a_gitlinks_in_index_versions_2_3_4(self):
+        long_path = b"d/" + b"x" * 298
+        for version in (2, 3, 4):
+            with self.subTest(version=version):
+                self.write_index(ix_build(version, self.CLEAN))
+                self.record_ok()
+                self.assert_passes("version %d without a gitlink" % version)
+                for label, items, line, prefix in (
+                        ("a gitlink", self.CLEAN + [(b"sub", GITLINK)], "r1: gitlink in the index: sub", False),
+                        ("a 300-byte gitlink path", self.CLEAN + [(long_path, GITLINK)],
+                         "r1: gitlink in the index: d/xxxxxxxxxxxxxxxxxxxx", True),
+                        ("a gitlink sharing a prefix with the previous entry",
+                         [(b"sub/x", REGULAR), (b"sub2", GITLINK)], "r1: gitlink in the index: sub2", False)):
+                    with self.subTest(version=version, case=label):
+                        self.write_index(ix_build(version, items))
+                        self.assert_refused("version %d, %s" % (version, label), line, prefix=prefix)
+                self.write_index(ix_build(version, self.CLEAN))
+                self.assert_passes("version %d without a gitlink, again" % version)
+
+    def test_ac41b_git_or_gitmodules_paths_in_the_index(self):
+        self.record_ok()
+        for path in (b"a/.git/config", b".gitmodules"):
+            with self.subTest(path.decode()):
+                self.write_index(ix_build(2, [(path, REGULAR)]))
+                self.assert_refused(path.decode(), "r1: .git or .gitmodules in the index: " + path.decode())
+
+    def test_ac41c_index_that_cannot_be_parsed(self):
+        clean = [ix_entry(p, m) for p, m in self.CLEAN]
+        valid = ix_index(2, clean)
+        body = valid[:-20]
+        changed = bytearray(valid)
+        changed[12 + 45] ^= 0xFF                      # inside the first entry's object id
+        padded = bytearray(ix_entry(b"a.txt"))
+        padded[-1] = ord("x")                         # a.txt: 62 + 5 bytes, then 5 NULs; the last one is not NUL
+        long4 = b"a" * 4000
+        cases = (
+            ("signature DIRX", ix_index(2, clean, signature=b"DIRX"), "signature"),
+            ("version 1", ix_index(1, clean), "version 1"),
+            ("version 5", ix_index(5, clean), "version 5"),
+            ("cut by 1 byte (trailer recomputed)", body[:-1] + hashlib.sha1(body[:-1]).digest(), "truncated"),
+            ("the file cut by 1 byte", valid[:-1], ("checksum", "truncated")),
+            ("an entry count one higher", ix_index(2, clean, count=3), "truncated"),
+            ("one byte changed in an entry", bytes(changed), "checksum"),
+            ("version 2 with the extended flag", ix_index(2, [ix_entry(b"a.txt", extended=True)]),
+             "extended flag in version 2"),
+            ("version 4 with N larger than the previous path",
+             ix_index(4, [ix_entry(b"a", version=4), ix_entry(b"b", version=4, strip=5)]), "prefix"),
+            ("a non-NUL padding byte", ix_index(2, [bytes(padded)]), None),
+            ("a split index (link)", ix_index(2, clean, extensions=ix_extension(b"link", bytes(range(20)))),
+             "split index"),
+            ("a required extension abcd", ix_index(2, clean, extensions=ix_extension(b"abcd", b"1234")),
+             "required extension"),
+            ("an extension running past the trailer",
+             ix_index(2, clean, extensions=b"TREE" + struct.pack(">I", 100) + b"1234"), "truncated"),
+            ("a 4097-byte path in version 2", ix_index(2, [ix_entry(b"p/" + b"q" * 4095, GITLINK)]), "path too long"),
+            ("a version 4 path rebuilt to 4097 bytes",
+             ix_index(4, [ix_entry(long4, version=4), ix_entry(long4 + b"b" * 97, version=4, prev=long4)]),
+             "path too long"),
+        )
+        self.record_ok()
+        for label, data, reason in cases:
+            with self.subTest(label):
+                self.write_index(data)
+                if reason is None:
+                    self.assert_refused(label, "r1: index cannot be parsed (", prefix=True)
+                else:
+                    reasons = reason if isinstance(reason, tuple) else (reason,)
+                    self.assert_refused(label, tuple("r1: index cannot be parsed (%s)" % x for x in reasons))
+        with self.subTest("64 MiB plus 1 byte"):
+            index = self.write_index(b"")
+            with open(index, "wb") as f:
+                f.truncate(64 * 1024 * 1024 + 1)
+            self.assert_refused("64 MiB plus 1 byte", "r1: index cannot be parsed (too large)")
+        with self.subTest(".git/index a symlink to a valid index"):
+            target = os.path.join(self.world, "valid-index")
+            with open(target, "wb") as f:
+                f.write(valid)
+            index = self.write_index(b"")
+            os.remove(index)
+            os.symlink(target, index)
+            self.assert_refused("a symlink", "r1: index cannot be parsed (", prefix=True)
+            os.remove(index)
+        with self.subTest("a folder named index"):
+            remove(os.path.join(self.r1, ".git", "index"))
+            os.mkdir(os.path.join(self.r1, ".git", "index"))
+            self.assert_refused("a folder", "r1: index cannot be parsed (", prefix=True)
+            os.rmdir(os.path.join(self.r1, ".git", "index"))
+
+    def test_ac41d_index_forms_that_pass(self):
+        clean = [ix_entry(p, m) for p, m in self.CLEAN]
+        self.record_ok()
+        for label, data in (("index.skipHash: a trailer of 20 zero bytes", ix_index(2, clean, skip_hash=True)),
+                            ("optional extensions are skipped",
+                             ix_index(2, clean, extensions=ix_extension(b"TREE", bytes(6))
+                                      + ix_extension(b"ZZZZ", b"abc"))),
+                            ("a missing index", None)):
+            with self.subTest(label):
+                if data is None:
+                    remove(os.path.join(self.r1, ".git", "index"))
+                else:
+                    self.write_index(data)
+                self.assert_passes(label)
+
+    def test_ac41e_4096_byte_paths(self):
+        path = b"p/" + b"q" * 4094
+        self.assertEqual(len(ix_entry(path, GITLINK)), 4160)
+        self.assertEqual(len(ix_entry(path, GITLINK, 3, extended=True)), 4168)
+        self.assertEqual(len(ix_entry(path, GITLINK, 3, extended=True, total_len=4160)), 4160)
+        positive = (
+            ("version 2: a 4096-byte gitlink path, entry length 4160",
+             ix_index(2, [ix_entry(path, GITLINK), ix_entry(b"sub", GITLINK)])),
+            ("version 3 (a): a 4096-byte gitlink path, entry length 4168",
+             ix_index(3, [ix_entry(path, GITLINK, 3, extended=True), ix_entry(b"sub", GITLINK, 3, extended=True)])),
+        )
+        self.record_ok()
+        for label, data in positive:
+            with self.subTest(label):
+                self.write_index(data)
+                r = self.assert_refused(label, "r1: gitlink in the index: p/qqqqqqqqqqqqqqqqqqqq",
+                                        "r1: gitlink in the index: sub", prefix=True)
+                self.assert_has_line(r, "r1: gitlink in the index: sub", label)
+                self.assert_no_line(r, "index cannot be parsed", label)
+        label = "version 3 (b): entry 1 padded from 0xFFF (4160 bytes, no NUL), entry 2's stat bytes non-zero"
+        with self.subTest(label):
+            self.write_index(ix_index(3, [ix_entry(path, GITLINK, 3, extended=True, total_len=4160),
+                                          ix_entry(b"sub", GITLINK, 3, extended=True, stat_byte=1)]))
+            r = self.assert_refused(label, "r1: index cannot be parsed (", prefix=True)
+            self.assert_no_line(r, "r1: gitlink in the index: sub", label)
+
+    def test_ac41f_an_exception_in_the_parser_is_a_refusal(self):
+        self.write_index(ix_build(2, self.CLEAN))
+        self.record_ok()
+        self.assert_refused("sha1 raises inside the parser", "r1: index cannot be parsed (internal error)",
+                            patches={"@sha1-raises": True})
+
+    # 42 --------------------------------------------------------------------
+    def test_ac42_history_rewriting(self):
+        git, join = os.path.join(self.r1, ".git"), os.path.join
+
+        def nothing():
+            pass
+
+        cases = (
+            ("an empty .git/info/grafts", lambda: write(join(git, "info", "grafts"), ""), "r1: info/grafts", None,
+             join(git, "info", "grafts")),
+            (".git/objects/info/alternates", lambda: write(join(git, "objects", "info", "alternates"),
+                                                           "../../elsewhere/objects\n"),
+             "r1: objects/info/alternates", None, join(git, "objects", "info", "alternates")),
+            ("a file under .git/refs/replace", lambda: write(join(git, "refs", "replace", OID), OID + "\n"),
+             "r1: replace refs", None, join(git, "refs", "replace")),
+            ("a refs/replace line in packed-refs",
+             lambda: write(join(git, "packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n"
+                                                     "%s refs/replace/%s\n" % (OID, OID)),
+             "r1: replace refs", None, join(git, "packed-refs")),
+            ("GRAFTS through a faked listing", nothing, "r1: info/grafts", {join(git, "info"): {"add": ["GRAFTS"]}},
+             None),
+            ("Alternates through a faked listing", nothing, "r1: objects/info/alternates",
+             {join(git, "objects", "info"): {"add": ["Alternates"]}}, None),
+            ("an empty .git/config.worktree", lambda: write(join(git, "config.worktree"), ""),
+             "r1: .git/config.worktree exists", None, join(git, "config.worktree")),
+            ("CONFIG.WORKTREE through a faked listing", nothing, "r1: .git/config.worktree exists",
+             {git: {"add": ["CONFIG.WORKTREE"]}}, None),
+        )
+        for label, build, line, fakes, made in cases:
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    self.assert_refused(label, line, fakes=fakes, fold=True)
+                finally:
+                    if made:
+                        remove(made)
+        with self.subTest("an empty refs/replace and a packed-refs without replace refs pass"):
+            os.makedirs(join(git, "refs", "replace"))
+            write(join(git, "packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n%s refs/heads/main\n" % OID)
+            self.record_ok()
+            self.assert_passes("an empty refs/replace and plain packed-refs")
+
+    # 43 --------------------------------------------------------------------
+    def test_ac43a_nested_git_outside_the_repositories(self):
+        root, join = self.root, os.path.join
+
+        def crx():
+            write(join(root, ".cache", "crx", "b", ".git", "config"), "")
+            write(join(root, ".cache", "crx", "b", ".git", "hooks", "pre-commit"), "")
+
+        cases = (
+            ("<root>/operator/x/.git, a folder", lambda: os.makedirs(join(root, "operator", "x", ".git")),
+             "operator/x/.git", join(root, "operator", "x")),
+            ("<root>/.cache/crx/b/.git, the live example", crx, ".cache/crx/b/.git", join(root, ".cache", "crx")),
+            ("<root>/.claude/y/.git, a gitfile",
+             lambda: write(join(root, ".claude", "y", ".git"), "gitdir: %s\n" % join(self.world, "elsewhere.git")),
+             ".claude/y/.git", join(root, ".claude")),
+            ("a dangling symlink <root>/.cache/.git",
+             lambda: os.symlink(join(root, ".cache", "no-such-entry"), join(root, ".cache", ".git")),
+             ".cache/.git", join(root, ".cache", ".git")),
+        )
+        for label, build, path, made in cases:
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    self.assert_refused(label, "nested .git: " + path)
+                    self.assert_refused(label + " (check r1)", "nested .git: " + path, names=("r1",))
+                finally:
+                    remove(made)
+
+    def test_ac43b_bare_shaped_folders(self):
+        z = os.path.join(self.root, ".cache", "z")
+        vendor = os.path.join(self.r1, "vendor")
+        cases = (
+            ("HEAD, objects/ and refs/", lambda: self.bare_shape(z), "bare-shaped folder: .cache/z", None, z),
+            ("the same with an empty HEAD", lambda: self.bare_shape(z, head=""), "bare-shaped folder: .cache/z",
+             None, z),
+            ("Head, Objects, REFS through a faked listing", lambda: self.bare_shape(z, names=("h", "o", "r")),
+             "bare-shaped folder: .cache/z", {z: {"rename": {"h": "Head", "o": "Objects", "r": "REFS"}}}, z),
+            ("inside a work tree, r1/vendor/z", lambda: self.bare_shape(os.path.join(vendor, "z")),
+             ("bare-shaped folder: r1/vendor/z", "r1: bare-shaped folder: vendor/z"), None, vendor),
+        )
+        for label, build, line, fakes, made in cases:
+            with self.subTest(label):
+                try:
+                    self.record_ok()
+                    build()
+                    self.assert_refused(label, line, fakes=fakes)
+                    self.assert_refused(label + " (check r1)", line, fakes=fakes, names=("r1",))
+                finally:
+                    remove(made)
+        with self.subTest("HEAD alone, and objects/ with refs/ but no HEAD, pass"):
+            write(os.path.join(self.root, ".cache", "h1", "HEAD"), "ref: refs/heads/main\n")
+            os.makedirs(os.path.join(self.root, ".cache", "h2", "objects"))
+            os.makedirs(os.path.join(self.root, ".cache", "h2", "refs"))
+            self.record_ok()
+            self.assert_passes("near misses of the bare shape")
+
+    def test_ac43c_the_root_itself_bare_shaped(self):
+        self.placeholders()
+        self.record_ok()
+        self.assert_passes("the placeholder pair alone")
+        os.makedirs(os.path.join(self.root, "objects"))
+        os.makedirs(os.path.join(self.root, "refs"))
+        self.assert_refused("the placeholder pair plus objects/ and refs/", "bare-shaped folder: .")
+
+    def elsewhere_dir(self):
+        """A folder outside the root holding a .git with a planted core.fsmonitor, and a bare-shaped folder."""
+        out = os.path.join(self.world, "elsewhere-dir")
+        if not os.path.exists(out):
+            self.bare_shape(os.path.join(out, ".git"))
+            write(os.path.join(out, ".git", "config"), "[core]\n\tfsmonitor = %s\n" % self.fsmonitor_cmd)
+            self.bare_shape(os.path.join(out, "bs"))
+        return out
+
+    def finding_count(self, r, path):
+        """Output lines whose path (after the last ': ', without a trailing ' (<Error>)') is `path`."""
+        n = 0
+        for l in self.lines(r):
+            if ": " in l and re.sub(r" \(\w+\)$", "", l.rsplit(": ", 1)[1]) == path:
+                n += 1
+        return n
+
+    def test_ac43d_symlinks_that_leave_the_root(self):
+        root, r1, join = self.root, self.r1, os.path.join
+        cache = join(root, ".cache")
+        out = self.elsewhere_dir()
+        sib = root + "-x"                     # a sibling whose name starts with the root's
+        os.makedirs(sib)
+        links = (
+            (join(cache, "t"), out, "symlink leaves root: .cache/t", ".cache/t"),
+            (join(r1, "docs"), out, "r1: symlink leaves root: docs", "docs"),
+            (join(cache, "u"), join("..", "..", "elsewhere-dir"), "symlink leaves root: .cache/u", ".cache/u"),
+            (join(cache, "c2"), out, "symlink leaves root: .cache/c2", ".cache/c2"),
+            (join(cache, "c1"), "c2", "symlink leaves root: .cache/c1", ".cache/c1"),
+            (join(cache, "d"), join(self.world, "no-such-target"), "symlink leaves root (dangling): .cache/d",
+             ".cache/d"),
+            (join(r1, "x"), join(root, "r2", ".git"), "r1: symlink into .git: x", "x"),
+            (join(cache, "sib"), sib, "symlink leaves root: .cache/sib", ".cache/sib"),
+            (join(cache, "sibd"), join(sib, "missing"), "symlink leaves root (dangling): .cache/sibd", ".cache/sibd"),
+            (join(r1, "y"), join(root, "r2", ".git", "hooks", "missing"), "r1: symlink into .git: y", "y"),
+            (join(r1, "z"), join(root, "r2", ".GIT"), "r1: symlink into .git: z", "z"),
+        )
+        self.record_ok()
+        for link, target, _, _ in links:
+            os.symlink(target, link)
+        loop = join(cache, "loop")
+        os.symlink(loop, loop)
+        # os.path.realpath does not fold case on APFS; the fake makes that independent of the volume.
+        realpaths = {join(r1, "z"): join(root, "r2", ".GIT")}
+        remove(self.scan_log)
+        r = self.check(realpaths=realpaths)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for _, _, line, path in links:
+            self.assert_has_line(r, line, line)
+            self.assertEqual(self.finding_count(r, path), 1, "%s: not exactly one finding line" % path)
+        self.assertTrue([l for l in self.lines(r) if re.match(r"^cannot read: \.cache/loop \(\w*Error\)$", l)],
+                        "no `cannot read: .cache/loop (<error class>)` line in %r" % self.lines(r))
+        self.assertEqual(self.finding_count(r, ".cache/loop"), 1)
+        self.assert_no_line(r, "nested .git", "the outside folder's contents")
+        self.assert_no_line(r, "bare-shaped", "the outside folder's contents")
+        calls = self.scandir_calls()
+        self.assertIn(cache, calls, "the root-wide walk did not list .cache with os.scandir")
+        through = [c for c in calls for p in (out, sib, join(cache, "t"), join(cache, "u"), join(cache, "c1"),
+                                             join(cache, "c2"), join(cache, "sib"), join(r1, "docs"))
+                   if c == p or c.startswith(p + os.sep)]
+        self.assertEqual(through, [], "os.scandir listed a folder through a symlink")
+        self.assert_record_refused("symlinks that leave the root", realpaths=realpaths)
+
+    def test_ac43e_a_symlink_named_git_that_leaves(self):
+        self.record_ok()
+        os.makedirs(os.path.join(self.root, ".cache", "w"))
+        os.symlink(self.elsewhere_dir(), os.path.join(self.root, ".cache", "w", ".git"))
+        self.assert_refused("a .git symlink pointing outside", "nested .git: .cache/w/.git",
+                            "symlink leaves root: .cache/w/.git")
+
+    def test_ac43f_symlinks_that_pass(self):
+        cache = os.path.join(self.root, ".cache")
+        outside_file = os.path.join(self.world, "elsewhere-file")
+        write(outside_file, "x")
+        os.symlink(os.path.join(self.root, "operator"), os.path.join(cache, "in"))
+        os.makedirs(os.path.join(cache, "a"))
+        os.symlink("..", os.path.join(cache, "a", "self"))
+        os.symlink(outside_file, os.path.join(cache, "f"))
+        os.symlink(os.path.join(cache, "missing-inside"), os.path.join(cache, "din"))
+        self.record_ok()
+        r = self.assert_passes("a link to a folder inside, a loop to the parent, a link to a file outside, "
+                               "a dangling link inside")
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "the walk did not run")
+
+    def test_ac43g_root_given_through_a_symlinked_path(self):
+        link = self.world + "-link"
+        os.symlink(self.world, link)
+        self.addCleanup(remove, link)
+        self.no_print.append(link)
+        config = os.path.join(self.operator, "starlight.config.json")
+        with open(config, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["paths"]["root"] = os.path.join(link, "root")
+        write(config, json.dumps(cfg, indent=2) + "\n")
+        cache = os.path.join(self.root, ".cache")
+        os.symlink(os.path.join(self.root, "operator"), os.path.join(cache, "in"))
+        os.symlink(os.path.join(link, "root", "plain"), os.path.join(cache, "in2"))
+        self.record_ok()
+        r = self.assert_passes("links inside the root, the root named through a symlink")
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "the walk did not run")
+        os.symlink(self.elsewhere_dir(), os.path.join(cache, "t"))
+        r = self.assert_refused("a link leaving the root, the root named through a symlink",
+                                "symlink leaves root: .cache/t")
+        self.assert_no_line(r, ".cache/in", "links inside the root")
+
+    def test_ac43h_walk_bounds(self):
+        cache = os.path.join(self.root, ".cache")
+        os.makedirs(os.path.join(cache, "a", "b", "c", "d"))
+        self.record_ok()
+        r = self.assert_refused("MAX_DEPTH 3, a folder 4 levels deep", patches={"MAX_DEPTH": 3})
+        self.assert_line(r, "walk bound exceeded", "depth", label="depth")
+        remove(os.path.join(cache, "a"))
+        for i in range(11):
+            write(os.path.join(cache, "e%02d" % i), "")
+        r = self.assert_refused("MAX_ENTRIES 10, more than 10 entries", patches={"MAX_ENTRIES": 10})
+        self.assert_line(r, "walk bound exceeded", "entries", label="entries")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
+    def test_ac43i_folders_that_cannot_be_read(self):
+        locked = os.path.join(self.root, ".cache", "locked")
+        io = os.path.join(self.root, ".cache", "io")
+        os.makedirs(locked)
+        os.makedirs(io)
+        self.record_ok()
+        os.chmod(locked, 0)
+        try:
+            self.assert_refused("a folder of mode 000", "cannot read: .cache/locked (PermissionError)")
+        finally:
+            os.chmod(locked, 0o755)
+        self.assert_refused("os.scandir raises OSError", "cannot read: .cache/io (OSError)",
+                            fakes={io: {"raise": "EIO"}})
+
+    def test_ac43j_output_limits_and_characters(self):
+        cache = os.path.join(self.root, ".cache")
+        self.record_ok()
+        for i in range(60):
+            os.makedirs(os.path.join(cache, "n%02d" % i, ".git"))
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len([l for l in self.lines(r) if l.startswith("nested .git:")]), 50,
+                         "not 50 finding lines: %r" % self.lines(r))
+        self.assert_has_line(r, "... and 10 more", "60 findings")
+        for i in range(60):
+            remove(os.path.join(cache, "n%02d" % i))
+        os.makedirs(os.path.join(cache, "a\nbé", ".git"))
+        self.assert_refused("a newline and a non-ASCII letter", "nested .git: .cache/a?b?/.git")
+
+    def test_ac43k_walked_line_ends_every_run(self):
+        r = self.record()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "record")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "check, passing")
+        os.makedirs(os.path.join(self.root, ".cache", "x", ".git"))
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "check, failing")
 
 
 if __name__ == "__main__":
