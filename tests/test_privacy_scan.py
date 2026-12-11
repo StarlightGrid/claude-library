@@ -539,6 +539,13 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertNotRegex(out, r"PASS\s+gitleaks \(history", "%s: the history pass says PASS" % label)
 
     def test_ac44a_gitleaks_git_runs_without_personal_configuration(self):
+        """gitleaks git runs with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1; gitleaks dir is
+        unchanged.
+
+        Limit (best effort): the "scan's own environment is not changed" check reads only the environment
+        the `gitleaks dir` call saw. That call runs before the history pass, so it cannot see a change the
+        history pass makes to os.environ afterwards; it catches only a change made before or around the
+        dir pass (for example a module-level os.environ edit)."""
         repo = self.history_repo("repo", 2)
         fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
         r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
@@ -553,7 +560,8 @@ class PrivacyDigestTest(unittest.TestCase):
         self.assertRegex(args, r"(^| )--exit-code[= ]1( |$)")
         self.assertRegex(args, r"(^| )--log-level[= ]info( |$)")
         self.assertIn("GLOBAL=/dev/null NOSYSTEM=1", envpart, "gitleaks git ran with the personal git configuration")
-        # gitleaks dir is unchanged, and the scan's own environment is not changed by the history pass.
+        # gitleaks dir is unchanged, and the scan's own environment is not changed (best effort: see the
+        # docstring; the dir call runs before the history pass).
         self.assertEqual(len(dir_calls), 1, calls)
         self.assertEqual(dir_calls[0][0].split()[1:], [repo, "--no-banner", "--redact"])
         self.assertIn("GLOBAL=%s " % os.path.join(self.home, ".gitconfig"), dir_calls[0][1] + " ")

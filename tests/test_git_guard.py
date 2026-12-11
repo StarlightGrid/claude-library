@@ -59,8 +59,14 @@ Fourth amendment (spec 0.18 section 5.4.2, criteria 39 to 43):
   and lists nothing inside a top .git with os.scandir (criterion 40 checks
   the scandir log); listings inside .git use os.listdir as today.
 - The `walked <n> entries in <s> s` line is the last line of stdout.
-- Index files are written byte by byte by the tests (versions 2, 3, 4);
-  only criterion 39's gitlink is added with the real git, as the spec says.
+- Index files are written byte by byte by the tests (versions 2, 3, 4), and
+  (review, after 52581bf) also by the real git as a fixture tool: version 3
+  by `git add -N`, version 4 by `update-index --index-version 4`, and a
+  split index by `update-index --split-index` (criterion 41's own wording).
+- Ruling (a): a symlink whose target is inside the root is os.stat'ed too;
+  a self-loop or an ELOOP chain inside the root gives
+  `cannot read: <path> (<error class>)`, a dangling target inside the root
+  and `a/self -> ..` still pass (decision 28).
 - Every planted core.fsmonitor would only touch a marker in the world; each
   test asserts it is absent. Git fixtures run with GIT_CONFIG_GLOBAL=/dev/null,
   GIT_CONFIG_NOSYSTEM=1 and GIT_CEILING_DIRECTORIES at the world.
@@ -1100,6 +1106,82 @@ class GitGuardTest(unittest.TestCase):
                 self.write_index(ix_build(version, self.CLEAN))
                 self.assert_passes("version %d without a gitlink, again" % version)
 
+    def fixture_git(self, repo, *args):
+        """The real git as a fixture tool only (never through the guard), in the isolated environment."""
+        return subprocess.run(["git", "-C", repo] + list(args), env=self.git_env(), check=True,
+                              capture_output=True, text=True, timeout=TIMEOUT).stdout
+
+    def index_version(self, repo=None):
+        data = read_bytes(os.path.join(repo or self.r1, ".git", "index"))
+        self.assertEqual(data[:4], b"DIRC", "the real git did not write a DIRC index")
+        return struct.unpack(">I", data[4:8])[0]
+
+    def assert_gitlink_staged(self, path, staged=True):
+        modes = [l.split()[0] for l in self.fixture_git(self.r1, "ls-files", "-s", "--", path).splitlines()]
+        self.assertEqual("160000" in modes, staged, "fixture: gitlink %s staged=%s, ls-files: %r" % (path, staged,
+                                                                                                    modes))
+
+    def test_ac41g_gitlinks_in_indexes_written_by_the_real_git(self):
+        """Criterion 41 with indexes the real git wrote (the hand-written ones above stay): version 2 by
+        `git add`, version 3 by `git add -N` (extended flag), version 4 by `update-index --index-version 4`.
+        Each world holds a.txt, b/c.txt and sub/x; a gitlink added with `update-index --cacheinfo 160000`
+        is refused, and the same world without it passes."""
+        for f in ("a.txt", os.path.join("b", "c.txt"), os.path.join("sub", "x")):
+            write(os.path.join(self.r1, f), "fixture\n")
+        builds = (
+            (2, (("add", "a.txt", "b/c.txt", "sub/x"),)),
+            (3, (("add", "-N", "a.txt", "b/c.txt", "sub/x"),)),
+            (4, (("add", "a.txt", "b/c.txt", "sub/x"), ("update-index", "--index-version", "4"))),
+        )
+        long_path = "d/" + "x" * 298
+        for version, steps in builds:
+            with self.subTest(version=version):
+                remove(os.path.join(self.r1, ".git", "index"))
+                for step in steps:
+                    self.fixture_git(self.r1, *step)
+                self.assertEqual(self.index_version(), version, "fixture: the real git wrote another version")
+                self.record_ok()
+                self.assert_passes("real git, version %d, without a gitlink" % version)
+                for label, path, line, prefix in (
+                        ("a gitlink sharing a prefix with the previous entry (sub/x, sub2)", "sub2",
+                         "r1: gitlink in the index: sub2", False),
+                        ("a 300-byte gitlink path", long_path, "r1: gitlink in the index: d/xxxxxxxxxxxxxxxxxxxx",
+                         True)):
+                    with self.subTest(version=version, case=label):
+                        self.add_gitlink(self.r1, path)
+                        self.assert_gitlink_staged(path)
+                        self.assertEqual(self.index_version(), version, "fixture: %s changed the version" % label)
+                        self.assert_refused("real git, version %d, %s" % (version, label), line, prefix=prefix)
+                        self.fixture_git(self.r1, "update-index", "--force-remove", "--", path)
+                        self.assert_gitlink_staged(path, staged=False)
+                        self.assertEqual(self.index_version(), version)
+                        self.assert_passes("real git, version %d, %s removed again" % (version, label))
+
+    def test_ac41h_a_split_index_written_by_the_real_git(self):
+        """`git update-index --split-index` moves the entries to .git/sharedindex.<id> and leaves a `link`
+        extension: the guard cannot see them, so it fails closed with `split index` (spec 0.18 5.4.2), with
+        the gitlink inside and also without it (no passing variant: a split index never passes)."""
+        write(os.path.join(self.r1, "a.txt"), "fixture\n")
+        self.fixture_git(self.r1, "add", "a.txt")
+        self.record_ok()
+        self.assert_passes("real git, a plain index before the split")
+        for label, gitlink in (("with a gitlink", True), ("without a gitlink", False)):
+            with self.subTest(label):
+                if gitlink:
+                    self.add_gitlink(self.r1, "sub")
+                    self.assert_gitlink_staged("sub")
+                self.fixture_git(self.r1, "update-index", "--split-index")
+                self.assertTrue([n for n in os.listdir(os.path.join(self.r1, ".git")) if n.startswith("sharedindex.")],
+                                "fixture: the real git wrote no shared index")
+                self.assert_refused("real git, a split index " + label, "r1: index cannot be parsed (split index)")
+                self.fixture_git(self.r1, "update-index", "--no-split-index")
+                if gitlink:
+                    self.fixture_git(self.r1, "update-index", "--force-remove", "--", "sub")
+                for n in os.listdir(os.path.join(self.r1, ".git")):
+                    if n.startswith("sharedindex."):
+                        remove(os.path.join(self.r1, ".git", n))
+                self.assert_passes("real git, split undone, %s removed" % label)
+
     def test_ac41b_git_or_gitmodules_paths_in_the_index(self):
         self.record_ok()
         for path in (b"a/.git/config", b".gitmodules"):
@@ -1298,7 +1380,7 @@ class GitGuardTest(unittest.TestCase):
             ("Head, Objects, REFS through a faked listing", lambda: self.bare_shape(z, names=("h", "o", "r")),
              "bare-shaped folder: .cache/z", {z: {"rename": {"h": "Head", "o": "Objects", "r": "REFS"}}}, z),
             ("inside a work tree, r1/vendor/z", lambda: self.bare_shape(os.path.join(vendor, "z")),
-             ("bare-shaped folder: r1/vendor/z", "r1: bare-shaped folder: vendor/z"), None, vendor),
+             "bare-shaped folder: r1/vendor/z", None, vendor),
         )
         for label, build, line, fakes, made in cases:
             with self.subTest(label):
@@ -1408,6 +1490,53 @@ class GitGuardTest(unittest.TestCase):
                                "a dangling link inside")
         self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "the walk did not run")
 
+    def test_ac43l_symlink_loops_inside_the_root(self):
+        """Ruling (a): a symlink whose target is inside the root is os.stat'ed. A self-loop and a two-link
+        ELOOP chain, in the root-wide walk and in a work tree, give `cannot read: <path> (<error class>)`;
+        in the same world a dangling target inside the root and `a/self -> ..` still pass (decision 28)."""
+        cache, join = os.path.join(self.root, ".cache"), os.path.join
+        os.makedirs(join(cache, "a"))
+        os.symlink("..", join(cache, "a", "self"))
+        os.symlink(join(cache, "missing-inside"), join(cache, "din"))
+        self.record_ok()
+        r = self.assert_passes("a dangling link inside the root and a/self -> .. (before any loop)")
+        self.assertRegex(r.stdout.strip().splitlines()[-1], WALKED, "the walk did not run")
+
+        def self_loop(where):
+            os.symlink(where, where)
+            return [where]
+
+        def chain(where):
+            other = where + "2"
+            os.symlink(os.path.basename(other), where)
+            os.symlink(os.path.basename(where), other)
+            return [where, other]
+
+        cases = (
+            ("a self-loop .cache/loop", self_loop, join(cache, "loop"), (r"cannot read: \.cache/loop",)),
+            ("an ELOOP chain .cache/l -> l2 -> l", chain, join(cache, "l"),
+             (r"cannot read: \.cache/l", r"cannot read: \.cache/l2")),
+            ("a self-loop r1/loop in a work tree", self_loop, join(self.r1, "loop"), (r"r1: cannot read: loop",)),
+            ("an ELOOP chain r1/l -> l2 -> l in a work tree", chain, join(self.r1, "l"),
+             (r"r1: cannot read: l", r"r1: cannot read: l2")),
+        )
+        for label, build, where, patterns in cases:
+            with self.subTest(label):
+                made = build(where)
+                try:
+                    r = self.check()
+                    self.assertEqual(r.returncode, 1, "%s (check): %s" % (label, r.stdout + r.stderr))
+                    for p in patterns:
+                        self.assertTrue([l for l in self.lines(r) if re.match("^" + p + r" \(\w*Error\)$", l)],
+                                        "%s: no line matching %r (<error class>) in %r" % (label, p, self.lines(r)))
+                    self.assert_no_line(r, "din", label + ": the dangling link inside the root")
+                    self.assert_no_line(r, "self", label + ": a/self -> ..")
+                    self.assert_record_refused(label)
+                finally:
+                    for m in made:
+                        remove(m)
+        self.assert_passes("the loops removed again")
+
     def test_ac43g_root_given_through_a_symlinked_path(self):
         link = self.world + "-link"
         os.symlink(self.world, link)
@@ -1434,12 +1563,12 @@ class GitGuardTest(unittest.TestCase):
         os.makedirs(os.path.join(cache, "a", "b", "c", "d"))
         self.record_ok()
         r = self.assert_refused("MAX_DEPTH 3, a folder 4 levels deep", patches={"MAX_DEPTH": 3})
-        self.assert_line(r, "walk bound exceeded", "depth", label="depth")
+        self.assert_has_line(r, "walk bound exceeded (depth) at .cache/", "depth", prefix=True)
         remove(os.path.join(cache, "a"))
         for i in range(11):
             write(os.path.join(cache, "e%02d" % i), "")
         r = self.assert_refused("MAX_ENTRIES 10, more than 10 entries", patches={"MAX_ENTRIES": 10})
-        self.assert_line(r, "walk bound exceeded", "entries", label="entries")
+        self.assert_has_line(r, "walk bound exceeded (entries) at ", "entries", prefix=True)
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "mode 000 does not stop root")
     def test_ac43i_folders_that_cannot_be_read(self):
