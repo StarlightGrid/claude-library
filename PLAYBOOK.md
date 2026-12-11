@@ -25,7 +25,7 @@
 1. `[chief-of-staff]` routes the card: it answers the yes/no signals in `claude-library/ROUTING.md` and posts the snapshot (`python3 claude-library/tools/routing.py route <signals> --snapshot`).
 2. The chosen agents run **one at a time, in relay order** (Charter 3.2.1). A stage with nothing to do is an **N/A** with a one-line reason, never silently skipped.
 3. After every stage that commits code, tests, scripts, or contract files, `[code-reviewer]` reviews **that stage's diff only**. `Request Changes` sends it back to the same stage. The card moves on only after `Approve`.
-4. Nothing is pushed until the operator approves. Pushing to a public repository always passes `[security]` first.
+4. Nothing is pushed until `[security]` has cleared that exact head SHA (Charter 3.2.7 c). Card-branch pushes then need no prompt. Pushes to `main` and branch deletions on GitHub still need the operator's approval (section 6).
 5. **At every card boundary**, the orchestrator (`[chief-of-staff]`) does these before it reports:
    - Updates the **START HERE** section of `operator/followups.md`: what is done, what is next, and the open items.
    - Ends its report to the operator with a heading exactly `## ✅ READY TO CLEAR`. Under it, it lists the checks that make a context reset safe: every repository is clean or its state is stated; every branch is merged and pushed, or its state is stated; the followups START HERE is updated; nothing is waiting on an answer.
@@ -60,7 +60,7 @@
    - Keep a chain of one-shot scheduled wake-ups, each 5 minutes after a 5-hour usage reset. Each wake-up schedules the next from the actual reset time. The chain lasts only for the session. At every session start, ask the operator for the current usage reading and reset time, with a recommended answer (the last reading, if there is one), then re-create the chain. Keep it going even while idle.
    - While a hand-off waits on the operator, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
    - Interview rule: every question to the operator is paired with a recommended answer. Questions come one at a time, except at a decision gate, where they come as one numbered list.
-6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push, recursive delete, and git commands that discard work) and a host outside the allowlist.
+6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push to `main` and branch deletion on GitHub, recursive delete, and git commands that discard work) and a host outside the allowlist.
 
 ## 3. Your stage
 
@@ -83,7 +83,7 @@ Next: [<role>]
 1. **One branch per card:** `card/<id>-<short-name>`, for example `card/0.4-board-schema`. Every stage of the card commits on it. Never commit to `main` directly; `main` changes only by merging a finished, approved card.
 2. Until each agent gets its own git worktree (`ROADMAP_AGENT_ISOLATION.md`, I.3), stages run one at a time in the repository's own checkout, so two agents never edit at once.
 3. Check `git status` before you start and before you finish. Leave the checkout clean: everything committed, nothing stray.
-4. **Inside the sandbox, every git command goes through `agent_env.py exec`**, read-only ones included (`git status`, `log`, `diff`, `remote get-url`), and so does any tool that calls git (`charter_check.py`). Plain `git` exits 128 there, because the operator's git configuration is blocked. The one exception is `privacy_scan.py`, which runs outside `exec` (section 5).
+4. **Inside the sandbox, every git command goes through `agent_env.py exec`**, read-only ones included (`git status`, `log`, `diff`, `remote get-url`), and so does any tool that calls git (`charter_check.py`). Pushes use only the forms in section 6. Plain `git` exits 128 there, because the operator's git configuration is blocked. The one exception is `privacy_scan.py`, which runs outside `exec` (section 5).
 5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry of any type under the workspace root (other than a repository's own top `.git`), `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, `.git/config.worktree`, `.git/info/grafts`, `.git/objects/info/alternates`, replace refs, or anything named `HEAD` or `.git` at the workspace root. Never create a gitlink (for example `git update-index --cacheinfo 160000,...` or `git submodule add`) or a `.gitmodules` file. Never make a folder shaped like a bare repository (`HEAD` with `objects` and `refs`, or `HEAD` with `commondir`). Never leave a rebase, merge, cherry-pick, revert or bisect in progress at the end of a stage, and never write its state files (`rebase-merge`, `rebase-apply`, `sequencer`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`) by hand. A test that needs a scratch repository builds it in a `tempfile` temporary folder outside the workspace root (the shell rule, item 7, says where scratch work goes) and removes it. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
 6. **Do not run `ps`.** Setuid programs cannot run in the sandbox.
 7. **Shell rule.** Every shell command, and every file-reading command (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments), uses literal relative paths from the workspace root. Run every command from the workspace root.
@@ -114,15 +114,49 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 
 **If you have no shell** (for example `[technical-writer]`, `[recruiter]`, `[product-marketing]`), you cannot scan or commit. Edit only your files and leave them uncommitted. Put the commit message you want in your handoff note, under Changed. The orchestrator runs steps 1 to 4 for you, with your role as `--agent`, so the `Agent` trailer is yours, and records the commit on the card.
 
-## 6. Pushing (only with the operator's approval)
+## 6. Pushing
+
+A card branch is pushed without a prompt, but only after `[security]` has cleared that exact head SHA (section 2, item 4):
 
 ```sh
 python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin <branch>
 ```
 
-This uses the agent's own SSH key through the agent socket and the sandbox's proxy, not the operator's login or ssh-agent. `gh` gets a dummy token, so it cannot fall back to the operator's keychain. The push asks the operator for approval (the ask rule); a headless run refuses it. Push without `-u` (section 4, item 5).
+This uses the agent's own SSH key through the agent socket and the sandbox's proxy, not the operator's login or ssh-agent. `gh` gets a dummy token, so it cannot fall back to the operator's keychain. A headless run refuses any push that needs approval. Push without `-u` (section 4, item 5).
 
-Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
+Two other push forms need a gate, and both ask the operator (the ask rule `Bash(*agent_env.py exec*--push-gate*)`):
+
+- `--push-gate main`: push a card branch to `main`. Only `[release-operations]` uses it (see below).
+- `--push-gate delete`: delete a card branch on GitHub (see "After a card is merged").
+
+`exec` refuses every other push form before git runs, with `agent_env: push refused: <reason>`. Never force-push a branch that is already on GitHub. Public history cannot be recalled (`governance/PUBLICATION_POLICY.md`).
+
+### Merging into main
+
+The operator never merges. `[release-operations]` is the only agent that moves `main`. It merges a card only when the card records:
+
+- `[code-reviewer]` Approve on the last committing stage;
+- `[security]` MERGE CLEAR or PUSH GATE CLEAR naming the branch's current head SHA;
+- on a card with the `ship` signal, a `[quality-assurance]` pass on that same SHA.
+
+If the head is not the cleared SHA, stop and route to `[chief-of-staff]`.
+
+The merge is fast-forward only:
+
+```sh
+python3 claude-library/tools/agent_env.py exec --push-gate main --agent '[release-operations]' --card <id> -- git -C <repo> push origin <branch>:main
+```
+
+Never make a merge commit (it trips the `--history` count-mismatch stop, section 5, item 1). Never force-push.
+
+If `origin/main` is not an ancestor of the branch, bring the branch up to date with `main` by rebasing it onto `origin/main`:
+
+- If the branch was never pushed, rebase it in place.
+- If it is on GitHub, rebase onto a new branch `card/<id>-<slug>-v<n>` (n = 2, 3, ...), because rewriting a pushed branch needs a force-push. The old branch is not merged; list it on the card and keep it.
+- On a conflict, run `rebase --abort` (section 4, item 5) and route to `[chief-of-staff]` for the implementing stage.
+- After a clean rebase, run the gates again on the new head: the tests, `[code-reviewer]` on `git range-diff`, and `[security]`.
+
+Then run the history privacy scan (section 5, item 1), push `main`, fast-forward local `main` with `git -C <repo> merge --ff-only origin/main`, and clean up the branch (below).
 
 ### After a card is merged
 
@@ -139,7 +173,7 @@ python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --
 4. Delete it on GitHub:
 
 ```sh
-python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> -- git -C <repo> push origin --delete <branch>
+python3 claude-library/tools/agent_env.py exec --agent '[<role>]' --card <id> --push-gate delete -- git -C <repo> push origin --delete <branch>
 ```
 
 5. Prune the stale remote reference, through `exec` as in step 2.
