@@ -15,9 +15,11 @@ when it is installed. Exit code 0 means clean; anything else means do not commit
 error, or the file list or a listed file cannot be read (never a silent CLEAN), or the --history pass did
 not run or did not scan every commit (gitleaks missing, .git not a folder, a shallow repository, a commit
 count different from git rev-list --all --count, an error line, an attributes file in .git/info, the work
-tree, the index or any commit, a history that cannot be listed, unreadable gitleaks output); 3 a
-private source is unreadable and there is no digest. Without --history a missing gitleaks is a SKIP.
---help prints this text.
+tree, the index or any commit, a history that cannot be listed, unreadable gitleaks output, a ref that
+does not point to a commit); 3 a private source is unreadable and there is no digest. Without --history
+a missing gitleaks is a SKIP. With --history the scan's own patterns also run over every line ever added
+in a commit. No matched value is ever printed, only file names (and short commit hashes), and every
+printed name has its control characters escaped as \\xNN. --help prints this text.
 
 Inside the agent sandbox the secrets file and the global git configuration cannot be read. For each
 private source it cannot read, the scan uses <paths.operator>/privacy-digest.json instead: salted
@@ -58,6 +60,20 @@ TYPES = ("feat", "fix", "docs", "test", "refactor", "perf", "build", "ci", "chor
 
 def run(cmd, cwd=None, env=None):
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def shown(text):
+    """The printed form of a path, ref name or folder name (spec 0.18 section 7, tenth amendment): every
+    C0 control, DEL and C1 control becomes \\x and two lowercase hex digits, so a name cannot draw a forged
+    line. Matching always uses the real name."""
+    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f else c for c in text)
+
+
+def found_in(items, limit=8):
+    """`<item>, <item>, ...`: at most `limit`, then ` (and <n> more)`."""
+    items = list(items)
+    more = " (and %d more)" % (len(items) - limit) if len(items) > limit else ""
+    return ", ".join(items[:limit]) + more
 
 
 # Spec 0.18 section 7 (eighth amendment): the caller's environment never redirects git to another
@@ -312,7 +328,7 @@ def list_files(repo):
     """The files git would commit, listed without the personal git configuration (spec 0.18 section 7):
     losing a global excludes file only adds files to the scan. Fails closed: ScanError."""
     env = git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
-    name = os.path.basename(repo)
+    name = shown(os.path.basename(repo))
     try:
         r = subprocess.run(["git", "ls-files", "-c", "-o", "--exclude-standard", "-z"], cwd=repo, env=env,
                            capture_output=True)
@@ -335,7 +351,7 @@ def read_files(repo, files):
         except FileNotFoundError:
             continue
         except OSError:
-            raise ScanError("cannot read %s" % f)
+            raise ScanError("cannot read %s" % shown(f))
         if not stat.S_ISREG(st.st_mode):
             continue
         try:
@@ -347,7 +363,7 @@ def read_files(repo, files):
         except UnicodeDecodeError:
             continue
         except OSError:
-            raise ScanError("cannot read %s" % f)
+            raise ScanError("cannot read %s" % shown(f))
     if eligible and not text:
         raise ScanError("scanned 0 of %d files" % eligible)
     return text
@@ -390,21 +406,24 @@ def main():
         print("%s; do not commit" % e)
         return 2
     failed = 0
-    print("Scanning %d files in %s" % (len(text), os.path.basename(repo)))
+    print("Scanning %d files in %s" % (len(text), shown(os.path.basename(repo))))
     for name, rx in PATTERNS.items():
-        hits = sorted({(f, m.group(0)) for f, t in text.items() for m in re.finditer(rx, t)})
-        if name == "email address":
-            hits = [h for h in hits if not ALLOWED_EMAIL.search(h[1])]
-        print(("PASS  " if not hits else "FAIL  ") + name + ("" if not hits else ": " + "; ".join("%s (%s)" % h for h in hits[:8])))
+        # Tenth amendment: the matched value decides (ALLOWED_EMAIL) but is never printed.
+        hits = sorted({f for f, t in text.items() for m in re.finditer(rx, t)
+                       if name != "email address" or not ALLOWED_EMAIL.search(m.group(0))})
+        print(("PASS  " if not hits else "FAIL  ") + name
+              + ("" if not hits else " found in: " + found_in(shown(f) for f in hits)))
         failed += bool(hits)
     for name, vals in values.items():
         hits = sorted({f for f, t in text.items() for v in vals if v and v.lower() in t.lower()})
-        print(("PASS  " if not hits else "FAIL  ") + name + ("" if not hits else " found in: " + ", ".join(hits)))
+        print(("PASS  " if not hits else "FAIL  ") + name
+              + ("" if not hits else " found in: " + ", ".join(shown(f) for f in hits)))
         failed += bool(hits)
     if digest is not None:
         hits = digest_hits(digest, text)
         print(("PASS  " if not hits else "FAIL  ") + "a private value from the digest (%s unreadable)"
-              % ", ".join(unreadable) + ("" if not hits else " found in: " + ", ".join("%s:%d" % h for h in hits)))
+              % ", ".join(unreadable)
+              + ("" if not hits else " found in: " + ", ".join("%s:%d" % (shown(f), n) for f, n in hits)))
         failed += bool(hits)
     gitleaks = shutil.which("gitleaks")
     gl = None
@@ -482,14 +501,16 @@ def tree_attributes(repo):
                 elif e.is_dir(follow_symlinks=False):
                     stack.append(path)
         except OSError:
-            raise ScanError("gitleaks history scan did not run: cannot read %s" % (rel or "."))
+            raise ScanError("gitleaks history scan did not run: cannot read %s" % shown(rel or "."))
     return found, links, configs
 
 
 def attributes_check(repo, files, env):
-    """Spec 0.18 section 7 (sixth amendment): any attributes file can hide a commit's content from
-    gitleaks, so any one found prints its line and fails closed before gitleaks starts. Never reads one."""
-    name = os.path.basename(repo)
+    """Spec 0.18 section 7 (sixth and ninth amendments): any attributes file can hide a commit's content
+    from gitleaks, and a gitleaks config file (.gitleaks.toml, .gitleaksignore) can allowlist a finding, so
+    any one found, in .git/info, the work tree, the index or any commit, prints its line and fails closed
+    before gitleaks starts. Never reads one. Every printed path goes through shown()."""
+    name = shown(os.path.basename(repo))
     info = False
     try:
         os.lstat(os.path.join(repo, ".git", "info", "attributes"))
@@ -518,12 +539,12 @@ def attributes_check(repo, files, env):
         if line and is_gitleaks_config(line):
             config_history.add(line)
     lines = (["attributes file present: .git/info/attributes"] if info else []) \
-        + ["attributes file present: %s" % p for p in sorted(present)] \
-        + ["symlinked folder in work tree: %s" % p for p in sorted(links)] \
-        + ["attributes file in history: %s" % p for p in sorted(history)]
+        + ["attributes file present: %s" % shown(p) for p in sorted(present)] \
+        + ["symlinked folder in work tree: %s" % shown(p) for p in sorted(links)] \
+        + ["attributes file in history: %s" % shown(p) for p in sorted(history)]
     # Ninth amendment: a gitleaks config file can allowlist a finding; never read, only named.
-    config_lines = ["gitleaks config present: %s" % p for p in sorted(configs)] \
-        + ["gitleaks config in history: %s" % p for p in sorted(config_history)]
+    config_lines = ["gitleaks config present: %s" % shown(p) for p in sorted(configs)] \
+        + ["gitleaks config in history: %s" % shown(p) for p in sorted(config_history)]
     for line in lines + config_lines:
         print(line)
     attributes_closing = "gitleaks history scan did not run: attributes file found"
@@ -539,7 +560,7 @@ def rewrite_check(repo, env):
     """Spec 0.18 section 7 (eighth amendment): a replace ref or a grafts file can hide a commit from
     gitleaks while a push still sends it, so any one found prints its line and fails closed before the
     commit count and before gitleaks starts. Returns None when there is none."""
-    name = os.path.basename(repo)
+    name = shown(os.path.basename(repo))
     try:
         r = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/replace/"], cwd=repo, env=env,
                            capture_output=True)
@@ -548,7 +569,7 @@ def rewrite_check(repo, env):
         listing = None
     if listing is None:
         raise ScanError("gitleaks history scan did not run: cannot list the refs of %s" % name)
-    lines = ["history rewrite present: %s" % ref for ref in listing.splitlines() if ref]
+    lines = ["history rewrite present: %s" % shown(ref) for ref in listing.splitlines() if ref]
     try:
         os.lstat(os.path.join(repo, ".git", "info", "grafts"))
         lines.append("history rewrite present: .git/info/grafts")
@@ -572,14 +593,125 @@ def commit_count(repo, env):
         counted = ""
     if not re.fullmatch(r"\d+", counted):
         raise ScanError("gitleaks history scan did not run: cannot count the commits of %s"
-                        % os.path.basename(repo))
+                        % shown(os.path.basename(repo)))
     return int(counted)
 
 
+def ref_check(repo, env):
+    """Spec 0.18 section 7 (tenth amendment): a ref to a blob or a tree is published by a push, but no
+    commit walk reads it. Every ref is peeled fully (`<objectname>^{}`, one cat-file call); a ref passes
+    only when it peels to a commit. Any other ref prints its name and fails closed before the commit
+    count. The object's content is never read. Returns None when every ref passes."""
+    name = shown(os.path.basename(repo))
+    try:
+        r = subprocess.run(["git", "for-each-ref", "--format=%(objectname) %(refname)"], cwd=repo, env=env,
+                           capture_output=True)
+        listing = r.stdout.decode("utf-8") if r.returncode == 0 else None
+    except (OSError, UnicodeDecodeError):
+        listing = None
+    refs = []
+    for line in (listing or "").splitlines():
+        if " " not in line:
+            listing = None
+            break
+        refs.append(line.split(" ", 1))
+    if listing is None:
+        raise ScanError("gitleaks history scan did not run: cannot list the refs of %s" % name)
+    if not refs:
+        return None
+    query = "".join("%s^{}\n" % obj for obj, _ in refs).encode("utf-8")
+    try:
+        c = subprocess.run(["git", "cat-file", "--batch-check=%(objecttype)"], cwd=repo, env=env,
+                           input=query, capture_output=True)
+        types = c.stdout.decode("utf-8").splitlines() if c.returncode == 0 else None
+    except (OSError, UnicodeDecodeError):
+        types = None
+    if types is None or len(types) != len(refs) or any(t not in ("commit", "tree", "blob") for t in types):
+        raise ScanError("gitleaks history scan did not run: cannot check the refs of %s" % name)
+    lines = ["ref does not point to a commit: %s" % shown(ref) for (_, ref), t in zip(refs, types) if t != "commit"]
+    if lines:
+        for line in lines:
+            print(line)
+        raise ScanError("gitleaks history scan did not run: non-commit ref found")
+    return None
+
+
+def gitleaks_env(env):
+    """The `gitleaks git` call's environment from the cleaned `env`. Attributes pinned off (seventh
+    amendment): every caller GIT_CONFIG_* override dropped, then our own set. No GITLEAKS_* variable (ninth
+    amendment): gitleaks uses its built-in config."""
+    gl_env = {k: v for k, v in env.items()
+              if k not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE")
+              and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")
+              and not k.startswith("GITLEAKS_")}
+    gl_env.update(GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.attributesFile",
+                  GIT_CONFIG_VALUE_0="/dev/null")
+    return gl_env
+
+
+HISTORY_PATCH = ["git", "log", "--all", "-p", "--text", "--no-textconv", "--no-ext-diff", "--diff-merges=first-parent",
+                 "--no-color", "--no-relative", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/",
+                 "--format=commit %h"]
+
+
+def added_text(patch):
+    """{(short hash, path): the added lines of that commit and file, each without its leading +, joined
+    with newlines} from HISTORY_PATCH output (spec 0.18 section 7, tenth amendment)."""
+    added, commit, path, hunk = {}, None, None, False
+    for line in patch.splitlines():
+        if line.startswith("commit "):
+            commit, path, hunk = line[len("commit "):], None, False
+        elif line.startswith("diff --git "):
+            path, hunk = None, False
+        elif not hunk:
+            if line.startswith("+++ "):
+                name = line[4:]
+                if name == "/dev/null":
+                    path = None
+                else:
+                    if name.startswith('"') and name.endswith('"') and len(name) >= 2:
+                        name = name[1:-1]
+                    path = name[2:] if name.startswith("b/") else name
+            elif line.startswith("@@"):
+                hunk = True
+        elif line.startswith("+"):
+            if commit is not None and path is not None:
+                added.setdefault((commit, path), []).append(line[1:])
+    return {k: "\n".join(v) for k, v in added.items()}
+
+
+def history_patterns(repo, env):
+    """The scan's own PATTERNS over every line ever added in a commit that --all reaches (spec 0.18
+    section 7, tenth amendment): gitleaks' path allowlist cannot hide a match here. Prints one line per
+    pattern, never a value, and returns the number of FAIL lines. A git call that fails: ScanError."""
+    hp_env = dict(gitleaks_env(env), GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="core.quotePath",
+                  GIT_CONFIG_VALUE_1="true")
+    try:
+        r = subprocess.run(HISTORY_PATCH, cwd=repo, env=hp_env, capture_output=True)
+        patch = (r.stdout or b"").decode("utf-8", "replace") if r.returncode == 0 else None
+    except OSError:
+        patch = None
+    if patch is None:
+        raise ScanError("history pattern scan failed: cannot read the history of %s"
+                        % shown(os.path.basename(repo)))
+    added = added_text(patch)
+    failed = 0
+    for name, rx in PATTERNS.items():
+        hits = sorted({key for key, t in added.items() for m in re.finditer(rx, t)
+                       if name != "email address" or not ALLOWED_EMAIL.search(m.group(0))})
+        if hits:
+            print("FAIL  %s (history) found in: %s" % (name, found_in("%s %s" % (h, shown(p)) for h, p in hits)))
+        else:
+            print("PASS  %s (history)" % name)
+        failed += bool(hits)
+    return failed
+
+
 def history_pass(repo, gitleaks, files):
-    """gitleaks over every commit, failing closed (spec 0.18 section 7, M1). Returns 1 for a finding and 0
-    for a pass; every other ending is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is
-    never printed. `files` is the scan's own git ls-files list (the index is checked for attributes)."""
+    """gitleaks, then the scan's own patterns, over every commit, failing closed (spec 0.18 section 7, M1
+    and the tenth amendment). Returns the number of failed checks (gitleaks counts 1); every other ending
+    is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is never printed. `files` is the
+    scan's own git ls-files list (the index is checked for attributes)."""
     name = os.path.basename(repo)
     if gitleaks is None:
         raise ScanError("gitleaks history scan did not run: gitleaks not installed")
@@ -601,17 +733,13 @@ def history_pass(repo, gitleaks, files):
     if shallow:
         raise ScanError(failed % "shallow repository")
     env = git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    # Order (tenth amendment): rewrite_check, ref_check, commit_count, attributes_check, gitleaks, then
+    # history_patterns. Each step that fails closed raises ScanError and no later step runs.
     rewrite_check(repo, env)
+    ref_check(repo, env)
     count = commit_count(repo, env)
     attributes_check(repo, files, env)
-    # Attributes pinned off (seventh amendment): drop every caller GIT_CONFIG_* override, then set our own.
-    # No GITLEAKS_* variable (ninth amendment): gitleaks uses its built-in config.
-    gl_env = {k: v for k, v in env.items()
-              if k not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE")
-              and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")
-              and not k.startswith("GITLEAKS_")}
-    gl_env.update(GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.attributesFile",
-                  GIT_CONFIG_VALUE_0="/dev/null")
+    gl_env = gitleaks_env(env)
     try:
         gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
                              "--log-level", "info", "--no-color", "--ignore-gitleaks-allow",
@@ -622,7 +750,7 @@ def history_pass(repo, gitleaks, files):
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
         print("FAIL  gitleaks (history)")
-        return 1
+        return 1 + history_patterns(repo, env)
     if gh.returncode != 0:
         raise ScanError(failed % ("exit %d" % gh.returncode))
     try:
@@ -639,7 +767,7 @@ def history_pass(repo, gitleaks, files):
     if scanned != count:
         raise ScanError(failed % ("commit count mismatch (%d of %d)" % (scanned, count)))
     print("PASS  gitleaks (history, %d commits)" % scanned)
-    return 0
+    return history_patterns(repo, env)
 
 
 if __name__ == "__main__":
