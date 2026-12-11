@@ -288,6 +288,11 @@ class Stale(Exception):
     """exec: the generated files are missing or out of date."""
 
 
+class StaleVersion(Stale):
+    """exec: a generated file matches the manifest but not this agent_env.py. The message already
+    names the way out, so exec adds no hint."""
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -717,7 +722,12 @@ def check_fresh(c):
         if mode != m["modes"][rel] or mode != "%04o" % mode_of(rel):
             raise Stale("the mode of %s changed since init" % rel)
         if rel in expected and actual != sha256(expected[rel].encode("utf-8")):
-            raise Stale("%s is out of date" % rel)
+            raise StaleVersion(
+                "%s does not match this agent_env.py: claude-library is checked out at a different version "
+                "than init ran from (for example a stale main after a merge), or init was not rerun after a "
+                "tools change; the operator runs agent_env.py init, or brings claude-library back to the "
+                "version init ran from (git -C claude-library merge --ff-only origin/main when main is "
+                "behind)" % rel)
 
 
 def fingerprints(argv, env):
@@ -825,6 +835,40 @@ def push_plan(command, gate, card):
     return head + ["push", "origin", refs]
 
 
+def switch_main_refused(command):
+    """Spec 0.31 section 5.2. True for `git [-C <repo>] switch|checkout [-q|--quiet] main` while
+    refs/heads/main is a strict ancestor of HEAD. A safety net, not a boundary."""
+    if not command or os.path.basename(command[0]) != "git":
+        return False
+    args = command[1:]
+    repo = None
+    if args[:1] == ["-C"] and len(args) >= 2:
+        repo, args = args[1], args[2:]
+    if args[:1] not in (["switch"], ["checkout"]):
+        return False
+    rest = [a for a in args[1:] if a not in ("-q", "--quiet")]
+    if rest != ["main"]:
+        return False
+    base = ["git"] + (["-C", repo] if repo is not None else [])
+    env = plain_git_environ()
+
+    def run(*extra):
+        try:
+            return subprocess.run(base + list(extra), env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    main = run("rev-parse", "--verify", "--quiet", "refs/heads/main")
+    head = run("rev-parse", "--verify", "--quiet", "HEAD")
+    if not main or not head or main.returncode != 0 or head.returncode != 0:
+        return False
+    if main.stdout.strip() == head.stdout.strip():
+        return False
+    anc = run("merge-base", "--is-ancestor", "refs/heads/main", "HEAD")
+    return anc is not None and anc.returncode == 0
+
+
 def cmd_exec(args, command):
     if not command:
         raise ToolError("exec needs a command after --")
@@ -838,8 +882,17 @@ def cmd_exec(args, command):
     except PushRefused as e:
         info("push refused: %s" % e)
         return 125
+    behind = switch_main_refused(command)
+    if behind:
+        info("switch refused: local main is behind this branch; if the card is merged, run "
+             "fetch origin main:main first (PLAYBOOK 6); if not, stay on the branch or use "
+             "switch -c <new> main")
+        return 125
     try:
         check_fresh(c)
+    except StaleVersion as e:
+        info(str(e))
+        return 125
     except Stale as e:
         info("%s; %s" % (e, INIT_HINT))
         return 125

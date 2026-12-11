@@ -43,6 +43,7 @@ ends with `walked <n> entries in <s> s`.
 
 Standard library only. Python 3.9 or newer.
 """
+import collections
 import hashlib
 import json
 import os
@@ -206,6 +207,66 @@ def hooks_list(hooks):
     return sorted(out, key=lambda e: e[0])
 
 
+def mask_word(text):
+    """Lower case, with anything outside [a-z0-9-] shown as ?."""
+    return "".join(c if c in "abcdefghijklmnopqrstuvwxyz0123456789-" else "?" for c in text.lower())
+
+
+def config_names(data):
+    """Spec 0.31 section 14.7: [[masked header, key], ...] of a .git/config, in file order. A subsection
+    name is replaced by "<name>"; no value is read into the result. A reading aid, never a judgement."""
+    pairs, header, cont = [], None, False
+    for raw in data.decode("utf-8", "replace").split("\n"):
+        line = raw.rstrip("\r")
+        was_cont, cont = cont, line.endswith("\\")
+        if was_cont:
+            continue
+        text = line.strip()
+        if text.startswith("["):
+            end = text.find("]")
+            body = text[1:end] if end > 0 else text[1:]
+            name, _, sub = body.partition(" ")
+            if "." in name and not sub:
+                name, _, sub = name.partition(".")
+                sub = sub or "x"
+            header = "[%s%s]" % (mask_word(name.strip()), ' "<name>"' if sub.strip() else "")
+            text = text[end + 1:].strip() if end > 0 else ""
+        if header is None or not text or text[0] in "#;":
+            continue
+        words = text.split("=", 1)[0].split()
+        if words:
+            pairs.append([header, mask_word(words[0])])
+    return pairs
+
+
+def names_lines(label, old, new):
+    """The added and removed lines of section 14.7, comparing [header, key] pairs as multisets."""
+    try:
+        old = [tuple(p) for p in old]
+        new = [tuple(p) for p in new]
+        if not all(len(p) == 2 and all(isinstance(x, str) for x in p) for p in old + new):
+            return []
+    except TypeError:
+        return []
+    left_old, left_new = collections.Counter(old), collections.Counter(new)
+    added, removed = left_new - left_old, left_old - left_new
+    lines = []
+    for verb, count, order in (("added", added, new), ("removed", removed, old)):
+        left, headers = collections.Counter(count), []
+        for header, key in order:
+            if left[(header, key)] > 0:
+                left[(header, key)] -= 1
+                for h in headers:
+                    if h[0] == header:
+                        h[1].append(key)
+                        break
+                else:
+                    headers.append((header, [key]))
+        for header, keys in headers:
+            lines.append("%s: .git/config: %s %s %s" % (label, verb, header, ", ".join(keys)))
+    return lines
+
+
 def inspect(root, name):
     """(entry, problems) for one repository. entry is None when .git is not a real folder. An OSError
     while listing or hashing inside .git is a refusal naming the repository."""
@@ -234,7 +295,10 @@ def inspect(root, name):
         st = lstat_or_none(config)
         if st is None or not stat.S_ISREG(st.st_mode):
             raise Refused("%s: .git/config is missing or not a regular file" % label)
-        entry = {"config": sha256_file(config), "hooks": hooks_list(os.path.join(git, "hooks"))}
+        with open_regular(config) as f:
+            data = f.read()
+        entry = {"config": hashlib.sha256(data).hexdigest(), "names": config_names(data),
+                 "hooks": hooks_list(os.path.join(git, "hooks"))}
     except OSError as e:
         raise Refused("%s: cannot read .git (%s)" % (label, type(e).__name__))
     return entry, problems
@@ -682,6 +746,8 @@ def cmd_check(names):
             continue
         if entry["config"] != record[n].get("config"):
             lines.append("%s: .git/config changed" % shown(n))
+            if isinstance(record[n].get("names"), list):
+                lines += names_lines(shown(n), record[n]["names"], entry["names"])
         if entry["hooks"] != record[n].get("hooks"):
             lines.append("%s: .git/hooks changed" % shown(n))
     walker = Walker(root, repos)
