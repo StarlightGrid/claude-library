@@ -461,6 +461,17 @@ class SyncBase(HookTest):
         return ("---\nname: %s\n---\n<!-- Generated from claude-library/agents/%s by tools/sync_agents.py. Do not "
                 "edit: change the source and sync again. -->\nold\n" % (name[:-3], name))
 
+    def assert_refused(self, label, net, command=SYNC, writes=False):
+        """The action reported a refusal and wrote nothing anywhere in the world."""
+        write(os.path.join(self.agents, "old-generated.md"), self.generated("old-generated.md"))
+        write(os.path.join(self.agents, "alpha.md"), "an earlier alpha\n")
+        before = tree(self.world)
+        lines = self.context(net, command)
+        self.assertTrue(lines, "%s: nothing was reported" % label)
+        self.assertFalse([l for l in lines if " synced " in l], "%s: reported a sync: %r" % (label, lines))
+        self.assertEqual(tree(self.world), before, "%s: something was written" % label)
+        return lines
+
 
 class TestSyncAgents(SyncBase):
 
@@ -517,17 +528,6 @@ class TestSyncAgents(SyncBase):
         self.assertEqual(sorted(os.listdir(self.agents)), ["alpha.md", "beta.md"])
         self.assertEqual(sorted(os.listdir(os.path.join(self.root, ".claude"))), ["agents"])
         self.assertEqual(sorted(os.listdir(self.root)), [".claude"])
-
-    def assert_refused(self, label, net, command=SYNC, writes=False):
-        """The action reported a refusal and wrote nothing anywhere in the world."""
-        write(os.path.join(self.agents, "old-generated.md"), self.generated("old-generated.md"))
-        write(os.path.join(self.agents, "alpha.md"), "an earlier alpha\n")
-        before = tree(self.world)
-        lines = self.context(net, command)
-        self.assertTrue(lines, "%s: nothing was reported" % label)
-        self.assertFalse([l for l in lines if " synced " in l], "%s: reported a sync: %r" % (label, lines))
-        self.assertEqual(tree(self.world), before, "%s: something was written" % label)
-        return lines
 
     def test_rc14_a_bad_archive_refuses_and_writes_nothing(self):
         big = b"x" * (MAX_PROFILE + 1)
