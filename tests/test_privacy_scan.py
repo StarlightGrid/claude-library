@@ -52,6 +52,17 @@ whatever it is, else "commit count mismatch (<n> of <count>)" (this replaces
 the "0 commits scanned" reason); a repository with .git/shallow fails with
 "gitleaks history scan failed: shallow repository" and gitleaks is not started.
 
+Sixth amendment (criterion 49, criterion 44 addition): with --history, a
+.git/info/attributes of any type, a .gitattributes anywhere in the work tree
+(any case, tracked, untracked or ignored) or in any commit of `git log --all`
+exits 2 with one exact line per hit ("attributes file present: <path>" or
+"attributes file in history: <path>", in the section 7 order), then the
+closing line, and no `gitleaks git` call. The check runs after the shallow
+check and the commit count. A failing `git log` is "cannot list the history
+of <repo folder name>". `gitleaks git` gets GIT_ATTR_NOSYSTEM=1 and no
+GIT_ATTR_SOURCE. gitleaks output that is not valid UTF-8 exits 2 with
+"gitleaks history scan failed: gitleaks output unreadable", no traceback.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -82,6 +93,10 @@ SECRET_WORDS = ["zorblax", "quintavus", "plimbrook", "fake scanner person", "sca
 DIGEST_HINT = "--write-digest"
 # In every scripted gitleaks output (criterion 44). It must never appear in the scan's output.
 GL_MARKER = "GLEAKS-FIXTURE-OUTPUT-never-printed"
+# Criterion 49: in every planted attributes file; it must never appear in the scan's output.
+ATTR_MARKER = "ATTR-CONTENT-MARKER-never-printed"
+ATTR_TEXT = "secret.txt -diff\n# %s\n" % ATTR_MARKER
+ATTR_CLOSING = "gitleaks history scan did not run: attributes file found; do not commit"
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
@@ -496,21 +511,25 @@ class PrivacyDigestTest(unittest.TestCase):
                 subprocess.run(["git", "-C", path] + cmd, env=env, check=True, capture_output=True, timeout=TIMEOUT)
         return path
 
-    def fake_gitleaks(self, output="", code=0, stream="stderr", mode=0o755):
+    def fake_gitleaks(self, output="", code=0, stream="stderr", mode=0o755, raw=b""):
         """A folder holding a fake `gitleaks`: every call logs its arguments and git environment; `gitleaks
-        git` prints `output` (plus the fixture marker) on `stream` and exits `code`; `gitleaks dir` exits 0."""
+        git` prints `raw` (bytes, written with printf octal escapes), then `output` (plus the fixture marker)
+        on `stream` and exits `code`; `gitleaks dir` exits 0."""
         folder = os.path.join(self.world, "fakebin-gitleaks")
         shutil.rmtree(folder, ignore_errors=True)
         self.gl_log = os.path.join(self.world, "gitleaks.log")
         if os.path.exists(self.gl_log):
             os.remove(self.gl_log)
         text = "%s\n%s\n" % (GL_MARKER, output) if output else GL_MARKER + "\n"
+        redirect = ">&2 " if stream == "stderr" else ""
+        raw_line = "printf '%s' %s\n" % ("".join("\\%03o" % b for b in raw), redirect) if raw else ""
         write(os.path.join(folder, "gitleaks"),
               "#!/bin/sh\n"
-              "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s\\n' \"${GIT_CONFIG_GLOBAL-unset}\" "
-              "\"${GIT_CONFIG_NOSYSTEM-unset}\"; } >> %s\n"
-              "if [ \"$1\" = git ]; then\ncat %s<<'GLEOF'\n%sGLEOF\nexit %d\nfi\nexit 0\n"
-              % (shlex.quote(self.gl_log), ">&2 " if stream == "stderr" else "", text, code), mode)
+              "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s ATTRNOSYSTEM=%%s ATTRSOURCE=%%s\\n' "
+              "\"${GIT_CONFIG_GLOBAL-unset}\" \"${GIT_CONFIG_NOSYSTEM-unset}\" \"${GIT_ATTR_NOSYSTEM-unset}\" "
+              "\"${GIT_ATTR_SOURCE-unset}\"; } >> %s\n"
+              "if [ \"$1\" = git ]; then\n%scat %s<<'GLEOF'\n%sGLEOF\nexit %d\nfi\nexit 0\n"
+              % (shlex.quote(self.gl_log), raw_line, redirect, text, code), mode)
         return folder
 
     def gitleaks_calls(self):
@@ -528,10 +547,11 @@ class PrivacyDigestTest(unittest.TestCase):
             os.symlink(self.real_git(), os.path.join(folder, "git"))
         return folder
 
-    def history_scan(self, repo, *path, history=True):
+    def history_scan(self, repo, *path, history=True, env_changes=None):
         args = [repo, "--config", self.config] + (["--history"] if history else [])
         env = self.env()
         env["PATH"] = os.pathsep.join(path)
+        env.update(env_changes or {})
         r = subprocess.run([sys.executable, TOOL] + args, cwd=self.world, env=env, capture_output=True, text=True,
                            timeout=TIMEOUT)
         self.assertNotIn(GL_MARKER, r.stdout + r.stderr, "the scan printed gitleaks output")
@@ -744,6 +764,221 @@ class PrivacyDigestTest(unittest.TestCase):
         r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
         self.assert_history_fails_closed(r, "gitleaks history scan failed: shallow repository", "a shallow repository")
         self.assertEqual(self.git_calls_args(), [], "gitleaks git was started on a shallow repository")
+
+    # 44 (sixth amendment): gitleaks output that is not valid UTF-8 --------------------------------
+    def test_ac44m_gitleaks_output_that_is_not_utf8_exits_2(self):
+        repo = self.history_repo("repo", 2)
+        for stream in ("stderr", "stdout"):
+            with self.subTest("invalid UTF-8 on " + stream):
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.", 0, stream=stream, raw=b"\xff\xfe")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                out = r.stdout + r.stderr
+                self.assert_history_fails_closed(r, "gitleaks history scan failed: gitleaks output unreadable",
+                                                 stream)
+                self.assertNotIn("Traceback", out, "%s: a traceback" % stream)
+                self.assertEqual(len(self.git_calls_args()), 1, self.gitleaks_calls())
+
+    # 49 (sixth amendment): attributes files fail closed before gitleaks starts --------------------
+    def fixture_git(self, repo, *args):
+        env = self.env()
+        env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "Starlight Test Agent",
+                    "GIT_AUTHOR_EMAIL": "0+starlight-test-agent@users.noreply.github.com",
+                    "GIT_COMMITTER_NAME": "Starlight Test Agent",
+                    "GIT_COMMITTER_EMAIL": "0+starlight-test-agent@users.noreply.github.com",
+                    "GIT_CEILING_DIRECTORIES": self.world})
+        subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false"] + list(args), env=env, check=True,
+                       capture_output=True, timeout=TIMEOUT)
+
+    def commit_change(self, repo, message, add=(), remove=()):
+        """One fixture commit that adds `add` (repo-relative paths, harmless content) and removes `remove`."""
+        for rel in add:
+            self.plant(os.path.join(repo, rel))
+            self.fixture_git(repo, "add", "--", rel)
+        for rel in remove:
+            self.fixture_git(repo, "rm", "-q", "--", rel)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", message)
+
+    def attributes_lines(self, r):
+        """Every output line that mentions an attributes file (hit lines and the closing line)."""
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines() if "attributes file" in l]
+
+    def assert_attributes_refused(self, r, expected, label):
+        """Spec 0.18 section 7, criterion 49: exit 2, never PASS or CLEAN; the hit lines exactly `expected`, in
+        that order, each alone on its line with nothing after it; then the closing line; no `gitleaks git` call;
+        no attributes file content in the output."""
+        out = r.stdout + r.stderr
+        self.assert_history_fails_closed(r, ATTR_CLOSING, label)
+        got = self.attributes_lines(r)
+        self.assertEqual(got, list(expected) + [ATTR_CLOSING], "%s: the attributes lines" % label)
+        self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+        self.assertNotIn(ATTR_MARKER, out, "%s: the attributes file content was printed" % label)
+
+    def plant(self, path):
+        """An attributes file that would hide secret.txt from the diff, with the content marker."""
+        write(path, ATTR_TEXT)
+
+    def test_ac49a_info_attributes_of_any_type_is_refused(self):
+        def regular(p):
+            self.plant(p)
+
+        def empty(p):
+            write(p, "")
+
+        def dangling_symlink(p):
+            os.symlink(os.path.join(self.world, "no-such-attributes"), p)
+
+        def folder(p):
+            os.makedirs(p)
+
+        for label, make in (("a file holding secret.txt -diff", regular), ("an empty file", empty),
+                            ("a dangling symlink", dangling_symlink), ("a folder", folder)):
+            with self.subTest(label):
+                repo = self.history_repo("info-%d" % len(os.listdir(self.world)), 2)
+                info = os.path.join(repo, ".git", "info")
+                os.makedirs(info, exist_ok=True)
+                make(os.path.join(info, "attributes"))
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_attributes_refused(r, ["attributes file present: .git/info/attributes"], label)
+
+    def test_ac49b_gitattributes_in_the_work_tree_is_refused(self):
+        def untracked(repo):
+            self.plant(os.path.join(repo, ".gitattributes"))
+            return ".gitattributes"
+
+        def untracked_mixed_case_nested(repo):
+            self.plant(os.path.join(repo, "sub", ".GitAttributes"))
+            return "sub/.GitAttributes"
+
+        def ignored(repo):
+            write(os.path.join(repo, ".gitignore"), ".gitattributes\n")
+            self.plant(os.path.join(repo, ".gitattributes"))
+            return ".gitattributes"
+
+        def staged_nested(repo):
+            self.plant(os.path.join(repo, "sub", ".gitattributes"))
+            self.fixture_git(repo, "add", "--", "sub/.gitattributes")      # in the index, in no commit
+            return "sub/.gitattributes"
+
+        def upper_case_deep(repo):
+            self.plant(os.path.join(repo, "a", "b", ".GITATTRIBUTES"))
+            return "a/b/.GITATTRIBUTES"
+
+        def a_folder(repo):
+            os.makedirs(os.path.join(repo, "dir", ".gitattributes"))   # any type matches
+            return "dir/.gitattributes"
+
+        for label, make in (("untracked at the top", untracked),
+                            ("untracked sub/.GitAttributes", untracked_mixed_case_nested),
+                            ("listed in .gitignore", ignored), ("staged and nested", staged_nested),
+                            ("upper case, two folders down", upper_case_deep), ("a folder", a_folder)):
+            with self.subTest(label):
+                repo = self.history_repo("tree-%d" % len(os.listdir(self.world)), 2)
+                rel = make(repo)
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                self.assert_attributes_refused(r, ["attributes file present: " + rel], label)
+
+    def test_ac49c_gitattributes_in_any_commit_is_refused(self):
+        with self.subTest("added, then deleted, at the top"):
+            repo = self.history_repo("hist-deleted", 1)
+            self.commit_change(repo, "add attributes", add=[".gitattributes"])
+            self.commit_change(repo, "drop attributes", remove=[".gitattributes"])
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_attributes_refused(r, ["attributes file in history: .gitattributes"], "added then deleted")
+        with self.subTest("nested, on another branch only"):
+            repo = self.history_repo("hist-branch", 1)
+            self.fixture_git(repo, "checkout", "-q", "-b", "side")
+            self.commit_change(repo, "side attributes", add=["docs/.gitattributes"])
+            self.fixture_git(repo, "checkout", "-q", "-")
+            self.assertFalse(os.path.lexists(os.path.join(repo, "docs", ".gitattributes")), "fixture: still in tree")
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_attributes_refused(r, ["attributes file in history: docs/.gitattributes"], "another branch")
+        with self.subTest("mixed case, added then deleted"):
+            repo = self.history_repo("hist-case", 1)
+            self.commit_change(repo, "add attributes", add=[".GitAttributes"])
+            self.commit_change(repo, "drop attributes", remove=[".GitAttributes"])
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_attributes_refused(r, ["attributes file in history: .GitAttributes"], "mixed case")
+
+    def test_ac49d_staged_then_deleted_is_caught_through_the_index(self):
+        repo = self.history_repo("staged-deleted", 2)
+        self.plant(os.path.join(repo, ".gitattributes"))
+        self.fixture_git(repo, "add", "--", ".gitattributes")
+        os.remove(os.path.join(repo, ".gitattributes"))
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assert_attributes_refused(r, ["attributes file present: .gitattributes"], "staged, then deleted")
+
+    def test_ac49e_combined_hits_in_the_section_7_order(self):
+        repo = self.history_repo("combined", 1)
+        self.commit_change(repo, "add attributes", add=[".gitattributes"])
+        self.commit_change(repo, "drop attributes", remove=[".gitattributes"])
+        self.plant(os.path.join(repo, ".git", "info", "attributes"))
+        self.plant(os.path.join(repo, "sub", ".gitattributes"))
+        self.plant(os.path.join(repo, ".gitattributes"))
+        fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assert_attributes_refused(r, ["attributes file present: .git/info/attributes",
+                                           "attributes file present: .gitattributes",
+                                           "attributes file present: sub/.gitattributes",
+                                           "attributes file in history: .gitattributes"], "combined")
+
+    def test_ac49f_history_that_cannot_be_listed_exits_2(self):
+        repo = self.history_repo("repo", 2)
+        fake_gl = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        fake_git = self.fake_git('for a in "$@"; do [ "$a" = log ] && exit 128; done\nexec %s "$@"\n'
+                                 % shlex.quote(self.real_git()))
+        r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+        self.assert_history_fails_closed(r, "gitleaks history scan did not run: cannot list the history of repo",
+                                         "git log exits 128")
+        self.assertEqual(self.git_calls_args(), [], "gitleaks git was started without the history listing")
+
+    def test_ac49g_the_attributes_check_runs_after_the_count_and_the_shallow_check(self):
+        with self.subTest("rev-list fails: cannot count the commits, no attributes line"):
+            repo = self.history_repo("count", 2)
+            self.plant(os.path.join(repo, ".gitattributes"))
+            fake_gl = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            fake_git = self.fake_git('for a in "$@"; do [ "$a" = rev-list ] && exit 128; done\nexec %s "$@"\n'
+                                     % shlex.quote(self.real_git()))
+            r = self.history_scan(repo, fake_git, fake_gl, os.environ.get("PATH", ""))
+            self.assert_history_fails_closed(r, "cannot count the commits", "rev-list fails")
+            self.assertEqual(self.attributes_lines(r), [], "the attributes check ran before the count")
+        with self.subTest("shallow: shallow repository, no attributes line"):
+            repo = self.history_repo("shallow", 2)
+            self.plant(os.path.join(repo, ".gitattributes"))
+            write(os.path.join(repo, ".git", "shallow"), "0" * 40 + "\n")
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_history_fails_closed(r, "shallow repository", "shallow")
+            self.assertEqual(self.attributes_lines(r), [], "the attributes check ran before the shallow check")
+
+    def test_ac49h_a_clean_repository_passes_and_gitleaks_ignores_other_attributes(self):
+        repo = self.history_repo("repo", 1)
+        write(os.path.join(repo, "gitattributes"), "*.txt text\n")             # near names never match
+        write(os.path.join(repo, ".gitattributes.txt"), "*.txt text\n")
+        self.fixture_git(repo, "add", "--", "gitattributes", ".gitattributes.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "near names")
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""), env_changes={"GIT_ATTR_SOURCE": "HEAD"})
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+        self.assertEqual(self.attributes_lines(r), [])
+        calls = self.gitleaks_calls()
+        git_calls = [c for c in calls if c[0].split()[:1] == ["git"]]
+        dir_calls = [c for c in calls if c[0].split()[:1] == ["dir"]]
+        self.assertEqual(len(git_calls), 1, calls)
+        envpart = git_calls[0][1] + " "
+        self.assertIn("GLOBAL=/dev/null NOSYSTEM=1 ", envpart)
+        self.assertIn("ATTRNOSYSTEM=1 ", envpart, "gitleaks git ran without GIT_ATTR_NOSYSTEM=1")
+        self.assertIn("ATTRSOURCE=unset ", envpart, "gitleaks git ran with GIT_ATTR_SOURCE")
+        # the scan's own environment is unchanged (best effort, as in test_ac44a: the dir call runs first)
+        self.assertEqual(len(dir_calls), 1, calls)
+        self.assertIn("ATTRSOURCE=HEAD ", dir_calls[0][1] + " ")
 
 
 if __name__ == "__main__":

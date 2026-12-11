@@ -1850,7 +1850,9 @@ class GitGuardTest(unittest.TestCase):
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
                  "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
                  "GIT_CEILING_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG_KEY_0",
-                 "GIT_CONFIG_VALUE_0")
+                 "GIT_CONFIG_VALUE_0",
+                 # Sixth amendment: XDG_CONFIG_HOME moves git's global configuration ($XDG_CONFIG_HOME/git/config).
+                 "XDG_CONFIG_HOME")
 
     def env_lines(self, r):
         return [l for l in self.lines(r) if l.startswith("environment sets")]
@@ -1859,6 +1861,7 @@ class GitGuardTest(unittest.TestCase):
         """Hermeticity: every guard run gets git_env() with every GIT_ name removed, never os.environ."""
         env = self.env()
         self.assertEqual([k for k in env if k.startswith("GIT_")], [])
+        self.assertNotIn("XDG_CONFIG_HOME", env, "the guard environment keeps XDG_CONFIG_HOME")
         self.guard_extra_env = {"GIT_DIR": "x"}
         self.assertEqual([k for k in self.env() if k.startswith("GIT_")], ["GIT_DIR"])
         self.guard_extra_env = {}
@@ -1896,6 +1899,19 @@ class GitGuardTest(unittest.TestCase):
         self.assertEqual(self.env_lines(r), ["environment sets GIT_DIR", "environment sets GIT_WORK_TREE"])
         self.assertNotIn("GUARD-ENV-CANARY", r.stdout + r.stderr)
 
+    def test_ac47e_xdg_config_home_with_git_dir_gives_two_sorted_lines(self):
+        """Sixth amendment: XDG_CONFIG_HOME sorts after GIT_DIR; lower case and XDG_DATA_HOME pass."""
+        self.record_ok()
+        self.guard_extra_env = {"XDG_CONFIG_HOME": "GUARD-ENV-CANARY-xdg", "GIT_DIR": "GUARD-ENV-CANARY-dir"}
+        r = self.assert_refused("XDG_CONFIG_HOME and GIT_DIR", "environment sets GIT_DIR",
+                                "environment sets XDG_CONFIG_HOME")
+        self.assertEqual(self.env_lines(r), ["environment sets GIT_DIR", "environment sets XDG_CONFIG_HOME"])
+        self.assertNotIn("GUARD-ENV-CANARY", r.stdout + r.stderr)
+        self.guard_extra_env = {"xdg_config_home": "GUARD-ENV-CANARY-lower", "XDG_DATA_HOME": "GUARD-ENV-CANARY-data"}
+        r = self.assert_passes("xdg_config_home and XDG_DATA_HOME")
+        self.assertEqual(self.env_lines(r), [])
+        self.assertNotIn("GUARD-ENV-CANARY", r.stdout + r.stderr)
+
     def test_ac47d_other_variables_pass(self):
         self.guard_extra_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                                 "GIT_SSH_COMMAND": "GUARD-ENV-CANARY-ssh", "git_dir": "GUARD-ENV-CANARY-lower"}
@@ -1930,6 +1946,15 @@ class GitGuardTest(unittest.TestCase):
             ("REBASE-MERGE through a faked listing", nothing, "rebase-merge", {git: {"add": ["REBASE-MERGE"]}},
              None),
             ("merge_head through a faked listing", nothing, "MERGE_HEAD", {git: {"add": ["merge_head"]}}, None),
+            # Sixth amendment: rr-cache (rerere replays recorded resolutions) and BISECT_START.
+            ("an empty rr-cache folder", lambda: os.makedirs(join(git, "rr-cache")), "rr-cache", None, "rr-cache"),
+            ("an rr-cache folder holding a resolution",
+             lambda: write(join(git, "rr-cache", "0" * 40, "preimage"), "# %s\n" % CONTENT), "rr-cache", None,
+             "rr-cache"),
+            ("an empty BISECT_START", lambda: write(join(git, "BISECT_START"), ""), "BISECT_START", None,
+             "BISECT_START"),
+            ("RR-CACHE through a faked listing", nothing, "rr-cache", {git: {"add": ["RR-CACHE"]}}, None),
+            ("bisect_start through a faked listing", nothing, "BISECT_START", {git: {"add": ["bisect_start"]}}, None),
         )
         for label, build, name, fakes, made in cases:
             line = "r1: operation in progress: " + name
