@@ -11,8 +11,10 @@ in these tests:
       contains the exact pointer line POINTER. The lint reads the declared
       tools field; it never greps the body for "bash". Profiles without Bash
       need no pointer.
-  (b) PLAYBOOK.md section 4 holds a "Shell rule" paragraph that contains the
-      phrases "literal relative paths" and "session scratchpad".
+  (b) PLAYBOOK.md section 4 has a top-level numbered item whose text starts
+      with **Shell rule** (bold), and that item itself contains the phrases
+      "literal relative paths" and "session scratchpad". The phrases in any
+      other item of section 4 do not count.
   (c) PLAYBOOK.md section 2 item 5 and agents/chief-of-staff.md each contain
       every status report marker in MARKERS.
   (d) PLAYBOOK.md section 2 item 5 and agents/chief-of-staff.md,
@@ -27,7 +29,14 @@ The command line these tests pin (the GREEN stage builds it):
 DIR is a claude-library folder (default: the one the tool lives in). Exit 0
 when every rule holds, 1 when any does not, and one line per problem on
 standard output that names the file (agents/<name>.md or PLAYBOOK.md) and,
-for a missing marker or phrase, the missing text itself.
+for a missing marker or phrase, the missing text itself. A profile with
+missing or unclosed front matter is a problem line too (exit 1), never a
+crash.
+
+Locating text: a section is '## <n>.' up to the next '## ' heading; an item
+is a top-level numbered line '<n>.' up to the next top-level numbered line.
+Lines inside ``` fences never end a section or an item, so a template under
+PLAYBOOK 2.5 may hold '## ' or 'N.' lines.
 
 Fixture tests run the lint as a subprocess on a throwaway library built in a
 new temporary folder. Live tests run it on the real claude-library and also
@@ -94,7 +103,7 @@ def item5_block(markers=MARKERS, interview=True):
     return status_block(markers) + ("\n- " + INTERVIEW_LINE if interview else "")
 
 
-SHELL_PARAGRAPH = (
+SHELL_ITEM = (
     "8. **Shell rule.** Use literal relative paths in every file-reading command. "
     "Put scratch files only in your session scratchpad."
 )
@@ -102,7 +111,7 @@ SHELL_PARAGRAPH = (
 
 def playbook(section2_item5=None, section4_extra=None, section5_extra=""):
     item5 = item5_block() if section2_item5 is None else section2_item5
-    extra4 = SHELL_PARAGRAPH if section4_extra is None else section4_extra
+    extra4 = SHELL_ITEM if section4_extra is None else section4_extra
     return (
         "# Playbook\n"
         "\n"
@@ -157,7 +166,9 @@ def front_tools(text):
     """The tools declared in a profile's front matter (test-side reader for the live checks)."""
     if not text.startswith("---\n"):
         return []
-    end = text.index("\n---\n", 4)
+    end = text.find("\n---\n", 4)
+    if end < 0:
+        return []
     for line in text[4:end].splitlines():
         if line.startswith("tools:"):
             return [t.strip() for t in line.split(":", 1)[1].split(",") if t.strip()]
@@ -165,11 +176,13 @@ def front_tools(text):
 
 
 def section(text, number):
-    """Body of '## <number>.' up to the next '## ' heading."""
+    """Body of '## <number>.' up to the next '## ' heading; fenced lines never end it."""
     lines = text.splitlines()
-    out, inside = [], False
+    out, inside, fence = [], False, False
     for line in lines:
-        if line.startswith("## "):
+        if line.strip().startswith("```"):
+            fence = not fence
+        elif not fence and line.startswith("## "):
             if inside:
                 break
             inside = line.startswith("## %d." % number)
@@ -181,20 +194,33 @@ def section(text, number):
 
 def list_item(text, number):
     """Top-level numbered item '<number>.' in a section, up to the next top-level item."""
-    out, inside = [], False
+    return items(text).get(number, "")
+
+
+def items(text):
+    """{number: text} for every top-level numbered item; fenced lines never start one."""
+    out, current, fence = {}, None, False
     for line in text.splitlines():
-        head = line.split(" ", 1)[0]
-        if head.endswith(".") and head[:-1].isdigit():
-            if inside:
-                break
-            inside = head == "%d." % number
-        if inside:
-            out.append(line)
-    return "\n".join(out)
+        if line.strip().startswith("```"):
+            fence = not fence
+        elif not fence:
+            head = line.split(" ", 1)[0]
+            if head.endswith(".") and head[:-1].isdigit():
+                current = int(head[:-1])
+                out[current] = []
+        if current is not None:
+            out[current].append(line)
+    return {n: "\n".join(v) for n, v in out.items()}
 
 
-def paragraphs(text):
-    return [p for p in text.split("\n\n") if p.strip()]
+def shell_rule_items(text):
+    """Top-level items of a section whose text starts with **Shell rule** (bold)."""
+    found = []
+    for body in items(text).values():
+        first = body.split(" ", 1)[1] if " " in body else ""
+        if first.startswith("**Shell rule"):
+            found.append(body)
+    return found
 
 
 # ---------------------------------------------------------------- fixture tests
@@ -279,21 +305,71 @@ class FixtureLibrary(unittest.TestCase):
 
     # (b) PLAYBOOK section 4 shell rule
 
-    def test_b01_missing_shell_rule_paragraph_fails(self):
+    def test_b01_missing_shell_rule_item_fails(self):
         self.playbook = playbook(section4_extra="2. Check git status.")
         self.assertProblem(self.lint(), "PLAYBOOK.md", "Shell rule")
 
     def test_b02_shell_rule_without_literal_relative_paths_fails(self):
-        self.playbook = playbook(section4_extra=SHELL_PARAGRAPH.replace("literal relative paths", "plain paths"))
+        self.playbook = playbook(section4_extra=SHELL_ITEM.replace("literal relative paths", "plain paths"))
         self.assertProblem(self.lint(), "PLAYBOOK.md", "literal relative paths")
 
     def test_b03_shell_rule_without_session_scratchpad_fails(self):
-        self.playbook = playbook(section4_extra=SHELL_PARAGRAPH.replace("session scratchpad", "temporary folder"))
+        self.playbook = playbook(section4_extra=SHELL_ITEM.replace("session scratchpad", "temporary folder"))
         self.assertProblem(self.lint(), "PLAYBOOK.md", "session scratchpad")
 
     def test_b04_shell_rule_outside_section_4_does_not_count(self):
-        self.playbook = playbook(section4_extra="2. Check git status.", section5_extra=SHELL_PARAGRAPH)
+        self.playbook = playbook(section4_extra="2. Check git status.", section5_extra=SHELL_ITEM)
         self.assertProblem(self.lint(), "PLAYBOOK.md", "Shell rule")
+
+    def test_b05_phrase_in_another_section_4_item_does_not_count(self):
+        # The real section 4 item 7 already says "literal relative paths"; it must not satisfy the Shell rule item.
+        self.playbook = playbook(section4_extra=(
+            "7. **Use literal relative paths in every file-reading command.**\n"
+            + SHELL_ITEM.replace("literal relative paths", "plain paths")))
+        self.assertProblem(self.lint(), "PLAYBOOK.md", "literal relative paths")
+
+    def test_b06_shell_rule_must_lead_a_numbered_item_in_bold(self):
+        # "Shell rule" mid-sentence, or not bold, is not the Shell rule item.
+        for text in ("2. Follow the **Shell rule**: literal relative paths, session scratchpad.",
+                     "8. Shell rule. Use literal relative paths and your session scratchpad.",
+                     "**Shell rule.** Use literal relative paths and your session scratchpad."):
+            with self.subTest(text=text):
+                self.playbook = playbook(section4_extra=text)
+                self.assertProblem(self.lint(), "PLAYBOOK.md", "Shell rule")
+
+    def test_b07_shell_rule_item_with_continuation_lines_passes(self):
+        # The item may run over several lines and hold a sub-list; the phrases may sit in any of them.
+        self.playbook = playbook(section4_extra=(
+            "8. **Shell rule.** For every file-reading command:\n"
+            "   - use literal relative paths;\n"
+            "   - keep scratch files in your session scratchpad."))
+        self.assertClean(self.lint())
+
+    # (e) malformed profiles are reported, never a crash
+
+    def test_e01_profile_without_front_matter_is_a_problem(self):
+        self.profiles["broken"] = "# Broken\n\nNo front matter at all.\n"
+        r = self.lint()
+        self.assertProblem(r, "agents/broken.md")
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_e02_profile_with_unclosed_front_matter_is_a_problem(self):
+        self.profiles["broken"] = "---\nname: broken\ntools: Read, Bash\n\n# Broken\n\n" + POINTER + "\n"
+        r = self.lint()
+        self.assertProblem(r, "agents/broken.md")
+        self.assertNotIn("Traceback", r.stderr)
+
+    # (f) fenced templates do not cut a section or an item short
+
+    def test_f01_fenced_template_in_playbook_2_5_passes(self):
+        template = (
+            "```\n"
+            "## Status\n"
+            "1. first line of the template\n"
+            "6. a numbered line that is not item 6\n"
+            "```\n")
+        self.playbook = playbook(section2_item5=template + item5_block())
+        self.assertClean(self.lint())
 
     # (c) status report markers
 
@@ -344,6 +420,24 @@ class FixtureLibrary(unittest.TestCase):
         self.assertClean(self.lint())
 
 
+# ---------------------------------------------------------------- helper self-tests
+
+class Helpers(unittest.TestCase):
+    """The test-side readers the live tests use. These need no lint and pass on their own."""
+
+    def test_e03_test_helper_tolerates_malformed_front_matter(self):
+        # Test-side reader, so the live checks cannot crash on a broken profile either.
+        self.assertEqual(front_tools("# no front matter\n"), [])
+        self.assertEqual(front_tools("---\ntools: Bash\nno close\n"), [])
+
+    def test_f02_test_helpers_skip_fenced_lines(self):
+        text = ("## 2. Moves\n\n5. Item five:\n```\n## Not a heading\n6. not an item\n```\n"
+                "- tail of five\n6. Item six.\n\n## 3. Next\n")
+        five = list_item(section(text, 2), 5)
+        self.assertIn("tail of five", five)
+        self.assertNotIn("Item six", five)
+
+
 # ---------------------------------------------------------------- live tests
 
 class LiveLibrary(unittest.TestCase):
@@ -376,12 +470,10 @@ class LiveLibrary(unittest.TestCase):
         self.assertEqual(missing, [], "Bash profiles without the shell rule pointer")
 
     def test_live03_playbook_section_4_shell_rule(self):
-        sec4 = section(self.read("PLAYBOOK.md"), 4)
-        hits = [p for p in paragraphs(sec4) if "Shell rule" in p]
-        self.assertTrue(hits, "PLAYBOOK section 4 has no 'Shell rule' paragraph")
+        hits = shell_rule_items(section(self.read("PLAYBOOK.md"), 4))
+        self.assertEqual(len(hits), 1, "PLAYBOOK section 4 needs exactly one item starting with **Shell rule**")
         for phrase in SHELL_PHRASES:
-            self.assertTrue(any(phrase in p for p in hits),
-                            "the Shell rule paragraph lacks %r" % phrase)
+            self.assertIn(phrase, hits[0], "the Shell rule item lacks %r" % phrase)
 
     def test_live04_playbook_2_5_status_markers(self):
         item = list_item(section(self.read("PLAYBOOK.md"), 2), 5)
