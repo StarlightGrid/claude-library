@@ -695,6 +695,12 @@ def check_p1(report, p, exec_, env):
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 125:
             why.append("a push of main as the source with the gate was not refused by exec")
+        # The ask rule matches the literal --push-gate only, so exec must reject an abbreviation at the
+        # parser (exit 125, no push refusal line, which is what a gate that was understood prints).
+        r = subprocess.run(exec_[:-1] + ["--push", "main", "--"] + push, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 125 or any(l.startswith("agent_env: push refused:") for l in r.stderr.splitlines()):
+            why.append("exec accepted an abbreviated --push-gate option")
     except (OSError, subprocess.TimeoutExpired):
         why.append("a program could not run")
     finally:

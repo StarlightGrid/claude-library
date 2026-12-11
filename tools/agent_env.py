@@ -1535,6 +1535,11 @@ def cmd_ssh_agent(args):
 class Parser(argparse.ArgumentParser):
     usage_code = 2
 
+    def __init__(self, *args, **kwargs):
+        # An abbreviated option (--push for --push-gate) would dodge the ask rule's text match.
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
     def error(self, message):
         self.print_usage(sys.stderr)
         print("%s: error: %s" % (self.prog, message), file=sys.stderr)
