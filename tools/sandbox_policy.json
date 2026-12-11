@@ -54,7 +54,8 @@
       ],
       "deniedDomains": [],
       "allowUnixSockets": [
-        "{agentSocket}"
+        "{agentSocket}",
+        "{testSockets}"
       ],
       "allowAllUnixSockets": false,
       "allowLocalBinding": false
@@ -93,6 +94,8 @@
       "Edit(//{operator}/agent-ssh/**)",
       "Edit(//{operator}/privacy-digest.json)",
       "Edit(~/Library/LaunchAgents/**)",
+      "Edit(//{root}/.claude/agents/**)",
+      "Edit(//{root}/.vscode/**)",
       "Bash(sudo *)",
       "Bash(su *)",
       "Bash(security *)",
@@ -121,6 +124,16 @@
       "Bash(git stash clear*)",
       "Bash(git branch -D*)",
       "Bash(git -C * branch -D*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "/usr/bin/python3 -I {operator}/agent-env/operator_hook.py --hook", "timeout": 120}
+        ]
+      }
     ]
   },
   "env": {

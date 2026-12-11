@@ -14,7 +14,8 @@ the operator's own Git configuration, SSH configuration, or gh login.
 init writes the generated files (gitconfig, allowed_signers, hooks/, gh/, manifest.json) to
 <paths.operator>/agent-env, copies the public files id_auth.pub, id_signing.pub and known_hosts
 there from <paths.secrets>/agent (none in local mode), and copies git_guard.py, the operator's guard
-(spec 0.18 section 5.4.1). It never opens a private key. --check writes
+(spec 0.18 section 5.4.1), and operator_hook.py with sync_agents.py, which the operator hook runs
+(spec 0.31 section 4.2). It never opens a private key. --check writes
 nothing and exits 1 when something would change.
 
 claude-settings renders sandbox_policy.json (next to this file) with the paths from the config and
@@ -24,7 +25,11 @@ off (0.13); permissions.disableBypassPermissionsMode is "disable". Everything el
 refuses (exit 2, nothing written; --check exits 1) a policy that auto-allows Bash without a closed
 sandbox or has guard keys that are not booleans, a secrets, home or base folder inside the root or
 the root inside one of them, Claude Code older than 2.1.341, and a widening entry in settings.json or
-settings.local.json (for example a Bash allow rule, or an Edit rule outside the root). The policy's
+settings.local.json (for example a Bash allow rule, or an Edit rule outside the root). It also installs
+the managed PostToolUse hook (the operator hook, spec 0.31 section 4.4) and keeps the operator's other
+hooks; it refuses (exit 2) when <out>/operator_hook.py does not match the manifest (run init first). The
+{testSockets} entry (<root>/.cache/sock) is left out, with one line, when a fixture socket would not
+fit in 103 bytes. The policy's
 {repo} entries are repeated for every direct subfolder of the root whose .git is a real folder; a .git
 that is a symlink or a file, and a .git or HEAD entry at the root (any letter case) other than the
 empty placeholder pair, are refused (spec 0.18 section 5.4.1).
@@ -86,7 +91,8 @@ NOREPLY = "@users.noreply.github.com"
 INIT_HINT = "run agent_env.py init"
 AGENT_HINT = "run agent_env.py ssh-agent start"
 POLICY = os.path.join(HERE, "sandbox_policy.json")
-PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "repo")
+PLACEHOLDERS = ("root", "operator", "base", "secrets", "secretsFile", "home", "agentSocket", "testSockets",
+                "repo")
 MIN_CLAUDE = (2, 1, 341)
 PUBLIC_FILES = ("id_auth.pub", "id_signing.pub", "known_hosts")     # copied from <secrets>/agent by init
 LABEL = "org.starlightgrid.agent-ssh"
@@ -99,6 +105,11 @@ SRT_PROXY = "SRT_SSH_PROXY_COMMAND"
 SRT_PROXY_COMMAND = ("ProxyCommand=/bin/sh -c 'eval \"${SRT_SSH_PROXY_COMMAND:?not inside the sandbox}\"' "
                      "sh '%h' %p")
 GUARD = "git_guard.py"              # copied by init next to the generated files (spec 0.18 5.4.1 part 2)
+HOOK_COPY = "operator_hook.py"      # copied by init too (spec 0.31 section 4.2), with the sync code it loads
+SYNC_COPY = "sync_agents.py"
+COPIED = (GUARD, HOOK_COPY, SYNC_COPY)   # the operator's tools: not part of the agent environment
+TEST_SOCKET_ENTRY = "{testSockets}"
+FIXTURE_SOCKET_EXTRA = 30           # bytes a fixture socket adds to the test socket folder (spec 0.31 3.1)
 ROOT_NAMES = (".git", "head")       # root entry test, compared after str.casefold()
 TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 # Not a credential. With a token variable set, gh never falls back to the operator's keychain login;
@@ -442,14 +453,18 @@ def public_files(c):
     return files
 
 
-def guard_copy():
-    """The bytes of git_guard.py next to this file, which init copies to <out> for the operator to run
-    (spec 0.18 section 5.4.1 part 2)."""
+def tool_copy(name):
+    """The bytes of a tool next to this file, which init copies to <out> for the operator to run
+    (git_guard.py: spec 0.18 section 5.4.1 part 2; operator_hook.py and sync_agents.py: spec 0.31 4.2)."""
     try:
-        with open(os.path.join(HERE, GUARD), "rb") as f:
+        with open(os.path.join(HERE, name), "rb") as f:
             return f.read()
     except OSError as e:
-        raise ToolError("cannot read %s next to agent_env.py (%s)" % (GUARD, e.strerror))
+        raise ToolError("cannot read %s next to agent_env.py (%s)" % (name, e.strerror))
+
+
+def guard_copy():
+    return tool_copy(GUARD)
 
 
 def allowed_signers(c, signing_pub):
@@ -636,7 +651,8 @@ def cmd_init(args):
                             % os.path.join(c["out"], rel).rstrip(os.sep))
 
     files = static_files(c)
-    files[GUARD] = guard_copy()
+    for name in COPIED:
+        files[name] = tool_copy(name)
     if signing(c):
         files.update(public_files(c))
         files["allowed_signers"] = allowed_signers(c, files["id_signing.pub"])
@@ -704,9 +720,9 @@ def check_fresh(c):
         raise Stale("manifest.json has an unknown shape")
     if m.get("inputs") != inputs_digest(c):
         raise Stale("the config changed since init")
-    # The guard copy is the operator's tool, not part of the agent environment: exec checks it against
-    # the manifest when listed, and a manifest from before the guard existed is still accepted.
-    if set(m["files"]) - {GUARD} != expected_names(c) or not isinstance(m.get("modes"), dict) \
+    # The copied tools are the operator's, not part of the agent environment: exec checks each against
+    # the manifest when listed, and a manifest from before they existed is still accepted.
+    if set(m["files"]) - set(COPIED) != expected_names(c) or not isinstance(m.get("modes"), dict) \
             or set(m["modes"]) != set(m["files"]):
         raise Stale("manifest.json does not list exactly the generated files")
     expected = static_files(c)
@@ -923,7 +939,8 @@ def read_json(path):
 
 def placeholder_values(c):
     """The values for the policy placeholders (spec 0.18 section 5.2), all absolute paths."""
-    values = {"root": c["root"], "operator": c["operator"], "agentSocket": c["socket"]}
+    values = {"root": c["root"], "operator": c["operator"], "agentSocket": c["socket"],
+              "testSockets": os.path.join(c["root"], ".cache", "sock")}
     for key in ("base", "home", "secrets", "secretsFile"):
         values[key] = os.path.abspath(text_value(c["raw"], "paths", key))
     return values
@@ -953,6 +970,13 @@ def load_policy(path):
             raise ToolError("the policy's permissions.%s is not a list of rules" % k)
     if not all(isinstance(v, str) for v in policy["env"].values()):
         raise ToolError("the policy's env values must be strings")
+    hooks = policy.get("hooks", {})
+    if not isinstance(hooks, dict) or not all(
+            isinstance(gs, list) and all(isinstance(g, dict) and isinstance(g.get("hooks"), list) and g["hooks"]
+                                         and isinstance(g["hooks"][0], dict)
+                                         and isinstance(g["hooks"][0].get("command"), str) for g in gs)
+            for gs in hooks.values()):
+        raise ToolError("the policy's hooks must map each event to groups whose first hook has a command")
     sb = policy["sandbox"]
     for k in GUARD_KEYS:
         if k in sb and not isinstance(sb[k], bool):
@@ -1143,7 +1167,43 @@ def merged(data, policy):
         if not same(env.get(k), v):
             env[k] = v
             changed = True
+    if policy.get("hooks") and merge_hooks(data, policy["hooks"]):
+        changed = True
     return data, changed
+
+
+def merge_hooks(data, managed):
+    """Spec 0.31 section 4.4. For each managed group of the policy, the handler whose command equals the
+    managed command is the managed entry: when exactly one exists and equals it (in a group with the same
+    matcher), nothing changes; otherwise every handler with that command is removed (a group left empty
+    goes too) and the managed group is added. Every other hook of the operator is kept. True on change."""
+    if "hooks" in data and not isinstance(data["hooks"], dict):
+        raise ToolError("settings.json has a hooks value that is not an object; left untouched")
+    changed = False
+    for event, groups in managed.items():
+        have = data.get("hooks", {}).get(event, [])
+        if not isinstance(have, list):
+            raise ToolError("settings.json has hooks.%s that is not a list; left untouched" % event)
+        for group in groups:
+            command = group["hooks"][0]["command"]
+            found = [(g, h) for g in have if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                     for h in g["hooks"] if isinstance(h, dict) and h.get("command") == command]
+            if len(found) == 1 and found[0][0].get("matcher") == group.get("matcher") \
+                    and same(found[0][1], group["hooks"][0]):
+                continue
+            kept = []
+            for g in have:
+                if isinstance(g, dict) and isinstance(g.get("hooks"), list) \
+                        and any(isinstance(h, dict) and h.get("command") == command for h in g["hooks"]):
+                    rest = [h for h in g["hooks"] if not (isinstance(h, dict) and h.get("command") == command)]
+                    if rest:
+                        kept.append(dict(g, hooks=rest))
+                else:
+                    kept.append(g)
+            have = kept + [group]
+            data.setdefault("hooks", {})[event] = have
+            changed = True
+    return changed
 
 
 def turned_on(value, kind):
@@ -1234,6 +1294,36 @@ def tracked(path):
     return r.returncode == 0
 
 
+def drop_long_test_sockets(policy, values):
+    """Spec 0.31 section 3.1: a fixture socket under {testSockets} is len(folder) + 30 bytes. When that
+    is more than macOS allows, the entry is left out and one line says so; the folder is never moved."""
+    size = len(os.fsencode(values["testSockets"])) + FIXTURE_SOCKET_EXTRA
+    if size <= MAX_SOCKET:
+        return
+    socks = policy["sandbox"].get("network", {}).get("allowUnixSockets")
+    if isinstance(socks, list) and TEST_SOCKET_ENTRY in socks:
+        policy["sandbox"]["network"]["allowUnixSockets"] = [s for s in socks if s != TEST_SOCKET_ENTRY]
+        print("claude-settings: test socket folder path too long (%d bytes); socket tests will skip" % size)
+
+
+def check_hook_copy(c):
+    """Spec 0.31 section 4.4: the managed hook runs <out>/operator_hook.py on every Bash call, so
+    claude-settings installs it only when that copy is a regular file that matches the manifest."""
+    path = os.path.join(c["out"], HOOK_COPY)
+    try:
+        with open(os.path.join(c["out"], "manifest.json"), encoding="utf-8") as f:
+            digest = json.load(f)["files"][HOOK_COPY]
+        if os.path.islink(path):
+            raise OSError
+        with open(path, "rb") as f:
+            actual = sha256(f.read())
+    except (OSError, ValueError, KeyError, TypeError):
+        actual = digest = None
+    if actual is None or actual != digest:
+        raise ToolError("<out>/%s is missing or does not match the manifest, so the hook would fail on every "
+                        "Bash call; nothing written; %s first" % (HOOK_COPY, INIT_HINT))
+
+
 def cmd_claude_settings(args):
     c = load_config(args.config, None)
     values = placeholder_values(c)
@@ -1249,7 +1339,9 @@ def cmd_claude_settings(args):
     repos = repositories(c["root"])
     if not repos:
         info("warning: no repository under paths.root; the {repo} deny entries are left out")
-    policy = render(load_policy(POLICY), values, repos)
+    raw_policy = load_policy(POLICY)
+    drop_long_test_sockets(raw_policy, values)
+    policy = render(raw_policy, values, repos)
     check_claude_version()
     target = args.target or c["root"]
     folder = os.path.join(os.path.abspath(target), ".claude")
@@ -1272,6 +1364,8 @@ def cmd_claude_settings(args):
             return 1
         raise ToolError("%d widening entr%s in .claude; nothing written"
                         % (len(wide), "y" if len(wide) == 1 else "ies"))
+    if policy.get("hooks"):
+        check_hook_copy(c)
     data, changed = merged(data, policy)
     overrides = local_overrides(local_path)
     for o in overrides:
