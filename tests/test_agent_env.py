@@ -3908,7 +3908,13 @@ class TestPushGateThroughExec(PushGateBase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self.remote_head("refs/heads/main"), c4)
         with self.subTest("the hook refuses a push that slipped past the grammar (obfuscated sh -c)"):
-            r = self.run_exec_cmd("sh", "-c", "git -C %s pu''sh origin side:refs/heads/main" % shlex.quote(self.repo))
+            # A true fast-forward of the remote main (a new commit on top of c4), so git itself would
+            # accept it and only the pre-push hook can refuse it.
+            self.git("-C", self.repo, "checkout", "-q", "-b", "ahead", c4)
+            c5 = self.commit_file("e.txt")
+            self.git("-C", self.repo, "checkout", "-q", "main")
+            self.git("-C", self.repo, "merge-base", "--is-ancestor", c4, c5)
+            r = self.run_exec_cmd("sh", "-c", "git -C %s pu''sh origin ahead:refs/heads/main" % shlex.quote(self.repo))
             self.assertNotEqual(r.returncode, 0, "an ungated push to main was accepted")
             self.assertEqual(self.remote_head("refs/heads/main"), c4)
         with self.subTest("the delete form with the gate deletes the branch"):
