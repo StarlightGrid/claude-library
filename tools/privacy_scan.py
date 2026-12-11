@@ -56,8 +56,24 @@ ATTRIBUTION = r"Co-Authored-By:\s*Claude|Claude-Session|Generated with \[?Claude
 TYPES = ("feat", "fix", "docs", "test", "refactor", "perf", "build", "ci", "chore", "revert")
 
 
-def run(cmd, cwd=None):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def run(cmd, cwd=None, env=None):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+# Spec 0.18 section 7 (eighth amendment): the caller's environment never redirects git to another
+# repository or object store, and no git call the scan starts sees replacement objects.
+GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+                 "GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS")
+
+
+def git_env(**extra):
+    """A copy of os.environ for one git (or gitleaks) call: GIT_REDIRECTS removed, then
+    GIT_NO_REPLACE_OBJECTS=1 and `extra` set. os.environ itself is never changed."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REDIRECTS}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env.update(extra)
+    return env
 
 
 DEFAULT_CONFIG = os.path.join(WORKSPACE, "operator", "starlight.config.json")
@@ -132,7 +148,7 @@ def git_identity():
     values = []
     for key in ("user.name", "user.email"):
         try:
-            r = run(["git", "config", "--global", key])
+            r = run(["git", "config", "--global", key], env=git_env())
         except OSError:
             raise Unreadable("the global git configuration (git did not start)")
         if r.returncode not in (0, 1):
@@ -295,7 +311,7 @@ class ScanError(Exception):
 def list_files(repo):
     """The files git would commit, listed without the personal git configuration (spec 0.18 section 7):
     losing a global excludes file only adds files to the scan. Fails closed: ScanError."""
-    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    env = git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     name = os.path.basename(repo)
     try:
         r = subprocess.run(["git", "ls-files", "-c", "-o", "--exclude-standard", "-z"], cwd=repo, env=env,
@@ -498,6 +514,33 @@ def attributes_check(repo, files, env):
         raise ScanError("gitleaks history scan did not run: attributes file found")
 
 
+def rewrite_check(repo, env):
+    """Spec 0.18 section 7 (eighth amendment): a replace ref or a grafts file can hide a commit from
+    gitleaks while a push still sends it, so any one found prints its line and fails closed before the
+    commit count and before gitleaks starts. Returns None when there is none."""
+    name = os.path.basename(repo)
+    try:
+        r = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/replace/"], cwd=repo, env=env,
+                           capture_output=True)
+        listing = r.stdout.decode("utf-8") if r.returncode == 0 else None
+    except (OSError, UnicodeDecodeError):
+        listing = None
+    if listing is None:
+        raise ScanError("gitleaks history scan did not run: cannot list the refs of %s" % name)
+    lines = ["history rewrite present: %s" % ref for ref in listing.splitlines() if ref]
+    try:
+        os.lstat(os.path.join(repo, ".git", "info", "grafts"))
+        lines.append("history rewrite present: .git/info/grafts")
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        raise ScanError("gitleaks history scan did not run: cannot check .git/info/grafts")
+    if lines:
+        for line in lines:
+            print(line)
+        raise ScanError("gitleaks history scan did not run: history rewrite found")
+
+
 def history_pass(repo, gitleaks, files):
     """gitleaks over every commit, failing closed (spec 0.18 section 7, M1). Returns 1 for a finding and 0
     for a pass; every other ending is a ScanError (exit 2, never PASS and never CLEAN). gitleaks output is
@@ -522,7 +565,8 @@ def history_pass(repo, gitleaks, files):
         raise ScanError("gitleaks history scan did not run: cannot check .git/shallow")
     if shallow:
         raise ScanError(failed % "shallow repository")
-    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    env = git_env(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    rewrite_check(repo, env)
     try:
         r = subprocess.run(["git", "rev-list", "--all", "--count"], cwd=repo, env=env, capture_output=True)
         counted = r.stdout.decode("utf-8").strip() if r.returncode == 0 else ""
