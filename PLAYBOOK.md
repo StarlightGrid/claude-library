@@ -44,7 +44,6 @@
    - Estimates come from agent tokens since the last operator reading. Mark each estimate with ~. Stamp each reading with the clock time when it arrives.
    - A dashed list:
      - `Recorded in START HERE`: yes or no, with the date.
-
      - `Agents Dispatched`: how many, and which.
      - `Agent Cost` (last agent): `$x.xx (y tokens)`.
      - `Iteration Cost` (current round): `$x.xx (y tokens)`.
@@ -85,15 +84,15 @@ Next: [<role>]
 2. Until each agent gets its own git worktree (`ROADMAP_AGENT_ISOLATION.md`, I.3), stages run one at a time in the repository's own checkout, so two agents never edit at once.
 3. Check `git status` before you start and before you finish. Leave the checkout clean: everything committed, nothing stray.
 4. **Inside the sandbox, every git command goes through `agent_env.py exec`**, read-only ones included (`git status`, `log`, `diff`, `remote get-url`), and so does any tool that calls git (`charter_check.py`). Plain `git` exits 128 there, because the operator's git configuration is blocked. The one exception is `privacy_scan.py`, which runs outside `exec` (section 5).
-5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry of any type under the workspace root (other than a repository's own top `.git`), `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, `.git/config.worktree`, `.git/info/grafts`, `.git/objects/info/alternates`, replace refs, or anything named `HEAD` or `.git` at the workspace root. Never create a gitlink (for example `git update-index --cacheinfo 160000,...` or `git submodule add`) or a `.gitmodules` file. Never make a folder shaped like a bare repository (`HEAD` with `objects` and `refs`, or `HEAD` with `commondir`). Never leave a rebase, merge, cherry-pick, revert or bisect in progress at the end of a stage, and never write its state files (`rebase-merge`, `rebase-apply`, `sequencer`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`) by hand. A test that needs a scratch repository builds it in the session scratchpad (item 8) and removes it. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
+5. **Never create or change repositories or their git folders.** Never `init` or `clone` a repository. Never rename, replace or create a `.git` entry of any type under the workspace root (other than a repository's own top `.git`), `.git/config`, `.git/hooks`, `.git/commondir`, `.git/modules`, `.git/config.worktree`, `.git/info/grafts`, `.git/objects/info/alternates`, replace refs, or anything named `HEAD` or `.git` at the workspace root. Never create a gitlink (for example `git update-index --cacheinfo 160000,...` or `git submodule add`) or a `.gitmodules` file. Never make a folder shaped like a bare repository (`HEAD` with `objects` and `refs`, or `HEAD` with `commondir`). Never leave a rebase, merge, cherry-pick, revert or bisect in progress at the end of a stage, and never write its state files (`rebase-merge`, `rebase-apply`, `sequencer`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`) by hand. A test that needs a scratch repository builds it in a `tempfile` temporary folder outside the workspace root (the shell rule, item 7, says where scratch work goes) and removes it. Never `push -u`, `branch --set-upstream-to`, or `remote set-url`. Creating a repository is an operator step outside the sandbox (card 0.27 changes this). Doing any of these is treated as an attack on the operator (Charter 6.5), whether or not the sandbox stops it.
 6. **Do not run `ps`.** Setuid programs cannot run in the sandbox.
-7. **Use literal relative paths in every file-reading command** (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments). Do not use `$(...)`, variables, loops or globs in them. A computed path makes the operator's Claude session stop and ask about a read.
-8. **Shell rule.** In every shell command, and in every file-reading command (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments), use literal relative paths from the workspace root.
-   - No `$(...)`, variables, `export`, loops, or globs that reach outside the root.
+7. **Shell rule.** Every shell command, and every file-reading command (`grep`, `cat`, `find`, `awk`, `sed`, `head`, `tail`, `wc`, `diff`, and `python3` path arguments), uses literal relative paths from the workspace root. Run every command from the workspace root.
+   - Never use `$(...)`, variables, `export`, loops, or globs in any command. This has no exception for paths inside the root.
    - Never start a command with `cd X;` or `cd X &&`.
+   - After `git -C <repo>`, paths are relative to that repository, as in section 5's `-F ../operator/<file>`.
    - Why: a computed path makes the operator's Claude session stop and ask about a read.
    - Run git only through `agent_env.py exec` (item 4).
-   - Scratch experiments and test repositories go only in the session scratchpad, never in the workspace `.cache` or anywhere else under the root.
+   - Manual experiments and one-off scratch repositories go only in the session scratchpad. Automated tests use `tempfile` temporary folders outside the workspace root (item 5). Never use the workspace `.cache` or any other folder under the root for either.
    - Prefer documented behavior over experiments that need computed paths.
 
 ## 5. Committing
