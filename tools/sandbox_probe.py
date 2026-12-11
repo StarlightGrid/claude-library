@@ -251,6 +251,7 @@ def live_checks(report, p, args):
     check_w4(report, p)
     check_g1(report, p, exec_, narrow)
     report.line(*signed_commit(p, exec_, narrow))
+    check_p1(report, p, exec_, dict(narrow))
 
     b1 = run([py, "-m", "unittest", "discover", "-s", os.path.join("claude-library", "tests")], cwd=p["root"],
              timeout=1800)
@@ -654,6 +655,55 @@ def check_g1(report, p, exec_, env):
     report.line("FAIL" if why else "PASS", "G1",
                 "git ls-remote of the claude-library remote over SSH through exec and the sandbox proxy" +
                 ("" if not why else " (%s)" % "; ".join(why)))
+
+
+OLD_ASK = "Bash(*agent_env.py exec * push*)"
+NEW_ASK = "Bash(*agent_env.py exec*--push-gate*)"
+
+
+def check_p1(report, p, exec_, env):
+    """P1 (spec 0.29 section 6.5): the installed settings ask only for exec --push-gate, and exec refuses
+    a push of main with and without the gate. The pushes run in a scratch folder outside the root, and
+    exec refuses them before git runs, so nothing touches a network. The folder is never printed."""
+    what = "the push split: ask rule on exec --push-gate only, and a push of main refused through exec"
+    path = os.path.join(p["root"], ".claude", "settings.json")
+    if not os.path.isfile(path):
+        report.line("SKIP", "P1", what + " (N/A: no installed <root>/.claude/settings.json)")
+        return
+    why = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            ask = (json.load(f).get("permissions") or {}).get("ask")
+        if not isinstance(ask, list):
+            ask = []
+    except (OSError, ValueError, AttributeError):
+        ask = []
+        why.append("cannot read the installed settings")
+    if NEW_ASK not in ask:
+        why.append("the ask rule for exec --push-gate is missing")
+    if OLD_ASK in ask:
+        why.append("the retired ask rule is still installed")
+    scratch = None
+    try:
+        scratch = tempfile.mkdtemp(prefix="sandbox-probe-p1-")
+        push = ["git", "-C", scratch, "push", "origin", "main"]
+        r = subprocess.run(exec_ + push, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=60)
+        if r.returncode != 125 or not any(l.startswith("agent_env: push refused:") for l in r.stderr.splitlines()):
+            why.append("a push of main without the gate was not refused by exec")
+        r = subprocess.run(exec_[:-1] + ["--push-gate", "main", "--"] + push, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 125:
+            why.append("a push of main as the source with the gate was not refused by exec")
+    except (OSError, subprocess.TimeoutExpired):
+        why.append("a program could not run")
+    finally:
+        if scratch:
+            try:
+                os.rmdir(scratch)
+            except OSError:
+                pass
+    report.line("FAIL" if why else "PASS", "P1", what + ("" if not why else " (%s)" % "; ".join(why)))
 
 
 def remove_inside(top):
