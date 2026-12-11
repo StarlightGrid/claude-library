@@ -1275,7 +1275,8 @@ class ProbeInProcessTest(unittest.TestCase):
         write(os.path.join(self.root, ".claude", "settings.json"), json.dumps({"permissions": {"ask": ask}}))
 
     def fake_push_run(self, plain=(125, "agent_env: push refused: not a card branch\n"),
-                      gated=(125, "agent_env: push refused: main cannot be the source\n")):
+                      gated=(125, "agent_env: push refused: main cannot be the source\n"),
+                      abbrev=(125, "agent_env: error: unrecognized arguments: --push main\n")):
         """A subprocess.run for P1. Plain git is refused (exit 128) and logged. A command that carries
         `push` runs as `plain` or, with --push-gate, as `gated` (exit code, stderr). Anything else
         (for example a scratch repository set-up through exec) succeeds."""
@@ -1291,6 +1292,8 @@ class ProbeInProcessTest(unittest.TestCase):
             if os.path.basename(argv[0]) == "git":
                 return done(128)
             if "push" in argv:
+                if "--push" in argv:     # an abbreviation of --push-gate
+                    return done(*abbrev)
                 rc, err = gated if "--push-gate" in argv else plain
                 return done(rc, err)
             return done(0)
@@ -1316,8 +1319,8 @@ class ProbeInProcessTest(unittest.TestCase):
         self.assertIsNone(raised)
         self.assertEqual([l[0] for l in lines], ["PASS"], out)
         pushes = self.push_calls(calls)
-        self.assertEqual(len(pushes), 2, calls)
-        plain = [c for c in pushes if "--push-gate" not in c]
+        self.assertEqual(len(pushes), 3, calls)
+        plain = [c for c in pushes if "--push-gate" not in c and "--push" not in c]
         gated = [c for c in pushes if "--push-gate" in c]
         self.assertEqual(len(plain), 1)
         self.assertEqual(len(gated), 1)
@@ -1339,6 +1342,27 @@ class ProbeInProcessTest(unittest.TestCase):
         with self.subTest("the scratch folder is outside the workshop root"):
             scratch = plain[0][plain[0].index("-C") + 1]
             self.assertFalse(os.path.realpath(scratch).startswith(self.root + os.sep), scratch)
+
+    def test_p1_an_abbreviated_gate_option_must_be_rejected(self):
+        """The ask rule matches only the literal --push-gate, so exec must not accept --push or --push-g."""
+        self.write_settings([self.NEW_ASK])
+        with self.subTest("good: the abbreviation is run through exec and rejected by the parser"):
+            lines, calls, raised, out = self.p1()
+            self.assertIsNone(raised)
+            self.assertEqual([l[0] for l in lines], ["PASS"], out)
+            abbrev = [c for c in self.push_calls(calls) if "--push" in c]
+            self.assertEqual(len(abbrev), 1, calls)
+            n = len(self.EXEC)
+            self.assertEqual(abbrev[0][:n - 1], self.EXEC[:-1])
+            self.assertEqual(abbrev[0][n - 1:n + 2], ["--push", "main", "--"])
+        refused = "agent_env: push refused: main cannot be the source\n"
+        for label, kw in (("abbreviation accepted and read as the gate (push refused line)", dict(abbrev=(125, refused))),
+                          ("abbreviation accepted, push ran (exit 0)", dict(abbrev=(0, ""))),
+                          ("abbreviation accepted, exit 1", dict(abbrev=(1, "")))):
+            with self.subTest(label):
+                lines, calls, raised, out = self.p1(**kw)
+                self.assertIsNone(raised)
+                self.assertEqual([l[0] for l in lines], ["FAIL"], out)
 
     def test_p1_old_rule_present_fails(self):
         for label, ask in (("old rule and new rule", [self.OLD_ASK, self.NEW_ASK]),

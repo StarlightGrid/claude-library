@@ -3766,6 +3766,57 @@ class TestPushGrammar(PushGateBase):
                 with self.subTest("%s, gate %s" % (label, gate)):
                     self.assert_refused(label, cmd, gate)
 
+    # 4, security round: the ask rule matches only the literal --push-gate, so no abbreviation may work
+    def run_raw_exec(self, argv):
+        """(exit code, stderr, execvpe mock) of main(argv) with the argument list written out in full."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.parent_env(), clear=True), \
+                mock.patch.object(self.mod, "agent_alive", return_value=True), \
+                mock.patch.object(self.mod.os, "execvpe") as ex, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = self.mod.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, err.getvalue(), ex
+
+    def test_pg04d_abbreviated_exec_options_are_refused(self):
+        b = PUSH_BRANCH
+        push = ["--", "git", "-C", self.repo, "push", "origin", b + ":main"]
+        base = ["--config", self.config, "--out", self.out]
+        full = ["exec", "--agent", "[architect]", "--card", "0.29"]
+        with self.subTest("control: the full --push-gate main reaches git"):
+            code, err, ex = self.run_raw_exec(full + ["--push-gate", "main"] + base + push)
+            self.assertEqual(ex.call_count, 1, err)
+            self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE"), "main")
+        with self.subTest("control: --push-gate=main reaches git"):
+            code, err, ex = self.run_raw_exec(full + ["--push-gate=main"] + base + push)
+            self.assertEqual(ex.call_count, 1, err)
+            self.assertEqual(ex.call_args[0][2].get("STARLIGHT_PUSH_GATE"), "main")
+        for short in ("--push", "--push-g", "--push-ga", "--push-gat"):
+            for value in ("main", "delete"):
+                with self.subTest("%s %s" % (short, value)):
+                    code, err, ex = self.run_raw_exec(full + [short, value] + base + push)
+                    self.assertEqual(ex.call_count, 0, "%s was accepted as --push-gate" % short)
+                    self.assertIn(code, (2, 125), err)
+            with self.subTest("%s=main" % short):
+                code, err, ex = self.run_raw_exec(full + [short + "=main"] + base + push)
+                self.assertEqual(ex.call_count, 0, "%s=main was accepted as --push-gate" % short)
+                self.assertIn(code, (2, 125), err)
+        for short, long_, value in (("--ag", "--agent", "[architect]"), ("--ca", "--card", "0.29"),
+                                    ("--conf", "--config", self.config), ("--ou", "--out", self.out)):
+            with self.subTest("abbreviation %s of %s" % (short, long_)):
+                argv = ["exec", "--agent", "[architect]", "--card", "0.29", "--config", self.config,
+                        "--out", self.out]
+                i = argv.index(long_)
+                argv[i] = short
+                code, err, ex = self.run_raw_exec(argv + ["--", "git", "-C", self.repo, "status"])
+                self.assertEqual(ex.call_count, 0, "%s was accepted as %s" % (short, long_))
+                self.assertIn(code, (2, 125), err)
+        with self.subTest("control: the full spellings run a plain command"):
+            code, err, ex = self.run_raw_exec(full + base + ["--", "git", "-C", self.repo, "status"])
+            self.assertEqual(ex.call_count, 1, err)
+
     def test_pg04c_read_only_and_ordinary_git_commands_still_pass_through_unchanged(self):
         R = self.repo
         cases = [
