@@ -424,10 +424,21 @@ def is_attributes(path):
     return path.rsplit("/", 1)[-1].casefold() == ATTRIBUTES
 
 
+def symlinked_folder(path):
+    """True when the symlink at `path` leads to a folder, or its target cannot be checked (fail closed).
+    A dangling link (FileNotFoundError, NotADirectoryError) or a non-folder target is not a hit."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def tree_attributes(repo):
-    """Repo-relative paths of every .gitattributes in the work tree, of any type, ignored files included.
+    """(.gitattributes paths, symlinked folder paths) of the work tree, repo-relative, ignored files included.
     The walk follows no symlink and skips only the top .git folder. A folder it cannot list: ScanError."""
-    found, stack = [], [""]
+    found, links, stack = [], [], [""]
     while stack:
         rel = stack.pop()
         try:
@@ -439,11 +450,14 @@ def tree_attributes(repo):
                 path = rel + "/" + e.name if rel else e.name
                 if e.name.casefold() == ATTRIBUTES:
                     found.append(path)
-                if e.is_dir(follow_symlinks=False):
+                if e.is_symlink():
+                    if symlinked_folder(os.path.join(repo, path)):
+                        links.append(path)
+                elif e.is_dir(follow_symlinks=False):
                     stack.append(path)
         except OSError:
             raise ScanError("gitleaks history scan did not run: cannot read %s" % (rel or "."))
-    return found
+    return found, links
 
 
 def attributes_check(repo, files, env):
@@ -458,9 +472,10 @@ def attributes_check(repo, files, env):
         pass
     except OSError:
         raise ScanError("gitleaks history scan did not run: cannot check .git/info/attributes")
-    present = set(tree_attributes(repo)) | {f for f in files if is_attributes(f)}
+    tree, links = tree_attributes(repo)
+    present = set(tree) | {f for f in files if is_attributes(f)}
     try:
-        r = subprocess.run(["git", "log", "--all", "--format=", "--name-only"], cwd=repo, env=env,
+        r = subprocess.run(["git", "log", "--all", "-m", "--format=", "--name-only"], cwd=repo, env=env,
                            capture_output=True)
         listing = r.stdout.decode("utf-8") if r.returncode == 0 else None
     except (OSError, UnicodeDecodeError):
@@ -475,6 +490,7 @@ def attributes_check(repo, files, env):
             history.add(line)
     lines = (["attributes file present: .git/info/attributes"] if info else []) \
         + ["attributes file present: %s" % p for p in sorted(present)] \
+        + ["symlinked folder in work tree: %s" % p for p in sorted(links)] \
         + ["attributes file in history: %s" % p for p in sorted(history)]
     if lines:
         for line in lines:
@@ -516,11 +532,17 @@ def history_pass(repo, gitleaks, files):
         raise ScanError("gitleaks history scan did not run: cannot count the commits of %s" % name)
     count = int(counted)
     attributes_check(repo, files, env)
-    gl_env = dict(env, GIT_ATTR_NOSYSTEM="1")
-    gl_env.pop("GIT_ATTR_SOURCE", None)
+    # Attributes pinned off (seventh amendment): drop every caller GIT_CONFIG_* override, then set our own.
+    gl_env = {k: v for k, v in env.items()
+              if k not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE")
+              and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")}
+    gl_env.update(GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.attributesFile",
+                  GIT_CONFIG_VALUE_0="/dev/null")
     try:
         gh = subprocess.run([gitleaks, "git", repo, "--no-banner", "--redact", "--exit-code", "1",
-                             "--log-level", "info", "--no-color"], env=gl_env, capture_output=True)
+                             "--log-level", "info", "--no-color",
+                             "--log-opts", "--full-history --all --text --no-textconv --no-ext-diff"],
+                            env=gl_env, capture_output=True)
     except OSError:
         raise ScanError("gitleaks history scan did not run: gitleaks did not start")
     if gh.returncode == 1:
