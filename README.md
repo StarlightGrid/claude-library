@@ -10,11 +10,12 @@ The source of truth for the agent, skill, command, and hook definitions used by 
 | `hooks/` | Hook definitions |
 | `routing/matrix.json` | The routing matrix: which agents a card is dispatched to, by signal (Charter 3.2.7). `ROUTING.md` is generated from it |
 | `tools/routing.py` | Renders and checks `ROUTING.md`, and applies the matrix to a card: `routing.py route feature frontend docs` |
-| `tools/sync_agents.py` | Copies the profiles into a `.claude/agents/` folder for Claude Code, mapping each tier to a model and leaving out any agent you switched off. Run it after changing a profile |
-| `tools/agent_env.py` | Gives each agent its own Git and GitHub identity (card 0.13), and runs the agents inside the sandbox (card 0.18). `init` writes the generated settings, `exec` runs a command with them, `claude-settings` writes the sandbox and permission rules and turns Claude Code attribution and agent teams off, and `ssh-agent` runs the agent-only key agent. Setup steps are in `PLAYBOOK.md`, section 1 |
-| `tools/sandbox_policy.json` | The sandbox and permission rules that `agent_env.py claude-settings` renders into `.claude/settings.json` (card 0.18) |
+| `tools/sync_agents.py` | Copies the profiles into a `.claude/agents/` folder for Claude Code, mapping each tier to a model and leaving out any agent you switched off. Run it after changing a profile. After card 0.31 the operator hook does this during a merge, and this stays the operator's fallback |
+| `tools/agent_env.py` | Gives each agent its own Git and GitHub identity (card 0.13), and runs the agents inside the sandbox (card 0.18). `init` writes the generated settings and copies the operator's tools (`git_guard.py`, `operator_hook.py`, `sync_agents.py`), `exec` runs a command with them (and refuses a `switch main` while local `main` is behind the branch, card 0.31), `claude-settings` writes the sandbox and permission rules, installs the operator hook and turns Claude Code attribution and agent teams off, and `ssh-agent` runs the agent-only key agent. Setup steps are in `PLAYBOOK.md`, section 1 |
+| `tools/operator_hook.py` | The operator hook (card 0.31, spec 4.2): Claude Code runs the installed copy outside the sandbox after a Bash call that is exactly `python3 claude-library/tools/operator_hook.py request sync-agents` or `request prune-branch-sections <repo>`. It refreshes `.claude/agents` from GitHub `main` and removes inert `[branch "card/..."]` sections from a repository's `.git/config`. Agents run `request <action>` inside the sandbox for a read-only dry run. It is installed by `agent_env.py init` and `claude-settings`, never run by hand |
+| `tools/sandbox_policy.json` | The sandbox and permission rules (and the managed `PostToolUse` hook) that `agent_env.py claude-settings` renders into `.claude/settings.json` (cards 0.18 and 0.31) |
 | `tools/privacy_scan.py` | The privacy scan that runs before every commit. Exit codes and `--help` are in the section below |
-| `tools/sandbox_probe.py` | Live proof that the sandbox holds, run from inside it (card 0.18). See the section below |
+| `tools/sandbox_probe.py` | Live proof that the sandbox holds, run from inside it (cards 0.18 and 0.31: also the test socket folder T1 and the guard check C1). See the section below |
 | `tools/git_guard.py` | The operator's check of the git folders, run before a session starts and before the operator's own git (card 0.18, spec 5.4.1). See the section below |
 | `tools/profile_lint.py` | Checks that every Bash profile points to the PLAYBOOK shell rule and that PLAYBOOK and the orchestrator profiles carry the status report and interview rules (card 0.28). Read-only; exit 1 lists each problem |
 | `.gitmessage` | The commit message template every commit follows (Charter 2.11.7). The agents' git environment uses it, and you can too: `git config commit.template <path>` |
@@ -74,8 +75,10 @@ Output is one line per check: `PASS`, `FAIL` or `SKIP`, then the check id. It ne
 | N2 | `github.com` is reachable |
 | A1 | the agent-only `ssh-agent` holds both agent keys |
 | G1 | a git command through `exec` reaches GitHub over SSH through the sandbox proxy |
-| G2 | a signed commit made through `exec` in a bare git folder verifies, and the commit hook adds the `Agent` trailer |
-| B1 | the test suite runs (in the sandbox, the socket and `ps` tests skip; the operator's full run outside covers them) |
+| G2 | a signed commit made through `exec` (only `git -C <folder>` forms) in a scratch repository in a temporary folder outside the root verifies, and the commit hook adds the `Agent` trailer |
+| T1 | a Unix socket can be bound and connected under `<root>/.cache/sock`, a bind in `$TMPDIR` is refused, and a connect through a symlink to the probe's own listener works (the runtime judges the resolved path). SKIP when `claude-settings` did not install that folder |
+| C1 | `git_guard.py check`, run read-only outside `exec`, exits 0. A failure means: route to `[security]` |
+| B1 | the test suite runs (in the sandbox, after `claude-settings` installs the socket folder, only the `ps` tests skip; before that the socket tests skip too) |
 
 If W4 shows a root case allowed, see spec 0.18, section 5.4.1 and operator decision 26. Do not add anything to `excludedCommands` or the policy by hand.
 
