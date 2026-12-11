@@ -40,10 +40,10 @@ prints a scripted output holding a fixture marker. Pinned: "gitleaks history
 scan failed: <reason>" and "gitleaks history scan did not run: <reason>" as
 the spec words them; PASS and FAIL lines are matched with any spacing after
 the word. That the scan's own os.environ is unchanged is checked through the
-`gitleaks dir` call, which still sees the test's GIT_CONFIG_GLOBAL. No test
-runs --history with the real gitleaks. Today the scan raises when gitleaks is
-not on PATH at all; the criterion 44 SKIP case (without --history) pins the
-"as today" SKIP, so it fails until the scan catches the start failure.
+`gitleaks dir` call, which still sees the test's GIT_CONFIG_GLOBAL. Most
+--history cases use the fake gitleaks; the cases named "real gitleaks"
+(49l, 50e, 51c, 51d, 52e) run the installed one and are skipped without it.
+Without --history, a gitleaks missing from PATH is a SKIP (criterion 44).
 
 Fifth amendment (section 7, M-1 and L3, criterion 44): `gitleaks git` gets
 --no-color; coloured output (ANSI escape bytes, as gitleaks 8.30.1 prints
@@ -100,6 +100,20 @@ the index or the history prints "gitleaks config present: <path>" or
 With the real gitleaks: an evil merge's content and a `gitleaks:allow` line
 are reported; history_pass is patched through `privacy_scan.commit_count`.
 
+Tenth amendment (criterion 52): `privacy_scan.ref_check(repo, env)` runs
+after rewrite_check and before commit_count; a ref that does not peel to a
+commit prints "ref does not point to a commit: <refname>", then REF_CLOSING
+(exit 2, no gitleaks). `privacy_scan.history_patterns(repo, env)` runs the
+scan's PATTERNS over the added lines of HISTORY_PATTERN_ARGS's patch after
+the gitleaks history line and prints one "PASS  <name> (history)" or
+"FAIL  <name> (history) found in: <hash> <path>, ..." line per pattern.
+Every FAIL line names files only, never a value, and every printed path,
+ref and folder name goes through `privacy_scan.shown` (control characters
+as \\xNN). The direct real-gitleaks cases (49l, 50e, 51c, 51d) patch
+history_patterns to return 0, so they still test gitleaks alone. Made-up
+tokens, emails, paths, IPs and keys are built at run time, and no assertion
+message shows one.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -144,6 +158,12 @@ SCRUBBED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_D
 GL_LOG_OPTS = "--full-history --all --text --no-textconv --no-ext-diff --diff-merges=first-parent"
 GLCONFIG_CLOSING = "gitleaks history scan did not run: gitleaks config found; do not commit"
 GLCONFIG_MARKER = "GLCONFIG-CONTENT-MARKER-never-printed"
+# Criterion 52 (tenth amendment).
+REF_CLOSING = "gitleaks history scan did not run: non-commit ref found; do not commit"
+PATTERN_NAMES = ("email address", "personal path", "private IP", "token", "private key")     # PATTERNS order
+HISTORY_PATTERN_ARGS = ["git", "log", "--all", "-p", "--text", "--no-textconv", "--no-ext-diff",
+                        "--diff-merges=first-parent", "--no-color", "--no-relative", "--no-show-signature",
+                        "--src-prefix=a/", "--dst-prefix=b/", "--format=commit %h"]
 
 
 def gl_git_args(repo):
@@ -1291,8 +1311,10 @@ class PrivacyDigestTest(unittest.TestCase):
 
         def history_pass(repo, files):
             out = io.StringIO()
+            # Tenth amendment: history_patterns returns 0, so the case still tests gitleaks alone (no create).
             with mock.patch.dict(os.environ, self.env(), clear=True), \
                     mock.patch.object(scan, "attributes_check", lambda *a, **k: None), \
+                    mock.patch.object(scan, "history_patterns", lambda *a, **k: 0), \
                     contextlib.redirect_stdout(out):
                 try:
                     code = scan.history_pass(repo, gitleaks, files)
@@ -1614,8 +1636,10 @@ class PrivacyDigestTest(unittest.TestCase):
 
         with self.subTest("rewrite_check patched out: gitleaks reports the hidden token"):
             out = io.StringIO()
+            # Tenth amendment: history_patterns returns 0, so the case still tests gitleaks alone (no create).
             with mock.patch.dict(os.environ, self.env(), clear=True), \
                     mock.patch.object(scan, "rewrite_check", lambda *a, **k: None, create=True), \
+                    mock.patch.object(scan, "history_patterns", lambda *a, **k: 0), \
                     contextlib.redirect_stdout(out):
                 try:
                     code = scan.history_pass(repo, gitleaks, files)
@@ -1745,13 +1769,13 @@ class PrivacyDigestTest(unittest.TestCase):
             self.assertFalse(os.path.lexists(os.path.join(repo, ".gitleaks.toml")), "fixture: still in the work tree")
             return ["gitleaks config in history: .gitleaks.toml"]
 
-        for label, make in (("an untracked .gitleaks.toml at the top", untracked_top),
-                            ("an untracked sub/.GitLeaksIgnore", untracked_sub),
-                            ("sub/.GitLeaksIgnore listed in .gitignore", ignored_sub),
-                            ("a .gitleaksignore staged, then deleted", staged_then_deleted),
-                            ("a .gitleaks.toml added, then removed", in_history)):
+        for i, (label, make) in enumerate((("an untracked .gitleaks.toml at the top", untracked_top),
+                                           ("an untracked sub/.GitLeaksIgnore", untracked_sub),
+                                           ("sub/.GitLeaksIgnore listed in .gitignore", ignored_sub),
+                                           ("a .gitleaksignore staged, then deleted", staged_then_deleted),
+                                           ("a .gitleaks.toml added, then removed", in_history))):
             with self.subTest(label):
-                repo = self.history_repo("glconfig-%d" % len(os.listdir(self.world)), 2)
+                repo = self.history_repo("glconfig-%d" % i, 2)       # fixed name per subtest (section 17 item 16b)
                 expected = make(repo)
                 count = subprocess.run(["git", "-C", repo, "rev-list", "--all", "--count"],
                                        env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True,
@@ -1794,6 +1818,13 @@ class PrivacyDigestTest(unittest.TestCase):
                                env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True, capture_output=True,
                                timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
         return [f for f in files if f]
+
+    def real_gitleaks_env(self):
+        """The environment for a direct real-gitleaks control call (51c, 51d, 52e): no GITLEAKS_* variable,
+        no personal git configuration, replace objects off."""
+        env = {k: v for k, v in self.env().items() if not k.startswith("GITLEAKS_")}
+        env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+        return env
 
     def direct_history_pass(self, scan, repo, files, token, patches=()):
         """history_pass run in-process with the real gitleaks and `patches` ((name, value) on the module).
@@ -1875,10 +1906,22 @@ class PrivacyDigestTest(unittest.TestCase):
                         "fixture: the removal commit does not show the token as removed")
         files = self.ls_files(repo)
 
-        with self.subTest("attributes_check and commit_count patched: history_pass reports the merge content"):
+        with self.subTest("control: the real gitleaks without --diff-merges misses the merge content"):
+            # Section 17 item 16a: the case depends on --diff-merges=first-parent.
+            old_opts = GL_LOG_OPTS.replace(" --diff-merges=first-parent", "")
+            self.assertNotEqual(old_opts, GL_LOG_OPTS, "fixture: the option was not removed")
+            args = [shutil.which("gitleaks")] + [old_opts if a == GL_LOG_OPTS else a for a in gl_git_args(repo)]
+            control = subprocess.run(args, cwd=repo, env=self.real_gitleaks_env(), capture_output=True,
+                                     timeout=TIMEOUT)
+            self.assertFalse(token.encode() in control.stdout + control.stderr, "the token was printed")
+            self.assertEqual(control.returncode, 0, "fixture: gitleaks found the merge content without the option")
+
+        with self.subTest("attributes_check, commit_count and history_patterns patched: history_pass reports it"):
+            # Tenth amendment: history_patterns returns 0, so this still tests gitleaks alone.
             code, out = self.direct_history_pass(scan, repo, files, token,
                                                  (("attributes_check", lambda *a, **k: None),
-                                                  ("commit_count", lambda *a, **k: 5)))
+                                                  ("commit_count", lambda *a, **k: 5),
+                                                  ("history_patterns", lambda *a, **k: 0)))
             self.assertFalse(isinstance(code, str), "history_pass raised %s" % code)
             self.assert_history_finding(code, out, "evil merge, bypassed")
 
@@ -1910,21 +1953,493 @@ class PrivacyDigestTest(unittest.TestCase):
         files = self.ls_files(repo)
 
         # control: without --ignore-gitleaks-allow the real gitleaks honours the comment
-        gl_env = {k: v for k, v in self.env().items() if not k.startswith("GITLEAKS_")}
-        gl_env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
         args = [gitleaks] + [a for a in gl_git_args(repo) if a != "--ignore-gitleaks-allow"]
-        control = subprocess.run(args, cwd=repo, env=gl_env, capture_output=True, timeout=TIMEOUT)
+        control = subprocess.run(args, cwd=repo, env=self.real_gitleaks_env(), capture_output=True, timeout=TIMEOUT)
         self.assertFalse(token.encode() in control.stdout + control.stderr, "the token was printed")
         self.assertEqual(control.returncode, 0, "fixture: gitleaks reported the allowed line without the flag")
 
-        with self.subTest("history_pass, no patch, reports the allowed line"):
-            code, out = self.direct_history_pass(scan, repo, files, token)
+        with self.subTest("history_pass, only history_patterns patched (returns 0), reports the allowed line"):
+            # Tenth amendment: history_patterns returns 0, so this still tests gitleaks alone.
+            code, out = self.direct_history_pass(scan, repo, files, token, (("history_patterns", lambda *a, **k: 0),))
             self.assertFalse(isinstance(code, str), "history_pass raised %s" % code)
             self.assert_history_finding(code, out, "gitleaks:allow, in-process")
 
         with self.subTest("the full scan reports it"):
             code, out = self.full_history_scan(repo, token)
             self.assert_history_finding(code, out, "gitleaks:allow, full scan")
+
+    # 52 (tenth amendment): non-commit refs, history patterns, no printed values, escaped paths ---------
+    def git_out(self, repo, *args):
+        """stdout of a fixture git call (no personal configuration), stripped."""
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        return subprocess.run(["git", "-C", repo] + list(args), env=env, check=True, capture_output=True, text=True,
+                              timeout=TIMEOUT).stdout.strip()
+
+    def count_of(self, repo):
+        return int(self.git_out(repo, "rev-list", "--all", "--count"))
+
+    def blob_of(self, text):
+        """A file outside every fixture repository, holding `text`; returns its path."""
+        path = os.path.join(self.world, "loose-%d.txt" % len(os.listdir(self.world)))
+        write(path, text)
+        return path
+
+    def tag_blob(self, repo, name, text):
+        """`git hash-object -w` of a file holding `text` (never committed), then a lightweight tag on it."""
+        blob = self.git_out(repo, "hash-object", "-w", self.blob_of(text))
+        self.fixture_git(repo, "tag", name, blob)
+        self.assertEqual(self.git_out(repo, "cat-file", "-t", name), "blob", "fixture: not a blob tag")
+
+    def fake_key(self):
+        """(header line, body line) of a made-up private key, built at run time; never in the source."""
+        import secrets
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        return ("-----BEGIN " + "RSA PRIV" + "ATE KEY-----", "".join(secrets.choice(alphabet) for _ in range(40)))
+
+    def planted_values(self):
+        """{label: value} of made-up values for each pattern, built at run time; never in the source."""
+        header, body = self.fake_key()
+        return {"token": self.fake_token(), "email": "person" + "@" + "mail.test",
+                "path": "/" + "Users" + "/" + "fixturehome", "ip": ".".join(["10", "20", "30", "40"]),
+                "key header": header, "key body": body}
+
+    def assert_absent(self, text, values, label):
+        """None of `values` appears in `text`; the message never shows a value."""
+        for name in sorted(values):
+            self.assertFalse(values[name] in text, "%s: the planted %s was printed" % (label, name))
+
+    def masked(self, text, values):
+        for v in values.values():
+            text = text.replace(v, "<planted>")
+        return text
+
+    def ref_lines(self, out):
+        """Every output line of ref_check (hit lines and the closing line)."""
+        return [l.strip() for l in out.splitlines() if "ref does not point to a commit" in l or "non-commit ref" in l]
+
+    def pattern_lines(self, out):
+        """Every `PASS|FAIL  <pattern name> (history)` line, in output order."""
+        rx = re.compile(r"^(PASS|FAIL)  (%s) \(history\)" % "|".join(re.escape(n) for n in PATTERN_NAMES))
+        return [l for l in out.splitlines() if rx.match(l)]
+
+    def assert_patterns(self, out, label, fails=None):
+        """Exactly one line per pattern, in PATTERNS order, after the gitleaks history line: PASS, or the FAIL
+        line given in `fails` ({name: whole line})."""
+        fails = fails or {}
+        lines = out.splitlines()
+        expected = [fails.get(n, "PASS  %s (history)" % n) for n in PATTERN_NAMES]
+        self.assertEqual(self.pattern_lines(out), expected, "%s: the history pattern lines" % label)
+        gl = [i for i, l in enumerate(lines) if re.match(r"(PASS|FAIL)\s+gitleaks \(history", l)]
+        self.assertEqual(len(gl), 1, "%s: the gitleaks history line" % label)
+        first = min(i for i, l in enumerate(lines) if l in expected)
+        self.assertGreater(first, gl[0], "%s: a pattern line before the gitleaks line" % label)
+
+    def assert_clean_history(self, r, count, label):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+        self.assertIn("PASS  gitleaks (history, %d commits)" % count, out.splitlines(), label)
+        self.assert_patterns(out, label)
+        self.assertIn("CLEAN", out, label)
+        self.assertEqual(self.ref_lines(out), [], "%s: a ref line" % label)
+
+    def assert_ref_refused(self, r, expected, label):
+        out = r.stdout + r.stderr
+        self.assert_history_fails_closed(r, REF_CLOSING, label)
+        self.assertEqual(self.ref_lines(out), list(expected) + [REF_CLOSING], "%s: the ref lines" % label)
+        for line in list(expected) + [REF_CLOSING]:
+            self.assertIn(line, out.splitlines(), "%s: not exactly on its own line: %s" % (label, line))
+        self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+        self.assertEqual(self.pattern_lines(out), [], "%s: history pattern lines" % label)
+
+    def main_in_process(self, scan, repo, fake, history=True, patches=(), run=None):
+        """privacy_scan.main() in-process with os.environ = the fixture environment (PATH: `fake` first), the
+        module patches ((name, value), no create: each must exist) and subprocess.run replaced by `run`.
+        Returns (exit code, stdout and stderr). os.environ is restored afterwards."""
+        import contextlib
+        import io
+        from unittest import mock
+        env = self.env()
+        env["PATH"] = fake + os.pathsep + os.environ.get("PATH", "")
+        argv = [TOOL, repo, "--config", self.config] + (["--history"] if history else [])
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            for name, value in patches:
+                stack.enter_context(mock.patch.object(scan, name, value))
+            if run is not None:
+                stack.enter_context(mock.patch.object(scan.subprocess, "run", run))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(out))
+            try:
+                code = scan.main()
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def test_ac52a_a_lightweight_tag_on_a_blob_is_refused(self):
+        from unittest import mock
+        token = self.fake_token()
+        repo = self.history_repo("blob-tag", 2)
+        self.tag_blob(repo, "lb", "token = %s\n" % token)
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        out = r.stdout + r.stderr
+        self.assertFalse(token in out, "the token was printed")
+        self.assert_ref_refused(r, ["ref does not point to a commit: refs/tags/lb"], "a blob tag")
+        self.assertIn("PASS  token", out.splitlines(), "the file pass is not clean (the blob is not in the work tree)")
+        with self.subTest("commit_count is not called"):
+            scan = self.load_scan()
+            counter = mock.Mock(wraps=scan.commit_count)
+            code, text = self.main_in_process(scan, repo, fake, patches=(("commit_count", counter),))
+            self.assertFalse(token in text, "the token was printed")
+            self.assertEqual(code, 2, text)
+            self.assertIn(REF_CLOSING, text.splitlines())
+            self.assertFalse(counter.called, "commit_count was called with a blob tag in place")
+
+    def test_ac52b_an_annotated_tag_on_a_tree_is_refused(self):
+        with self.subTest("a tag on the first commit's tree"):
+            repo = self.history_repo("tree-tag", 2)
+            self.fixture_git(repo, "tag", "-a", "tt", self.git_out(repo, "rev-parse", "HEAD~1^{tree}"), "-m", "tt")
+            self.assertEqual(self.git_out(repo, "cat-file", "-t", "tt^{}"), "tree", "fixture: not a tree tag")
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_ref_refused(r, ["ref does not point to a commit: refs/tags/tt"], "a tree tag")
+        with self.subTest("a tag of that tag: both refs, in for-each-ref order"):
+            repo = self.history_repo("tree-tag-tag", 2)
+            self.fixture_git(repo, "tag", "-a", "tt", self.git_out(repo, "rev-parse", "HEAD~1^{tree}"), "-m", "tt")
+            self.fixture_git(repo, "tag", "-a", "ttt", "tt", "-m", "ttt")
+            order = [l for l in self.git_out(repo, "for-each-ref", "--format=%(refname)").splitlines()
+                     if l.startswith("refs/tags/")]
+            self.assertEqual(sorted(order), ["refs/tags/tt", "refs/tags/ttt"], "fixture: the tags")
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_ref_refused(r, ["ref does not point to a commit: " + ref for ref in order], "a tag of a tag")
+
+    def test_ac52c_tags_of_tags_of_a_commit_pass(self):
+        repo = self.history_repo("commit-tags", 2)
+        self.fixture_git(repo, "tag", "-a", "t1", "-m", "t1")
+        self.fixture_git(repo, "tag", "-a", "t2", "t1", "-m", "t2")
+        self.fixture_git(repo, "tag", "light")
+        self.fixture_git(repo, "branch", "second")
+        self.assertEqual(self.git_out(repo, "cat-file", "-t", "t2"), "tag", "fixture: t2 is not a tag object")
+        self.assertEqual(self.git_out(repo, "cat-file", "-t", "t2^{}"), "commit", "fixture: t2 does not peel to a commit")
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assert_clean_history(r, 2, "tags of tags of a commit")
+
+    def test_ac52d_ref_check_order_and_failures(self):
+        with self.subTest("a replace ref and a blob tag: only the rewrite lines"):
+            repo, old = self.replaced_repo("rewrite-and-blob")
+            self.tag_blob(repo, "lb", "nothing private here\n")
+            fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_rewrite_refused(r, ["history rewrite present: refs/replace/" + old], "rewrite and blob tag")
+            self.assertEqual(self.ref_lines(r.stdout + r.stderr), [], "ref_check ran before rewrite_check")
+
+        with self.subTest("ref_check runs after rewrite_check and before commit_count"):
+            scan = self.load_scan()
+            repo = self.history_repo("ref-order", 2)
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            order = []
+
+            def recorded(name):
+                real = getattr(scan, name)              # AttributeError while the step does not exist
+
+                def call(*a, **k):
+                    order.append(name)
+                    return real(*a, **k)
+                return call
+
+            patches = [(n, recorded(n)) for n in ("rewrite_check", "ref_check", "commit_count")]
+            code, text = self.main_in_process(scan, repo, fake, patches=patches)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(order, ["rewrite_check", "ref_check", "commit_count"])
+
+        with self.subTest("GIT_DIR names another repository with a blob tag: the named one still passes"):
+            other = self.history_repo("other-blob", 3)
+            self.tag_blob(other, "lb", "nothing private here\n")
+            repo = self.history_repo("named-clean", 2)
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""),
+                                  env_changes={"GIT_DIR": os.path.join(other, ".git")})
+            self.assert_clean_history(r, 2, "GIT_DIR at another repository")
+
+        with self.subTest("cat-file exits 128: cannot check the refs"):
+            scan = self.load_scan()
+            repo = self.history_repo("catfile", 2)
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            real_run = subprocess.run
+            seen = []
+
+            def run(args, *a, **k):
+                if "cat-file" in list(args):
+                    seen.append(True)
+                    return subprocess.CompletedProcess(args, 128, b"", b"")
+                return real_run(args, *a, **k)
+
+            code, text = self.main_in_process(scan, repo, fake, run=run)
+            self.assertTrue(seen, "the scan did not run git cat-file")
+            self.assertEqual(code, 2, text)
+            self.assertIn("cannot check the refs of catfile; do not commit", text)
+            self.assertNotRegex(text, r"PASS\s+gitleaks \(history")
+            self.assertEqual(self.pattern_lines(text), [], "history pattern lines after a failed ref check")
+            self.assertNotIn("CLEAN", text)
+            self.assertNotIn("Traceback", text)
+            self.assertEqual(self.git_calls_args(), [], "gitleaks git was started")
+
+    @unittest.skipIf(not shutil.which("gitleaks"), "the real gitleaks is not installed")
+    def test_ac52e_real_gitleaks_skips_node_modules_and_the_history_patterns_do_not(self):
+        token = self.fake_token()
+        repo = self.history_repo("nm", 0)
+        os.remove(os.path.join(repo, "notes.txt"))
+        write(os.path.join(repo, "README"), "fixture readme\n")
+        write(os.path.join(repo, "node_modules", "pkg", "index.js"), "const key = \"%s\";\n" % token)
+        write(os.path.join(repo, "package-lock.json"), "{\"key\": \"%s\"}\n" % token)
+        self.fixture_git(repo, "add", "--", "README", "node_modules/pkg/index.js", "package-lock.json")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture vendor files")
+        h = self.git_out(repo, "rev-parse", "--short", "HEAD")
+        self.fixture_git(repo, "rm", "-q", "--", "node_modules/pkg/index.js", "package-lock.json")
+        write(os.path.join(repo, "README"), "fixture readme, changed\n")
+        self.fixture_git(repo, "add", "--", "README")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove vendor files")
+        self.assertEqual(self.count_of(repo), 2, "fixture: commit count")
+
+        # control: the real gitleaks, run directly with 51a's arguments, misses both files (its path allowlist)
+        control = subprocess.run([shutil.which("gitleaks")] + gl_git_args(repo), cwd=repo,
+                                 env=self.real_gitleaks_env(), capture_output=True, timeout=TIMEOUT)
+        self.assertFalse(token.encode() in control.stdout + control.stderr, "the token was printed")
+        self.assertEqual(control.returncode, 0, "fixture: gitleaks found the vendor files itself")
+
+        code, out = self.full_history_scan(repo, token)
+        self.assertEqual(code, 1, out)
+        lines = out.splitlines()
+        self.assertIn("PASS  gitleaks (history, 2 commits)", lines)
+        self.assertIn("FAIL  token (history) found in: %s node_modules/pkg/index.js, %s package-lock.json" % (h, h),
+                      lines)
+        self.assertNotIn("CLEAN", out)
+
+    def planted_repo(self, name, files):
+        """One clean commit, one commit adding `files` ({repo-relative path: text}), one commit removing them.
+        Returns (repo, the adding commit's short hash)."""
+        repo = self.history_repo(name, 1)
+        for rel, text in files.items():
+            write(os.path.join(repo, rel), text)
+            self.fixture_git(repo, "add", "--", rel)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "plant")
+        h = self.git_out(repo, "rev-parse", "--short", "HEAD")
+        self.fixture_git(repo, "rm", "-q", "--", *files)
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "remove")
+        return repo, h
+
+    def test_ac52f_history_patterns_with_the_fake_gitleaks(self):
+        v = self.planted_values()
+        token = v["token"]
+        found = (
+            ("a token", "secret.txt", "token = %s\n" % token, "token"),
+            ("an email outside ALLOWED_EMAIL", "notes.txt", "write to %s\n" % v["email"], "email address"),
+            ("a personal path", "paths.txt", "home is %s/x\n" % v["path"], "personal path"),
+            ("a private key over two lines", "key.txt", "%s\n%s\n" % (v["key header"], v["key body"]), "private key"),
+            ("a content line starting with ++", "plus.txt", "++ %s\n" % token, "token"),
+        )
+        for i, (label, rel, text, name) in enumerate(found):
+            with self.subTest(label):
+                repo, h = self.planted_repo("planted-%d" % i, {rel: text})
+                fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % self.count_of(repo))
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+                out = r.stdout + r.stderr
+                self.assert_absent(out, v, label)
+                out = self.masked(out, v)
+                self.assertEqual(r.returncode, 1, "%s: %s" % (label, out))
+                self.assert_patterns(out, label, {name: "FAIL  %s (history) found in: %s %s" % (name, h, rel)})
+                self.assertNotIn("CLEAN", out, label)
+
+        with self.subTest("an evil merge with a token: found at the merge's short hash"):
+            repo = self.evil_merge_repo("planted-merge", "token = %s\n" % token)
+            h = self.git_out(repo, "rev-parse", "--short", "HEAD~1")
+            fake = self.fake_gitleaks("10:00AM INF 5 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            out = r.stdout + r.stderr
+            self.assert_absent(out, v, "evil merge")
+            out = self.masked(out, v)
+            self.assertEqual(r.returncode, 1, out)
+            self.assert_patterns(out, "evil merge", {"token": "FAIL  token (history) found in: %s secret.txt" % h})
+            self.assertNotIn("CLEAN", out)
+
+        with self.subTest("passing: lines starting with @unittest.skipIf and an allowed email"):
+            repo, _ = self.planted_repo("planted-pass", {
+                "deco.py": "".join(line + "\n" for line in ("@unittest.skipIf(True, 'x')",
+                                                            "@unittest.skipIf(False, 'y')")),
+                "allowed.txt": "write to t" + "@" + "example.invalid\n"})
+            count = self.count_of(repo)
+            fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % count)
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            self.assert_clean_history(r, count, "skipIf lines and an allowed email")
+
+        with self.subTest("nine files with a token in one commit: 8 pairs, then (and 1 more)"):
+            names = ["f%d.txt" % n for n in range(1, 10)]
+            repo, h = self.planted_repo("planted-nine", {n: "token = %s\n" % token for n in names})
+            fake = self.fake_gitleaks("10:00AM INF %d commits scanned." % self.count_of(repo))
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            out = r.stdout + r.stderr
+            self.assert_absent(out, v, "nine files")
+            out = self.masked(out, v)
+            self.assertEqual(r.returncode, 1, out)
+            line = "FAIL  token (history) found in: " + ", ".join("%s %s" % (h, n) for n in names[:8]) + " (and 1 more)"
+            self.assert_patterns(out, "nine files", {"token": line})
+
+        for label, failure in (("the git call exits 128", "exit"), ("the git call raises OSError", "oserror")):
+            with self.subTest("history_patterns fails: " + label):
+                scan = self.load_scan()
+                repo = self.history_repo("hp-fails-%s" % failure, 2)
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                real_run = subprocess.run
+                seen = []
+
+                def run(args, *a, _failure=failure, **k):
+                    args_list = list(args)
+                    if "log" in args_list and "-p" in args_list:
+                        seen.append(True)
+                        if _failure == "oserror":
+                            raise OSError("fixture: git did not start")
+                        return subprocess.CompletedProcess(args, 128, b"", b"")
+                    return real_run(args, *a, **k)
+
+                code, text = self.main_in_process(scan, repo, fake, run=run)
+                self.assertTrue(seen, "%s: the scan did not run git log -p" % label)
+                self.assertEqual(code, 2, "%s: %s" % (label, text))
+                self.assertIn("history pattern scan failed: cannot read the history of hp-fails-%s; do not commit"
+                              % failure, text.splitlines(), label)
+                self.assertEqual([l for l in self.pattern_lines(text) if l.startswith("PASS")], [],
+                                 "%s: a history pattern PASS line" % label)
+                self.assertNotIn("CLEAN", text, label)
+                self.assertNotIn("Traceback", text, label)
+
+        with self.subTest("the git call: arguments, working folder and environment as section 7"):
+            repo = self.history_repo("hp-call", 2)
+            elsewhere = os.path.join(self.world, "no-such-attributes-file")
+            caller = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.pager", "GIT_CONFIG_VALUE_0": "x",
+                      "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": elsewhere,
+                      "GIT_CONFIG_PARAMETERS": "'core.quotepath'='false'", "GIT_ATTR_SOURCE": "HEAD",
+                      "GITLEAKS_CONFIG": os.path.join(self.world, "no-such-gitleaks-config"),
+                      "GIT_INDEX_FILE": os.path.join(self.world, "no-such-index")}
+            code, calls, before, after = self.recorded_history_pass(repo, caller, 2)
+            self.assertEqual(code, 0, "the in-process scan did not pass")
+            self.assertTrue(after == before, "os.environ changed during the scan")      # no diff: never print env
+            picked = [i for i, (a, e) in enumerate(calls) if a[:2] == ["git", "log"] and "-p" in a]
+            self.assertEqual(len(picked), 1, "git log -p calls: %d" % len(picked))
+            argv, env = calls[picked[0]]
+            self.assertEqual(argv, HISTORY_PATTERN_ARGS, "the history pattern git call's arguments")
+            cwd = self.recorded_cwds[picked[0]]
+            self.assertTrue(cwd is not None and os.path.realpath(cwd) == os.path.realpath(repo),
+                            "the history pattern git call's working folder: %r" % (cwd,))
+            gl = [e for a, e in calls if os.path.basename(a[0]) == "gitleaks" and a[1:2] == ["git"]]
+            self.assertEqual(len(gl), 1, "gitleaks git calls: %d" % len(gl))
+            expected = dict(gl[0], GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="core.quotePath", GIT_CONFIG_VALUE_1="true")
+            for k, want in (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.attributesFile"),
+                            ("GIT_CONFIG_VALUE_0", "/dev/null"), ("GIT_CONFIG_KEY_1", "core.quotePath"),
+                            ("GIT_CONFIG_VALUE_1", "true"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                            ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_ATTR_NOSYSTEM", "1")):
+                self.assertEqual(env.get(k), want, "the history pattern git call's %s" % k)
+            for k in ("GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE", "GIT_CONFIG_KEY_2") + SCRUBBED_GIT_VARS:
+                self.assertNotIn(k, env, "the history pattern git call got %s" % k)
+            self.assertEqual([k for k in env if k.startswith("GITLEAKS_")], [], "the git call got GITLEAKS_*")
+            differ = sorted(k for k in set(env) | set(expected) if env.get(k) != expected.get(k))
+            self.assertEqual(differ, [], "variables that differ from the gitleaks git call's environment")
+
+    def test_ac52g_no_raw_value_in_any_fail_line(self):
+        v = self.planted_values()
+        a_text = "token %s\nmail %s\nhome %s/x\nhost %s\n%s\n%s\n" % (
+            v["token"], v["email"], v["path"], v["ip"], v["key header"], v["key body"])
+        expected = ["FAIL  token found in: a.txt, b.txt", "FAIL  email address found in: a.txt",
+                    "FAIL  personal path found in: a.txt", "FAIL  private IP found in: a.txt",
+                    "FAIL  private key found in: a.txt"]
+
+        def check(r, label):
+            out = r.stdout + r.stderr
+            self.assert_absent(out, v, label)
+            out = self.masked(out, v)
+            self.assertEqual(r.returncode, 1, "%s: %s" % (label, out))
+            lines = out.splitlines()
+            for line in expected:
+                self.assertIn(line, lines, label)
+            for line in lines:
+                if "found in:" in line:
+                    self.assertNotIn("(", line.split("found in:", 1)[1], "%s: a ( after found in: %s" % (label, line))
+            self.assertNotIn("CLEAN", out, label)
+            return out
+
+        files = {"a.txt": a_text.encode(), "b.txt": ("again %s\n" % v["token"]).encode()}
+        with self.subTest("the file pass"):
+            check(self.scan(self.raw_repo("values", files)), "file pass")
+        with self.subTest("nine files with a token: 8 names, then (and 1 more)"):
+            names = ["f%d.txt" % n for n in range(1, 10)]
+            r = self.scan(self.raw_repo("values-nine", {n: ("token %s\n" % v["token"]).encode() for n in names}))
+            out = r.stdout + r.stderr
+            self.assert_absent(out, v, "nine files")
+            out = self.masked(out, v)
+            self.assertEqual(r.returncode, 1, out)
+            self.assertIn("FAIL  token found in: " + ", ".join(names[:8]) + " (and 1 more)", out.splitlines())
+        with self.subTest("with --history, the file-pass lines are the same"):
+            repo = self.raw_repo("values-history", files)          # untracked: no commit, count 0
+            fake = self.fake_gitleaks("10:00AM INF 0 commits scanned.")
+            out = check(self.history_scan(repo, fake, os.environ.get("PATH", "")), "--history")
+            self.assertIn("PASS  gitleaks (history, 0 commits)", out.splitlines())
+
+    def test_ac52h_paths_are_printed_escaped(self):
+        token = self.fake_token()
+        values = {"token": token}
+        with self.subTest("a file name holding a newline and a forged PASS line"):
+            name = "a\nPASS  x.txt"
+            repo = self.raw_repo("escaped-newline", {"notes.txt": b"nothing private here\n",
+                                                     name: ("token %s\n" % token).encode()})
+            self.fixture_git(repo, "add", "--", name, "notes.txt")
+            r = self.scan(repo)
+            out = r.stdout + r.stderr
+            self.assert_absent(out, values, "newline name")
+            out = self.masked(out, values)
+            self.assertEqual(r.returncode, 1, out)
+            self.assertTrue([l for l in out.splitlines()
+                             if l.startswith("FAIL  token found in:") and "a\\x0aPASS  x.txt" in l],
+                            "no FAIL token line naming the escaped file: " + out)
+            self.assertEqual([l for l in out.splitlines() if l.startswith("PASS  x.txt")], [], "a forged PASS line")
+        with self.subTest("ESC, DEL and U+0085 in a file name"):
+            name = "e\x1b[2Kd\x7fn\u0085.txt"
+            repo = self.raw_repo("escaped-controls", {"notes.txt": b"nothing private here\n",
+                                                      name: ("token %s\n" % token).encode()})
+            self.fixture_git(repo, "add", "--", name, "notes.txt")
+            r = self.scan(repo)
+            out = r.stdout + r.stderr
+            self.assert_absent(out, values, "control characters")
+            out = self.masked(out, values)
+            self.assertEqual(r.returncode, 1, ascii(out))
+            self.assertIn("e\\x1b[2Kd\\x7fn\\x85.txt", out, ascii(out))
+            for ch in ("\x1b", "\x7f", "\u0085"):
+                self.assertNotIn(ch, out, "a raw %s in the output" % ascii(ch))
+        with self.subTest("--history: an attributes file in a folder named with a forged CLEAN line"):
+            repo = self.history_repo("escaped-folder", 2)
+            folder = "d\nCLEAN: safe to commit."
+            self.plant(os.path.join(repo, folder, ".gitattributes"))
+            fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+            r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 2, out)
+            lines = out.splitlines()
+            self.assertIn("attributes file present: d\\x0aCLEAN: safe to commit./.gitattributes", lines)
+            self.assertIn(ATTR_CLOSING, lines)
+            self.assertNotIn("CLEAN: safe to commit.", lines, "a forged CLEAN line")
+            self.assertNotRegex(out, r"PASS\s+gitleaks \(history")
+            self.assertEqual(self.git_calls_args(), [], "gitleaks git was started")
+            self.assertNotIn(ATTR_MARKER, out)
+
+    def test_ac52h_shown_escapes_control_characters(self):
+        scan = self.load_scan()
+        controls = list(range(0x00, 0x20)) + [0x7f] + list(range(0x80, 0xa0))
+        for cp in controls:
+            self.assertEqual(scan.shown(chr(cp)), "\\x%02x" % cp, "U+%04X" % cp)
+        self.assertEqual(scan.shown("a\nb\x1b[2K"), "a\\x0ab\\x1b[2K")
+        for kept in (" ", "~", "é", "\\", "plain/path.txt", " "):
+            self.assertEqual(scan.shown(kept), kept, ascii(kept))
 
 
 if __name__ == "__main__":
