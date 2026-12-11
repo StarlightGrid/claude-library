@@ -63,6 +63,17 @@ of <repo folder name>". `gitleaks git` gets GIT_ATTR_NOSYSTEM=1 and no
 GIT_ATTR_SOURCE. gitleaks output that is not valid UTF-8 exits 2 with
 "gitleaks history scan failed: gitleaks output unreadable", no traceback.
 
+Seventh amendment (criterion 49, items 49i to 49l): with --history, a
+symlink in the work tree whose target is a folder is a hit
+("symlinked folder in work tree: <path>"; dangling links and links to files
+are not), and the walk never follows it. A .gitattributes added only by a
+merge commit is "attributes file in history". `gitleaks git` gets
+--log-opts "--full-history --all --text --no-textconv --no-ext-diff" and
+GIT_CONFIG_COUNT=1, GIT_CONFIG_KEY_0=core.attributesFile,
+GIT_CONFIG_VALUE_0=/dev/null. With the real gitleaks installed, history_pass
+with the attributes pre-check patched out must still report a made-up token
+hidden by .git/info/attributes.
+
 If privacy_scan.py has no --config or --write-digest option yet, every test
 fails before running it: without --config it would read the real operator
 config and secrets file.
@@ -518,19 +529,38 @@ class PrivacyDigestTest(unittest.TestCase):
         folder = os.path.join(self.world, "fakebin-gitleaks")
         shutil.rmtree(folder, ignore_errors=True)
         self.gl_log = os.path.join(self.world, "gitleaks.log")
-        if os.path.exists(self.gl_log):
-            os.remove(self.gl_log)
+        self.gl_argv = os.path.join(self.world, "gitleaks-argv.log")    # seventh amendment: one argument per line
+        for log in (self.gl_log, self.gl_argv):
+            if os.path.exists(log):
+                os.remove(log)
         text = "%s\n%s\n" % (GL_MARKER, output) if output else GL_MARKER + "\n"
         redirect = ">&2 " if stream == "stderr" else ""
         raw_line = "printf '%s' %s\n" % ("".join("\\%03o" % b for b in raw), redirect) if raw else ""
         write(os.path.join(folder, "gitleaks"),
               "#!/bin/sh\n"
-              "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s ATTRNOSYSTEM=%%s ATTRSOURCE=%%s\\n' "
+              "{ printf '%%s ' \"$@\"; printf '| GLOBAL=%%s NOSYSTEM=%%s ATTRNOSYSTEM=%%s ATTRSOURCE=%%s "
+              "CFGCOUNT=%%s CFGKEY0=%%s CFGVALUE0=%%s CFGKEY1=%%s CFGVALUE1=%%s CFGPARAMS=%%s\\n' "
               "\"${GIT_CONFIG_GLOBAL-unset}\" \"${GIT_CONFIG_NOSYSTEM-unset}\" \"${GIT_ATTR_NOSYSTEM-unset}\" "
-              "\"${GIT_ATTR_SOURCE-unset}\"; } >> %s\n"
+              "\"${GIT_ATTR_SOURCE-unset}\" \"${GIT_CONFIG_COUNT-unset}\" \"${GIT_CONFIG_KEY_0-unset}\" "
+              "\"${GIT_CONFIG_VALUE_0-unset}\" \"${GIT_CONFIG_KEY_1+set}\" \"${GIT_CONFIG_VALUE_1+set}\" "
+              "\"${GIT_CONFIG_PARAMETERS+set}\"; } >> %s\n"
+              "{ printf '%%s\\n' '--GLCALL--'; printf '%%s\\n' \"$@\"; } >> %s\n"
               "if [ \"$1\" = git ]; then\n%scat %s<<'GLEOF'\n%sGLEOF\nexit %d\nfi\nexit 0\n"
-              % (shlex.quote(self.gl_log), raw_line, redirect, text, code), mode)
+              % (shlex.quote(self.gl_log), shlex.quote(self.gl_argv), raw_line, redirect, text, code), mode)
         return folder
+
+    def gitleaks_argv(self):
+        """[[argument, ...]] of every fake gitleaks call, each argument exactly as passed."""
+        if not os.path.exists(self.gl_argv):
+            return []
+        calls = []
+        with open(self.gl_argv, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if line == "--GLCALL--":
+                    calls.append([])
+                elif calls:
+                    calls[-1].append(line)
+        return calls
 
     def gitleaks_calls(self):
         """[(arguments, environment part)] of every fake gitleaks call."""
@@ -547,13 +577,16 @@ class PrivacyDigestTest(unittest.TestCase):
             os.symlink(self.real_git(), os.path.join(folder, "git"))
         return folder
 
-    def history_scan(self, repo, *path, history=True, env_changes=None):
+    def history_scan(self, repo, *path, history=True, env_changes=None, timeout=TIMEOUT):
         args = [repo, "--config", self.config] + (["--history"] if history else [])
         env = self.env()
         env["PATH"] = os.pathsep.join(path)
         env.update(env_changes or {})
-        r = subprocess.run([sys.executable, TOOL] + args, cwd=self.world, env=env, capture_output=True, text=True,
-                           timeout=TIMEOUT)
+        try:
+            r = subprocess.run([sys.executable, TOOL] + args, cwd=self.world, env=env, capture_output=True,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.fail("the scan did not finish within %d seconds (it hangs)" % timeout)
         self.assertNotIn(GL_MARKER, r.stdout + r.stderr, "the scan printed gitleaks output")
         self.assert_no_value(r.stdout + r.stderr, "the scan output")
         return r
@@ -979,6 +1012,256 @@ class PrivacyDigestTest(unittest.TestCase):
         # the scan's own environment is unchanged (best effort, as in test_ac44a: the dir call runs first)
         self.assertEqual(len(dir_calls), 1, calls)
         self.assertIn("ATTRSOURCE=HEAD ", dir_calls[0][1] + " ")
+
+    # 49 (seventh amendment): symlinked folders, merge commits, the gitleaks git call --------------
+    def refused_lines(self, r):
+        """Every output line about a symlinked folder or an attributes file (hit lines and the closing line)."""
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines()
+                if "attributes file" in l or "symlinked folder" in l]
+
+    def assert_symlink_refused(self, r, expected, label):
+        out = r.stdout + r.stderr
+        self.assert_history_fails_closed(r, ATTR_CLOSING, label)
+        self.assertEqual(self.refused_lines(r), list(expected) + [ATTR_CLOSING], "%s: the refusal lines" % label)
+        self.assertEqual(self.git_calls_args(), [], "%s: gitleaks git was started" % label)
+        self.assertNotIn(ATTR_MARKER, out, "%s: the attributes file content was printed" % label)
+
+    def test_ac49i_symlinked_folder_in_the_work_tree_is_refused(self):
+        def outside(repo, n):
+            target = os.path.join(self.world, "outside-%d" % n)       # outside the repo, inside the test world
+            self.plant(os.path.join(target, ".gitattributes"))
+            try:
+                os.mkfifo(os.path.join(target, "pipe"))               # a walk that follows the link must not hang
+            except (AttributeError, OSError):
+                pass
+            os.symlink(os.path.join("..", "outside-%d" % n), os.path.join(repo, "sub"))
+            return "sub"
+
+        def into_git(repo, n):
+            target = os.path.join(repo, ".git", "y")
+            self.plant(os.path.join(target, ".gitattributes"))
+            os.symlink(os.path.join(".git", "y"), os.path.join(repo, "sub"))
+            return "sub"
+
+        def nested(repo, n):
+            write(os.path.join(repo, "c", "plain.txt"), "nothing private here\n")
+            os.makedirs(os.path.join(repo, "a", "b"))
+            os.symlink(os.path.join("..", "..", "c"), os.path.join(repo, "a", "b", "s"))
+            return "a/b/s"
+
+        def loop(repo, n):
+            os.symlink("l", os.path.join(repo, "l"))       # stat raises ELOOP: fail closed, a hit
+            return "l"
+
+        for label, make in (("sub -> ../x outside the repo", outside), ("sub -> .git/y", into_git),
+                            ("a/b/s -> a folder in the work tree", nested), ("l -> l, a loop", loop)):
+            with self.subTest(label):
+                n = len(os.listdir(self.world))
+                repo = self.history_repo("link-%d" % n, 2)
+                rel = make(repo, n)
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""), timeout=60)
+                self.assert_symlink_refused(r, ["symlinked folder in work tree: " + rel], label)
+
+    def load_scan(self):
+        """privacy_scan imported from the tool's file, for the in-process cases."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_scan", TOOL)
+        scan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scan)
+        return scan
+
+    def test_ac49i_the_walk_never_lists_through_a_link(self):
+        import contextlib
+        import io
+        from unittest import mock
+        scan = self.load_scan()
+        repo = self.history_repo("walk", 2)
+        outside = os.path.join(self.world, "x")
+        self.plant(os.path.join(outside, ".gitattributes"))
+        os.symlink(os.path.join("..", "x"), os.path.join(repo, "sub"))
+        self.plant(os.path.join(repo, ".git", "y", ".gitattributes"))
+        os.symlink(os.path.join(".git", "y"), os.path.join(repo, "suby"))
+        listed, real_scandir = [], os.scandir
+
+        def recording_scandir(path="."):
+            listed.append(os.fsdecode(path) if not isinstance(path, int) else path)
+            return real_scandir(path)
+
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        out = io.StringIO()
+        with mock.patch("os.scandir", recording_scandir), contextlib.redirect_stdout(out):
+            with self.assertRaises(scan.ScanError):
+                scan.attributes_check(repo, [], env)
+        for p in listed:
+            self.assertIsInstance(p, str, "os.scandir was called with a file descriptor: %r" % (listed,))
+            norm = os.path.normpath(p)
+            for through in (os.path.join(repo, "sub"), os.path.join(repo, "suby"), outside,
+                            os.path.join(repo, ".git", "y")):
+                self.assertFalse(norm == through or norm.startswith(through + os.sep),
+                                 "the walk listed %s through a link" % os.path.relpath(norm, self.world))
+        lines = [l.strip() for l in out.getvalue().splitlines() if l.strip()]
+        self.assertIn("symlinked folder in work tree: sub", lines)
+        self.assertIn("symlinked folder in work tree: suby", lines)
+        self.assertNotIn("attributes file present: sub/.gitattributes", lines)
+
+    def test_ac49i_combined_order(self):
+        repo = self.history_repo("combined-link", 1)
+        self.commit_change(repo, "add attributes", add=[".gitattributes"])
+        self.commit_change(repo, "drop attributes", remove=[".gitattributes"])
+        self.plant(os.path.join(repo, ".git", "info", "attributes"))
+        self.plant(os.path.join(self.world, "x", ".gitattributes"))
+        os.symlink(os.path.join("..", "x"), os.path.join(repo, "sub"))
+        fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""), timeout=60)
+        self.assert_symlink_refused(r, ["attributes file present: .git/info/attributes",
+                                        "symlinked folder in work tree: sub",
+                                        "attributes file in history: .gitattributes"], "combined with a link")
+
+    def test_ac49i_dangling_and_file_symlinks_still_pass(self):
+        repo = self.history_repo("links-ok", 2)
+        os.symlink("missing", os.path.join(repo, "d"))
+        os.symlink("notes.txt", os.path.join(repo, "f"))
+        fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""), timeout=60)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+        self.assertEqual(self.refused_lines(r), [])
+
+    def test_ac49j_gitattributes_added_only_by_a_merge_commit_is_refused(self):
+        repo = self.history_repo("merge", 1)
+        self.fixture_git(repo, "checkout", "-q", "-b", "side")
+        write(os.path.join(repo, "side.txt"), "side branch\n")
+        self.fixture_git(repo, "add", "--", "side.txt")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "side change")
+        self.fixture_git(repo, "checkout", "-q", "-")
+        # The .gitattributes appears only in the merge commit: no parent of it holds the file.
+        self.fixture_git(repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+        self.plant(os.path.join(repo, ".gitattributes"))
+        self.fixture_git(repo, "add", "--", ".gitattributes")
+        self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "merge side")
+        # Not a later removing commit (spec 49j): `log --name-only` lists a deletion, so the case would no
+        # longer depend on -m. Switching to `side` takes the file out of the work tree and the index instead.
+        self.fixture_git(repo, "checkout", "-q", "side")
+        self.assertFalse(os.path.lexists(os.path.join(repo, ".gitattributes")), "fixture: still in the work tree")
+        env = dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null")
+        listing = subprocess.run(["git", "-C", repo, "log", "--all", "--format=", "--name-only"], env=env,
+                                 check=True, capture_output=True, text=True, timeout=TIMEOUT).stdout
+        self.assertNotIn(".gitattributes", listing.splitlines(), "fixture: listed without -m, so not merge-only")
+        fake = self.fake_gitleaks("10:00AM INF 3 commits scanned.")
+        r = self.history_scan(repo, fake, os.environ.get("PATH", ""))
+        self.assert_attributes_refused(r, ["attributes file in history: .gitattributes"], "added by a merge commit")
+
+    def test_ac49k_gitleaks_git_gets_text_log_opts_and_no_attributes_file(self):
+        repo = self.history_repo("repo", 2)
+        elsewhere = os.path.join(self.world, "no-such-attributes-file")
+        overrides = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.pager", "GIT_CONFIG_VALUE_0": "x",
+                     "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": elsewhere,
+                     "GIT_CONFIG_PARAMETERS": "'core.attributesFile'='%s'" % elsewhere}
+        for label, changes in (("the clean pass", {}), ("with GIT_CONFIG_* and GIT_CONFIG_PARAMETERS set", overrides)):
+            with self.subTest(label):
+                fake = self.fake_gitleaks("10:00AM INF 2 commits scanned.")
+                r = self.history_scan(repo, fake, os.environ.get("PATH", ""),
+                                      env_changes=dict(changes, GIT_ATTR_SOURCE="HEAD"))
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 0, "%s: %s" % (label, out))
+                self.assertRegex(out, r"PASS\s+gitleaks \(history, 2 commits\)")
+                argv = self.gitleaks_argv()
+                git_argv = [a for a in argv if a[:1] == ["git"]]
+                dir_argv = [a for a in argv if a[:1] == ["dir"]]
+                self.assertEqual(len(git_argv), 1, argv)
+                args = git_argv[0]
+                self.assertEqual(args.count("--log-opts"), 1, "%s: gitleaks git --log-opts: %r" % (label, args))
+                i = args.index("--log-opts")
+                self.assertLess(i + 1, len(args), "%s: --log-opts has no value" % label)
+                self.assertEqual(args[i + 1], "--full-history --all --text --no-textconv --no-ext-diff",
+                                 "%s: the --log-opts value" % label)
+                self.assertEqual(len(dir_argv), 1, argv)
+                self.assertFalse([a for a in dir_argv[0] if a.startswith("--log-opts")],
+                                 "%s: gitleaks dir got --log-opts" % label)
+                calls = self.gitleaks_calls()
+                envpart = [c[1] for c in calls if c[0].split()[:1] == ["git"]][0] + " "
+                for want in ("CFGCOUNT=1 ", "CFGKEY0=core.attributesFile ", "CFGVALUE0=/dev/null ",
+                             "GLOBAL=/dev/null NOSYSTEM=1 ", "ATTRNOSYSTEM=1 ", "ATTRSOURCE=unset ",
+                             "CFGKEY1= ", "CFGVALUE1= ", "CFGPARAMS= "):
+                    self.assertIn(want, envpart, "%s: gitleaks git environment" % label)
+                if changes:
+                    # the scan's own environment is unchanged (best effort, as in test_ac44a: dir runs first)
+                    direnv = [c[1] for c in calls if c[0].split()[:1] == ["dir"]][0] + " "
+                    for want in ("CFGCOUNT=2 ", "CFGKEY0=core.pager ", "CFGVALUE0=x ", "CFGKEY1=set ",
+                                 "CFGVALUE1=set ", "CFGPARAMS=set "):
+                        self.assertIn(want, direnv, "%s: the scan's own environment changed" % label)
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "the real gitleaks is not installed")
+    def test_ac49l_real_gitleaks_sees_a_leak_behind_info_attributes(self):
+        """The gitleaks call itself (history_pass with the attributes pre-check bypassed) must report a token
+        hidden from the diff by .git/info/attributes. The token is made up, built at run time, never printed."""
+        import contextlib
+        import io
+        import secrets
+        from unittest import mock
+        scan = self.load_scan()
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        token = "gh" + "p_" + "".join(secrets.choice(alphabet) for _ in range(36))
+        gitleaks = shutil.which("gitleaks")
+
+        def fixture(name):
+            repo = self.history_repo(name, 0)
+            write(os.path.join(repo, "secret.txt"), "token = %s\n" % token)
+            self.fixture_git(repo, "add", "--", "secret.txt", "notes.txt")
+            self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture secret")
+            with open(os.path.join(repo, "notes.txt"), "a", encoding="utf-8") as f:
+                f.write("changed\n")
+            self.fixture_git(repo, "add", "--", "notes.txt")
+            self.fixture_git(repo, "commit", "-q", "--no-verify", "-m", "fixture change")
+            files = subprocess.run(["git", "-C", repo, "ls-files", "-c", "-o", "--exclude-standard", "-z"],
+                                   env=dict(self.env(), GIT_CONFIG_GLOBAL="/dev/null"), check=True,
+                                   capture_output=True, timeout=TIMEOUT).stdout.decode("utf-8").split("\0")
+            return repo, [f for f in files if f]
+
+        def history_pass(repo, files):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, self.env(), clear=True), \
+                    mock.patch.object(scan, "attributes_check", lambda *a, **k: None), \
+                    contextlib.redirect_stdout(out):
+                try:
+                    code = scan.history_pass(repo, gitleaks, files)
+                except scan.ScanError as e:
+                    code = "ScanError: %s" % e
+            self.assertFalse(token in out.getvalue(), "the token was printed")    # assertNotIn would show it
+            return code, out.getvalue().replace(token, "<token>")
+
+        def assert_reported(code, out, label):
+            self.assertEqual(code, 1, "%s: the leak was not reported: %s" % (label, out))
+            self.assertIn("FAIL  gitleaks (history)", out.splitlines(), label)
+            self.assertNotRegex(out, r"PASS\s+gitleaks \(history", label)
+
+        repo, files = fixture("real-leak")
+        with self.subTest("control: without an attributes file the leak is found"):
+            code, out = history_pass(repo, files)
+            self.assertEqual(code, 1, "fixture: gitleaks did not find the planted token: " + out)
+        write(os.path.join(repo, ".git", "info", "attributes"), "secret.txt -diff\n")
+        with self.subTest(".git/info/attributes marks secret.txt -diff"):
+            assert_reported(*history_pass(repo, files), "secret.txt -diff")
+
+        repo2, files2 = fixture("real-leak-textconv")
+        marker = os.path.join(self.world, "textconv-ran")
+        write(os.path.join(repo2, ".git", "info", "attributes"), "* -diff\nsecret.txt diff=x\n")
+        self.fixture_git(repo2, "config", "diff.x.textconv", "touch %s && cat" % shlex.quote(marker))
+        with self.subTest("* -diff with a textconv driver for secret.txt"):
+            assert_reported(*history_pass(repo2, files2), "textconv")
+            self.assertFalse(os.path.exists(marker), "the textconv driver ran")
+
+        with self.subTest("without the bypass, the full scan still refuses the attributes file"):
+            env = self.env()
+            env["PATH"] = os.environ.get("PATH", "")
+            r = subprocess.run([sys.executable, TOOL, repo, "--config", self.config, "--history"], cwd=self.world,
+                               env=env, capture_output=True, text=True, timeout=TIMEOUT)
+            out = (r.stdout + r.stderr).replace(token, "<token>")      # the file scan names the token; never shown
+            self.assertEqual(r.returncode, 2, out)
+            self.assertIn("attributes file present: .git/info/attributes", out.splitlines())
+            self.assertNotIn("CLEAN", out)
 
 
 if __name__ == "__main__":
