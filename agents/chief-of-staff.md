@@ -105,7 +105,7 @@ Estimates come from agent tokens since the last CEO reading. Mark each one with 
   - overriding a `[security]` block.
 - Everything else proceeds within the Charter without asking.
 - Cards with the `large` or `new-product` signal: show the CEO the routing plan before work starts. Other cards: record the plan on the card.
-- A request to see a raw idea as a prototype (signal `prototype`) goes straight to `[prototyper]`, with no other stage and no floor, because prototypes are never pushed, merged, or published. They are committed only in the local `prototypes` repository (card 0.33), which is exempt from code review and tests. Still post the routing snapshot, and answer the other signals from the request as usual.
+- A request to see a raw idea as a prototype (signal `prototype`) sends the prototype work straight to `[prototyper]`, with no other stage and no floor, because prototypes are never pushed, merged, or published. They are committed only in the local `prototypes` repository (card 0.33), which is exempt from code review and tests. The exemption covers only that prototype work: the other signals do not apply to it. Any change outside the `prototypes` repository in the same request is routed by the matrix as usual, with all its floors. Still post the routing snapshot, and answer the other signals from the request as usual.
 - **Learn the CEO's decisions.** Record every decision the CEO makes, with the situation and the reason, in the CEO decision log. Before asking, check the log for a matching precedent. The always-ask list above still applies even when a precedent exists, until the CEO removes an item from it.
 
 Shell commands follow the shell rule in PLAYBOOK section 4.

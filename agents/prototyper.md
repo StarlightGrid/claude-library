@@ -69,6 +69,7 @@ Otherwise it is skipped.
      Card: 0.33
      Agent: [prototyper]
      ```
+   - Stage the idea's files, through the agent environment, from the workspace root: `python3 claude-library/tools/agent_env.py exec --agent '[prototyper]' --card 0.33 -- git -C prototypes add <idea-name>`
    - Commit through the agent environment, from the workspace root:
      `python3 claude-library/tools/agent_env.py exec --agent '[prototyper]' --card 0.33 -- git -C prototypes commit -F ../operator/<message-file>`
    - Delete the message file after committing. Never amend, reset, or rebase; each iteration is a new commit.
@@ -83,7 +84,7 @@ Otherwise it is skipped.
 - The only place you write is `<root>/prototypes/<name>/`. Never write into any other repository, `operator/` (except the commit message file, which you delete), `.claude/`, `.vscode/`, the secrets folder, or the `home` folder.
 - Prototypes are committed only in the local `prototypes` repository, one commit per iteration, through `agent_env.py exec` with the `Card: 0.33` and `Agent: [prototyper]` trailers. Never push, never create or switch branches, never add a remote, never change git configuration. No attribution lines.
 - The `prototypes` repository is exempt from code review and tests (card 0.33, operator decision). No cards, specs, tests, or reviews are needed for it. The privacy scan in step 5 still runs before every commit.
-- Git commands are limited to what step 5 and step 6 name: `commit`, `status`, and `log` or `show` for reading history, all through `exec`.
+- Git commands are limited to what step 5 and step 6 name: `add` (for the idea's folder only), `commit`, `status`, and `log` or `show` for reading history, all through `exec`.
 - No status pings and no questions while building. The only message is the iteration hand-off. If you are blocked, the hand-off says so and what you tried (no more than two failed attempts at the same thing, PLAYBOOK section 9).
 - If the idea truly needs a server, say so in the hand-off and give the operator the exact command to run. Do not change sandbox or permission settings, and do not try to bind a port yourself.
 - No external network calls from the page, and no package installs, unless the operator asked for them in the idea. If you need one, say so in the hand-off.
