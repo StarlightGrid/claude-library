@@ -46,7 +46,8 @@ TIMEOUT = 30
 MAX_API = 1024 * 1024               # bytes of the commit reply
 MAX_TAR = 20 * 1024 * 1024          # bytes of the archive
 MAX_PROFILE = 256 * 1024            # bytes of one profile
-MAX_UNPACKED = 512 * 1024 * 1024    # bytes the archive may claim to hold (a guard against a decompression bomb)
+MAX_UNPACKED = 64 * 1024 * 1024     # bytes the archive may inflate to (a guard against a decompression bomb)
+MAX_MEMBERS = 20000                 # entries in the archive, folders and empty files included
 MAX_STDIN = 8 * 1024 * 1024
 MAX_CONFIG = 1024 * 1024
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -66,6 +67,10 @@ class Refuse(Exception):
     """The action is refused; the message is the one-line reason."""
 
 
+class AfterWrite(Exception):
+    """Something failed after .git/config was written; args[0] is the exception class name."""
+
+
 class NetFail(Exception):
     """GitHub could not be reached; `name` is the exception class name."""
 
@@ -81,7 +86,13 @@ class _SameHosts(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parts = urllib.parse.urlsplit(newurl)
-        if parts.scheme != "https" or parts.hostname not in HOSTS:
+        try:
+            port = parts.port
+        except ValueError:
+            port = -1
+        # no other port, and no userinfo (even an empty one)
+        if parts.scheme != "https" or parts.hostname not in HOSTS or port not in (None, 443) \
+                or "@" in parts.netloc:
             raise urllib.error.URLError("redirect refused")
         return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
 
@@ -208,12 +219,38 @@ def fetch_sha(owner):
     return sha
 
 
+def gunzip_bounded(archive):
+    """The decompressed bytes of exactly one gzip member, never more than MAX_UNPACKED (a decompression bomb
+    is stopped while it inflates, before tarfile sees it)."""
+    d = zlib.decompressobj(31)
+    parts, total, pos, pending = [], 0, 0, b""
+    while not d.eof:
+        if not pending:
+            if pos >= len(archive):
+                break
+            pending = archive[pos:pos + 65536]
+            pos += len(pending)
+        out = d.decompress(pending, MAX_UNPACKED + 1 - total)
+        pending = d.unconsumed_tail
+        total += len(out)
+        if total > MAX_UNPACKED:
+            raise Refuse("the archive holds too much data; nothing written")
+        parts.append(out)
+    if not d.eof or d.unused_data or pending or pos < len(archive):
+        raise Refuse("the archive cannot be read; nothing written")
+    return b"".join(parts)
+
+
 def read_profiles(archive):
     """{file name: text} from the agents/ folder of the archive, which is only read, never extracted."""
-    raw, top, total = {}, None, 0
+    raw, top, total, count = {}, None, 0, 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+        stream = gunzip_bounded(archive)
+        with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as tf:
             for member in tf:
+                count += 1
+                if count > MAX_MEMBERS:
+                    raise Refuse("the archive holds too many members; nothing written")
                 parts = member.name.split("/")
                 if member.name.startswith("/") or any(p in ("", ".", "..") for p in parts):
                     raise Refuse("the archive holds an unsafe path; nothing written")
@@ -340,6 +377,9 @@ def split_lines(data):
 def split_sections(data):
     """[(is header-led, [lines])]: a preamble, then one entry per section. A line that starts with `[` is a
     header unless the line before it ends in a backslash (a continuation)."""
+    if b"\r" in data:       # git reads a CR in ways this split does not model: refuse, never guess
+        raise Refuse("a carriage return in .git/config; nothing written; run git_guard.py check and route to "
+                     "[security]")
     sections, current = [], []
     for line in split_lines(data):
         previous = current[-1] if current else b""
@@ -431,15 +471,19 @@ def action_prune(repo, apply):
         return 0, [masked % ("would remove", removed,
                              "config digest would be updated" if update else "would stay unchanged")]
     write_atomic(git, "config", new, mode)
-    if update:
-        record[repo]["config"] = hashlib.sha256(new).hexdigest()
-        guard.write_record(record)
-    buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buf):
-            code = guard.cmd_check([repo])
-    except guard.Refused:
-        code = 2
+        if update:
+            record[repo]["config"] = hashlib.sha256(new).hexdigest()
+            record[repo]["names"] = guard.config_names(new)
+            guard.write_record(record)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = guard.cmd_check([repo])
+        except guard.Refused:
+            code = 2
+    except Exception as e:
+        raise AfterWrite(type(e).__name__)
     verdict = "guard check passed" if code == 0 else "guard check failed; route to [security]"
     return 0, [masked % ("removed", removed, "config digest updated" if update else "unchanged"),
                "%s: %s" % (repo, verdict)]
@@ -453,6 +497,9 @@ def run(action, repo, apply, request):
         code, lines = action_sync(apply, request) if action == "sync-agents" else action_prune(repo, apply)
     except Refuse as e:
         code, lines = 1, [str(e)]
+    except AfterWrite as e:
+        code, lines = 1, ["failed (%s) after .git/config was written; run git_guard.py check and route to "
+                          "[security]" % e.args[0]]
     except Exception as e:
         code, lines = 1, ["failed (%s); nothing more was done" % type(e).__name__]
     return code, ["operator_hook: %s: %s" % (action, line) for line in lines]
