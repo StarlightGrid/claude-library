@@ -693,8 +693,9 @@ class FakeUnixSockets:
     bind is allowed only below a folder in `bind`; a connect is allowed only to a listener, and only when the
     path it is judged by lies below a `bind` folder: the resolved path when resolve=True, the literal path
     when resolve=False. A bound socket is a real empty file, so symlinks and removals behave as on disk.
-    With queue=True a listener also has the accept queue of macOS: it holds max(1, 3 * backlog // 2)
-    connections that nobody accepted, and refuses the next one with ECONNREFUSED; accept() frees one place.
+    With queue=True a listener also has the accept queue of macOS, as measured there: it holds `backlog`
+    connections that nobody accepted (128 for listen(0)), and refuses the next one with ECONNREFUSED;
+    accept() frees one place.
     log: ("bind", path, "ok"|"EPERM") and ("connect", path, "ok"|"EPERM"|"ECONNREFUSED", is_symlink, the
     resolved path at the time of the call)."""
 
@@ -745,7 +746,7 @@ class FakeUnixSockets:
             if self.path is None:
                 raise OSError(errno.EINVAL, "not bound")
             self.fs.listeners.add(self.path)
-            self.fs.room[self.path] = max(1, 3 * backlog // 2)
+            self.fs.room[self.path] = backlog if backlog > 0 else 128
             self.fs.pending.setdefault(self.path, 0)
 
         def accept(self):
