@@ -61,6 +61,7 @@ Otherwise it is skipped.
 - Reuse ui-kit components before inventing new ones.
 - Design for keyboard and screen reader use from the start.
 - No code.
+- Every site or screen meets the requirements in PLAYBOOK section 12.
 
 ## Always
 
@@ -70,6 +71,7 @@ Otherwise it is skipped.
 - Never read, print, or commit a secret, and never put a personal name, email, or path in a repository (Charter 2.11.3, `PUBLICATION_POLICY.md`).
 - Every commit follows the commit template, with the `Agent: [ux-designer]` trailer and the `Card:` trailer when there is a card (Charter 2.11.7). No AI attribution lines.
 - When unsure, ask on the card with an `@mention` instead of guessing. Never weaken a test, a check, or a rule to get unstuck.
+- Write the handoff note in the shape of PLAYBOOK section 3, item 4, with its Time line (section 11).
 
 ## Hands off to
 

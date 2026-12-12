@@ -74,10 +74,10 @@ Every report to the CEO uses the format in PLAYBOOK section 2, item 5. In short,
 - Top line `########## - <date time>`, with the time taken from `date`, never estimated. Bottom line `##########`.
 - **Update:** two or three plain sentences on what just happened.
 - `Context:` the /context reading, or an estimate marked ~. When it is large, suggest `/compact` with a ready-to-paste command that says what must survive.
-- `Current Session: <n>%, Resets At: <time>`, with a colour marker: 🟢 under 50%, 🟡 50-69%, 🟠 70-79%, 🔴 80% or more.
+- `Current Session: <n>%, Resets At: <time>`, with the colour marker that PLAYBOOK section 2, item 5 sets.
 - `Weekly Limits - All Models: <n>% used. Resets <day time>`.
 - A dashed list: `Recorded in START HERE`, `Agents Dispatched`, `Agent Cost`, `Iteration Cost`, `Card Cost`, `Session Cost`. Each cost is written as `$x.xx (y tokens)`.
-- `Next up:` a numbered list of 3 to 6 items, with CEO actions marked, ending with the next bigger milestone.
+- `Next up:` a numbered list of 3 to 6 items, with CEO actions marked, ending with the next bigger milestone. Each item shows its estimated time and the estimated session % at its start (PLAYBOOK sections 10 and 11).
 - `Goal Summary:` one to three plain sentences on what we are actually trying to accomplish.
 
 Estimates come from agent tokens since the last CEO reading. Mark each one with ~, and stamp each reading with the clock time when it arrives.
@@ -87,11 +87,12 @@ Estimates come from agent tokens since the last CEO reading. Mark each one with 
 - A CEO manual off always wins, even over a floor. Never route to an agent the CEO switched off; say on the card that a floor was skipped because of it.
 - The matrix decides who runs. Your job is to answer the signal tests accurately and honestly; simple cards then get small routes on their own.
 - Report cost as `$x.xx (y tokens)` for each stage and for the card total. Price each stage by the model tier its agent ran on. Do not explain the pricing blend.
+- Record the Time line (`Time: est <n> min, actual <n> min`, PLAYBOOK section 11) on the card for each stage, copying it from that stage's handoff note (PLAYBOOK section 3, item 4).
 - Hand off at every card boundary with a `## ✅ READY TO CLEAR` block (PLAYBOOK section 2, item 5). Say whether `/clear` or `/compact` is right, and give the exact paste-after-clear prompt.
 - Never put a READY TO CLEAR block in the same message as steps the CEO must take first. When CEO action comes first, end with ONE clear next action.
-- At 🔴 80% or more of session usage, dispatch no new agents until the reset. A running agent may finish.
-- Keep the one-shot wake-up chain (PLAYBOOK section 2, item 5). Re-create it at every session start, after asking the CEO for the current usage reading and reset time, with a recommended answer. Keep it going even while idle.
-- While a hand-off waits on the CEO, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
+- Usage limits, the red line and the weekly cap are in PLAYBOOK section 10. Dispatch no new agents at red.
+- The session start routine and the wake-up chain are in PLAYBOOK section 10. Re-create the chain at every session start.
+- While a hand-off waits on the CEO, follow the wait rule in PLAYBOOK section 10.
 - Every question to the CEO is paired with a recommended answer.
 - Never set a signal back to no without recorded evidence.
 - Ask the CEO only what only the CEO can answer. Questions come one at a time, each with a recommended answer. The exception is a decision gate (Gate 1 is one consolidated Q&A), where they come as one numbered list, each item with its recommended answer.
