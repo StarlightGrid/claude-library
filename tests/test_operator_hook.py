@@ -635,6 +635,13 @@ class TestSyncAgents(SyncBase):
 
 class PruneBase(HookTest):
 
+    def load_guard(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("guard_for_test", os.path.join(self.out, "git_guard.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
     def make_repo(self, name, config, loose=(), packed=(), mode=0o644):
         git = os.path.join(self.root, name, ".git")
         write(os.path.join(git, "config"), config, mode)
@@ -709,7 +716,7 @@ class TestPruneBranchSections(PruneBase):
         self.assertTrue([l for l in lines if "passed" in l.lower()], "no guard verdict in %r" % lines)
         self.check_ok()
 
-    def test_rc15_ii_noise_inside_the_record_removes_it_and_updates_only_that_digest(self):
+    def test_rc15_ii_noise_inside_the_record_removes_it_and_updates_only_that_config_digest_and_names(self):
         self.make_repo("claude-library", CL_BASE + noise(B18) + noise(B28) + noise(B29))
         self.make_repo("kanban-board", KB_BASE)
         self.record()
@@ -722,8 +729,11 @@ class TestPruneBranchSections(PruneBase):
                          "the config lost its mode")
         after = self.record_data()
         expect = json.loads(json.dumps(before))
-        expect["repositories"]["claude-library"]["config"] = sha256_text(CL_BASE)
-        self.assertEqual(after, expect, "the record changed in more than that repository's config digest")
+        entry = expect["repositories"]["claude-library"]
+        entry["config"] = sha256_text(CL_BASE)
+        entry["names"] = self.load_guard().config_names(CL_BASE.encode())
+        self.assertEqual(after, expect,
+                         "the record changed in more than that repository's config digest and names")
         self.assertEqual(stat.S_IMODE(os.stat(self.record_file).st_mode), 0o600)
         self.assertEqual(self.masked_count(lines), 3)
         self.assert_no_names("\n".join(lines), B18, B28, B29)
@@ -755,7 +765,7 @@ class TestPruneBranchSections(PruneBase):
     ODD = [
         ("an extra key", '[branch "card/0.40-odd"]\n\tvscode-merge-base = origin/main\n\tremote = origin\n'),
         ("a comment", '[branch "card/0.40-odd"]\n\tvscode-merge-base = origin/main\n# note\n'),
-        ("CRLF line ends", '[branch "card/0.40-odd"]\r\n\tvscode-merge-base = origin/main\r\n'),
+        # CRLF line ends are not here: any carriage return refuses the prune (CR_CONFIGS, test_sec1).
         ("a backslash continuation", '[branch "card/0.40-odd"]\n\tvscode-merge-base = origin/main \\\n\textra\n'),
         ("a second key line", '[branch "card/0.40-odd"]\n\tvscode-merge-base = origin/main\n'
                               '\tvscode-merge-base = origin/main\n'),
@@ -1575,12 +1585,6 @@ class TestRedirects(HookTest):
 
 class TestPruneSecurityFindings(PruneBase):
 
-    def load_guard(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("guard_for_test", os.path.join(self.out, "git_guard.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
 
     def append_to_guard_copy(self, text):
         with open(os.path.join(self.out, "git_guard.py"), "ab") as f:
