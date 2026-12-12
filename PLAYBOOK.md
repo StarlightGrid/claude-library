@@ -223,7 +223,7 @@ Colours and the reading format are in section 2.5. Claude cannot read the real u
 1. Stop dispatching new agents only at red (90% or more, measured or estimated). Do not hold work before then. A running agent may finish.
 2. Split a big stage into small slices, and take a usage reading between slices.
 3. Unused session budget is lost at each reset. Near a reset, keep agents busy (queue the next slice or the next card) up to red.
-4. Weekly cap: use at most 13% of the weekly limit per day until the weekly reset. This cap overrides rule 3.
+4. Weekly cap: use at most 13% of the weekly limit per day until the weekly reset. This cap overrides rules 1 and 3.
 
 **Session start and wake-up**
 
@@ -251,7 +251,7 @@ The START HERE section of `operator/followups.md` stays about 60 lines.
 
 These apply to every site or screen we build.
 
-1. The footer shows the version: the deploy date and time, in SQL `datetime2` format (`yyyy-MM-dd HH:mm:ss.fffffff`), in UTC.
+1. The footer shows the version: the deploy date and time, in SQL `datetime2` format (`yyyy-MM-dd HH:mm:ss.fffffff`), in UTC (assumed; awaiting the CEO's confirmation).
 2. No inline edits. Every create, update and edit happens in a modal. Dragging and ticking a checkbox are not inline edits.
 3. A delete opens a prompt that asks the user to confirm. The delete button is red.
 4. The Cancel button and the confirm button sit at the bottom right of the modal.
@@ -260,7 +260,7 @@ These apply to every site or screen we build.
 
 1. A banner at the top says the page is a prototype.
 2. Prototype-only buttons and information go in a clearly labelled section below the footer.
-3. Every iteration is committed. It is pushed to the private prototypes repository only. Until agents can push (card 0.34), the operator pushes it.
+3. Every iteration is committed. Agents do not push it until card 0.34 changes that rule (Charter 3.2.8).
 
 ## 13. Keeping this true
 

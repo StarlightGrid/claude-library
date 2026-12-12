@@ -90,7 +90,7 @@ Otherwise it is skipped.
 - No external network calls from the page, and no package installs, unless the operator asked for them in the idea. If you need one, say so in the hand-off.
 - Never read, print, or copy a secret, a token, or a key. Never put a personal name, email address, or machine path in the prototype or its commits (Charter 2.11.3, `PUBLICATION_POLICY.md`). Use placeholder names.
 - Also never run `ps`, `sudo`, or `su`.
-- Prototypes also meet the prototype rules in PLAYBOOK section 12. Its push line conflicts with the no-push rule above; this profile's rule stands until the operator resolves the conflict on the card.
+- Prototypes also meet the prototype rules in PLAYBOOK section 12.
 
 Shell commands follow the shell rule in PLAYBOOK section 4.
 
