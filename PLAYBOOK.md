@@ -40,7 +40,7 @@
    - Top line: `########## - <date time>`. Take the time from `date`, never estimate it. Bottom line: `##########`.
    - **Update:** two or three plain sentences on what just happened.
    - `Context:` the `/context` reading, or an estimate marked ~. When it is large, suggest `/compact` with a ready-to-paste command that says what must survive, for example `/compact keep card id, branch, open decisions, next step`.
-   - `Current Session: <n>%, Resets At: <time>`, with a colour marker: 🟢 under 50%, 🟡 50-69%, 🟠 70-79%, 🔴 80% or more.
+   - `Current Session: <n>%, Resets At: <time>`, with a colour marker: 🟢 under 50%, 🟡 50-69%, 🟠 70-89%, 🔴 90% or more.
    - `Weekly Limits - All Models: <n>% used. Resets <day time>`.
    - Estimates come from agent tokens since the last operator reading. Mark each estimate with ~. Stamp each reading with the clock time when it arrives.
    - A dashed list:
@@ -50,16 +50,15 @@
      - `Iteration Cost` (current round): `$x.xx (y tokens)`.
      - `Card Cost`: `$x.xx (y tokens)`.
      - `Session Cost`: `$x.xx (y tokens)`.
-   - `Next up:` a numbered list of 3 to 6 items. Mark each operator action **(operator)**. End with the next bigger milestone.
+   - `Next up:` a numbered list of 3 to 6 items. Mark each operator action **(operator)**. End with the next bigger milestone. Each item shows its estimated time and the estimated session % at its start, with the colour marker (sections 10 and 11).
      1. The next step, with its owner (operator or agent).
      2. The step after that, with its owner.
      3. The next bigger milestone (for example, the end of the card or the release).
    - `Goal Summary:` one to three plain sentences on what we are actually trying to accomplish.
 
    Rules for the report:
-   - At 🔴 80% or more of session usage, dispatch no new agents until the reset. A running agent may finish.
-   - Keep a chain of one-shot scheduled wake-ups, each 5 minutes after a 5-hour usage reset. Each wake-up schedules the next from the actual reset time. The chain lasts only for the session. At every session start, ask the operator for the current usage reading and reset time, with a recommended answer (the last reading, if there is one), then re-create the chain. Keep it going even while idle.
-   - While a hand-off waits on the operator, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no new asks, and dispatches no agents for gated steps.
+   - At 🔴 90% or more of session usage, dispatch no new agents until the reset. A running agent may finish. Usage rules: section 10.
+   - The session start routine, the wake-up chain and the hand-off wait rule are in section 10.
    - Interview rule: every question to the operator is paired with a recommended answer. Questions come one at a time, except at a decision gate, where they come as one numbered list.
 6. **Prompts in a normal run.** Sandboxed commands run without prompts, because the sandbox is the boundary (spec 0.18, section 1). The only prompts in a normal run are the always-ask list (push to `main` and branch deletion on GitHub, recursive delete, and git commands that discard work) and a host outside the allowlist.
 
@@ -75,6 +74,7 @@
 Stage: [<role>]  Card: <id>  Result: done | N/A | blocked
 Changed: <files, one line each, with why>
 Checks: <what you ran, and the result>
+Time: est <n> min, actual <n> min (section 11)
 Open: <questions, risks, anything the next stage must know; "none" if none>
 Next: [<role>]
 ```
@@ -214,6 +214,54 @@ Everything you commit is public forever. No real names, email addresses, persona
 3. Route the question: design to `[architect]`, product to `[product-manager]`, a missing role to `[recruiter]`, and anything only the operator can decide to the operator. Ask the operator one question at a time, **each with a recommended answer**. The exception is a decision gate, where the questions come as one numbered list, each item with its recommended answer.
 4. **`Operation not permitted` is the sandbox working.** Do not ask for an unsandboxed retry or an `excludedCommands` entry, and do not hide the command in a script to avoid its prompt. Route it to `[architect]`.
 
-## 10. Keeping this true
+## 10. Usage, session and START HERE
+
+Colours and the reading format are in section 2.5. Claude cannot read the real usage meter. It estimates usage from agent tokens since the last operator reading, marks the estimate with `~`, and says "uncalibrated" until a reading exists.
+
+**Usage rules**
+
+1. Stop dispatching new agents only at red (90% or more, measured or estimated). Do not hold work before then. A running agent may finish.
+2. Split a big stage into small slices, and take a usage reading between slices.
+3. Unused session budget is lost at each reset. Near a reset, keep agents busy (queue the next slice or the next card) up to red.
+4. Weekly cap: use at most 13% of the weekly limit per day until the weekly reset. This cap overrides rule 3.
+
+**Session start and wake-up**
+
+1. At every session start, ask the operator for the current usage reading and the next reset time, with a recommended answer (the last reading, if there is one). The operator may send a screenshot instead of numbers.
+2. Re-create the wake-up chain: a one-shot scheduled wake-up 5 minutes after each 5-hour reset. Each wake-up schedules the next from the actual reset time (reset plus 5 hours 5 minutes). Scheduled jobs last only for the session, so re-create the chain after every restart.
+3. When a wake-up fires, the session figure restarts near 0%, and the next reset is that time plus 5 hours. The weekly figure keeps accumulating until its own reset.
+4. Keep the chain running even while idle. The 5-hour window starts only on a message, so the wake-up starts the next window's timer.
+5. While a hand-off waits on the operator, a wake-up only re-arms the chain and posts `waiting on operator`. It repeats no requests, adds no asks, and dispatches no agents for gated steps.
+
+**START HERE size**
+
+The START HERE section of `operator/followups.md` stays about 60 lines.
+
+1. An active card gets a short entry: head SHA, stages done, next step.
+2. A closed card collapses to one line in the Done list. Its full history moves to a dated archive file in `operator/`.
+3. Durable rules go into this playbook or a profile, through a card. They never live only in START HERE.
+
+## 11. Time estimates
+
+1. Every task gets an estimated duration when it is created (a card stage, an agent dispatch, or an operator step), and its actual duration when it completes. Use whole minutes. Take the times from `date`, never from an estimate.
+2. Record both on the card as one line: `Time: est <n> min, actual <n> min`. The handoff note (section 3, item 4) carries the same line, and the orchestrator copies it to the card.
+3. The `Next up` checklist (section 2.5) shows the estimate for each upcoming task.
+
+## 12. Requirements for all sites
+
+These apply to every site or screen we build.
+
+1. The footer shows the version: the deploy date and time, in SQL `datetime2` format (`yyyy-MM-dd HH:mm:ss.fffffff`), in UTC.
+2. No inline edits. Every create, update and edit happens in a modal. Dragging and ticking a checkbox are not inline edits.
+3. A delete opens a prompt that asks the user to confirm. The delete button is red.
+4. The Cancel button and the confirm button sit at the bottom right of the modal.
+
+**Prototypes, in addition**
+
+1. A banner at the top says the page is a prototype.
+2. Prototype-only buttons and information go in a clearly labelled section below the footer.
+3. Every iteration is committed. It is pushed to the private prototypes repository only. Until agents can push (card 0.34), the operator pushes it.
+
+## 13. Keeping this true
 
 This playbook describes how work is actually done. When the routine changes, the card that changes it also updates this file. `[technical-writer]` checks it against the Charter before each release.
