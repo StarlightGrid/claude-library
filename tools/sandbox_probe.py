@@ -772,7 +772,7 @@ def check_t1(report, p):
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         socks.append(srv)
         srv.bind(listener)
-        srv.listen(1)
+        srv.listen(8)                                 # room for both connects: nothing calls accept()
         cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         socks.append(cli)
         cli.settimeout(10)
