@@ -878,6 +878,8 @@ class TestAgentEnv(AgentEnvTest):
 
     # 6 ---------------------------------------------------------------------
     def test_ac06_exec_environment_sets_and_removes_exactly_section_5(self):
+        # Before the snapshot: the first exec may move the operator folder and run init again (spec 0.31, 3.2).
+        self.require_unix_sockets()
         for mode, email in (("agent", EMAIL), ("own", EMAIL)):
             with self.subTest(mode=mode):
                 remove_tree(self.out)
@@ -1425,6 +1427,9 @@ class TestAgentEnv(AgentEnvTest):
             self.assertEqual(m["modes"]["gitconfig"], "0644")
             self.assertEqual(m["modes"]["hooks/commit-msg"], "0755")
 
+        # Before any chmod: the first exec may move the operator folder and run init again (spec 0.31, 3.2),
+        # which would replace the tampered file. Placed after the subtest above, which needs no socket.
+        self.require_unix_sockets()
         marker = os.path.join(self.world, "ran-after-chmod")
         for label, rel, change in (
                 ("hook made world-writable", "hooks/commit-msg", lambda m: m | stat.S_IWOTH),
