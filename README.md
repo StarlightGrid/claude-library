@@ -114,6 +114,7 @@ CEO (human)
     ├── [compliance]           (independent; Gate 2 sign-off)
     ├── [system-administrator]
     │   └── [release-operations]
+    ├── [prototyper]           (on request; throwaway prototypes only)
     └── [recruiter]
         └── recruited roles, for example [lore]
 ```
@@ -159,6 +160,7 @@ If your plan lacks one of these models, override that tier with `modelTiers` in 
 | `[system-administrator]` | Server and Infrastructure Administrator | `[chief-of-staff]` | Balanced | `claude-sonnet-5-5` | Relay stage | Phase 0 (`dev`), Phase 6 (`qa`, `prod`) | Owns the workshop machine and later the droplet. Idempotent scripts in `infrastructure`. |
 | `[release-operations]` | Release and Environment Ops | `[system-administrator]` | Fast | `claude-haiku-5-5` | Relay stage | Phase 0 (dev and home only before Phase 6) | Workspace tools, pre-releases, deploys through dev, QA and prod, `HUMAN_ACTION_REQUIRED.md`. |
 | `[recruiter]` | Recruiter Agent | `[chief-of-staff]` | Fast | `claude-haiku-5-5` | Event-driven | Phase 0 | Interviews the CEO for custom specialists, writes their profiles, onboards them. |
+| `[prototyper]` | Prototyper | `[chief-of-staff]` | Balanced | `claude-sonnet-5-5` | On request | Phase 0 | Turns a raw idea into a throwaway, working prototype in `prototypes/<name>/`, committed only in the local prototypes repository. Never pushed, merged, or promoted. |
 
 The relay order is in Charter 3.2.1: `[architect]` → `[ux-designer]` → `[data-analyst]` (plan) → `[database-administrator]` → `[core-platform]` → `[test-engineer]` → `[backend-engineer]` → `[frontend-engineer]` → `[tooling-engineer]` → `[data-analyst]` (audit) → `[product-marketing]` → `[technical-writer]` → `[security]` → `[quality-assurance]` → `[system-administrator]` → `[release-operations]`, with `[code-reviewer]` checking after each stage that commits code.
 
@@ -168,6 +170,7 @@ Each profile in `agents/` has a `status`:
 
 - `approved`: the CEO went through it in an interview. (`[chief-of-staff]`)
 - `defaults-applied`: written from the Charter, with recommended answers applied to its open questions, but not yet interviewed in detail. The other 26 are here.
+- `draft`: written from the operator's decisions and added on card 0.33 with the operator's approval; the operator has not yet reviewed a first run. (`[prototyper]`)
 
 Every profile has "When to use" and "When to skip" sections and a **Routing** section generated from the routing matrix (`tools/routing.py profiles`). The matrix decides when an agent runs (Charter 3.2.7).
 

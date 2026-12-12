@@ -28,6 +28,7 @@ Try it: `python3 claude-library/tools/routing.py questions`, then `python3 claud
 | **Work** `bug`<br>A bug fix | Does this card fix behavior that does not match what was specified? | `[test-engineer]` |  |
 | **Work** `large`<br>Too large for one quota window, or crosses components | Is the estimate larger than one quota window, or does it change more than one component? |  | `[architect]` |
 | **Work** `no-criteria`<br>The card has no testable acceptance criteria | Is the card missing acceptance criteria that a test could check? |  | `[product-manager]` |
+| **Work** `prototype`<br>A raw idea shown as a working prototype before any real build | Does the operator want a raw idea shown as a working prototype before any real build? |  | `[prototyper]` |
 | **Change** `contract`<br>API contract, DTO, or tool schema change | Does it change an API contract, a DTO, or a tool schema? | `[code-reviewer]` | `[architect]`, `[technical-writer]` |
 | **Change** `schema`<br>Database schema or query change | Does it add or change a table, column, index, migration, or SQL query? | `[code-reviewer]`, `[test-engineer]` | `[database-administrator]` |
 | **Change** `shared`<br>Needs or changes a shared primitive (Core or ui-kit) | Does it add or change code in a Starlight.Core package or the ui-kit? | `[code-reviewer]`, `[test-engineer]` | `[core-platform]` |
@@ -89,6 +90,7 @@ Try it: `python3 claude-library/tools/routing.py questions`, then `python3 claud
 | `[system-administrator]` |  | `infra` |
 | `[release-operations]` |  | `ship` |
 | `[recruiter]` |  | `missing-role` |
+| `[prototyper]` |  | `prototype` |
 
 ## Signals detected from changed files
 

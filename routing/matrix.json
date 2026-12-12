@@ -38,6 +38,13 @@
       "detect": "card"
     },
     {
+      "id": "prototype",
+      "group": "work",
+      "label": "A raw idea shown as a working prototype before any real build",
+      "test": "Does the operator want a raw idea shown as a working prototype before any real build?",
+      "detect": "card"
+    },
+    {
       "id": "contract",
       "group": "change",
       "label": "API contract, DTO, or tool schema change",
@@ -433,6 +440,11 @@
     "recruiter": {
       "yes": [
         "missing-role"
+      ]
+    },
+    "prototyper": {
+      "yes": [
+        "prototype"
       ]
     }
   }
