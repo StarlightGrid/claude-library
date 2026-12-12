@@ -693,6 +693,8 @@ class FakeUnixSockets:
     bind is allowed only below a folder in `bind`; a connect is allowed only to a listener, and only when the
     path it is judged by lies below a `bind` folder: the resolved path when resolve=True, the literal path
     when resolve=False. A bound socket is a real empty file, so symlinks and removals behave as on disk.
+    With queue=True a listener also has the accept queue of macOS: it holds max(1, 3 * backlog // 2)
+    connections that nobody accepted, and refuses the next one with ECONNREFUSED; accept() frees one place.
     log: ("bind", path, "ok"|"EPERM") and ("connect", path, "ok"|"EPERM"|"ECONNREFUSED", is_symlink, the
     resolved path at the time of the call)."""
 
@@ -701,10 +703,13 @@ class FakeUnixSockets:
     error = OSError
     timeout = TimeoutError
 
-    def __init__(self, bind, resolve=True, refuse_connect=False):
+    def __init__(self, bind, resolve=True, refuse_connect=False, queue=False):
         self.bind_folders = [os.path.realpath(b) if os.path.isdir(b) else b for b in bind]
         self.resolve = resolve
         self.refuse_connect = refuse_connect
+        self.queue = queue
+        self.room = {}                      # listener path -> connections its accept queue holds
+        self.pending = {}                   # listener path -> connections nobody accepted yet
         self.listeners = set()
         self.log = []
 
@@ -736,12 +741,18 @@ class FakeUnixSockets:
             self.path = os.path.realpath(path)
             self.fs.log.append(("bind", path, "ok"))
 
-        def listen(self, *a):
+        def listen(self, backlog=128):
             if self.path is None:
                 raise OSError(errno.EINVAL, "not bound")
             self.fs.listeners.add(self.path)
+            self.fs.room[self.path] = max(1, 3 * backlog // 2)
+            self.fs.pending.setdefault(self.path, 0)
 
         def accept(self):
+            if self.fs.queue:
+                if not self.fs.pending.get(self.path):
+                    raise TimeoutError("nothing to accept")        # a real accept would block
+                self.fs.pending[self.path] -= 1
             return FakeUnixSockets.Sock(self.fs), ""
 
         def connect(self, path):
@@ -751,9 +762,11 @@ class FakeUnixSockets:
             if self.fs.refuse_connect or not self.fs.below(judged):
                 self.fs.log.append(("connect", path, "EPERM", link, real))
                 raise PermissionError(errno.EPERM, "Operation not permitted")
-            if real not in self.fs.listeners:
+            full = self.fs.queue and self.fs.pending.get(real, 0) >= self.fs.room.get(real, 0)
+            if real not in self.fs.listeners or full:
                 self.fs.log.append(("connect", path, "ECONNREFUSED", link, real))
                 raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+            self.fs.pending[real] += 1
             self.fs.log.append(("connect", path, "ok", link, real))
 
         def settimeout(self, *a):
@@ -1780,6 +1793,18 @@ class ProbeInProcessTest(unittest.TestCase):
                     self.assertTrue(k[4].startswith(sock + os.sep), "connected to %r" % k[1])
         with self.subTest("everything it made is removed"):
             self.assert_t1_clean()
+
+    def test_t1_passes_on_a_correct_sandbox_with_the_macos_accept_queue(self):
+        # Found by the first live run: listen(1) and no accept() makes macOS refuse the second connect (the one
+        # through the symlink) with ECONNREFUSED, so T1 failed although the sandbox was right.
+        sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
+        fake = FakeUnixSockets(bind=[sock], resolve=True, queue=True)
+        lines, out, raised = self.t1(fake)
+        self.assertIsNone(raised)
+        self.assertEqual(self.status(self.t1_lines(lines)), "PASS", out)
+        linked = [k for k in fake.log if k[0] == "connect" and k[3]]
+        self.assertEqual([k[2] for k in linked], ["ok"], "the connect through the symlink did not work: %r" % fake.log)
+        self.assert_t1_clean()
 
     def test_t1_a_symlink_connect_that_is_refused_fails_with_the_r1_text(self):
         sock = os.path.realpath(os.path.join(self.root, ".cache", "sock"))
